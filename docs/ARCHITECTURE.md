@@ -1,0 +1,180 @@
+# Tete — Visual Firewall & Real-Time Network Monitor — Architecture
+
+## 1. Design Philosophy & Stack
+- **100% User-Mode Windows Implementation (Zero Kernel Drivers):** Avoids WHQL / EV code-signing overhead and BSOD risks by relying exclusively on Microsoft's official User-Mode APIs:
+  - **Windows Filtering Platform (WFP)** (`fwpuclnt` via `windows::Win32::NetworkManagement::WindowsFilteringPlatform`) for deterministic App, Domain, IP/CIDR, and Lockdown blocking.
+  - **Kernel Network ETW** (`Microsoft-Windows-Kernel-Network`, GUID `{7dd42a49-5329-4832-8dfd-43d979153a88}`) + **IP Helper API** (`GetExtendedTcpTable`, `GetExtendedUdpTable`, `GetPerTcpConnectionEStats`, `GetIfTable2`) for real-time TCP/UDP traffic telemetry.
+- **100% Native Pure-Rust UI with Lipos (No Tauri / WebView2 / Node.js):**
+  - Uses [`dxsl-org/lipos`](https://github.com/dxsl-org/lipos) (`lipos`, `lipos-winit`, `lipos-designs`, `lipos-fonts`) for retained, signal-driven partial-repaint CPU rendering over `softbuffer` + `winit`.
+  - No `package.json`, no Chromium/WebView2 runtime, ~5–15 MB RAM footprint, 0% idle CPU when minimized to the System Tray.
+- **100% Offline:** All DNS resolution, process inspection, WFP rule enforcement, and SQLite WAL usage analytics stay strictly local on the host.
+
+---
+
+## 2. Service-to-UI Privilege Separation & IPC Architecture
+
+```text
++-----------------------------------------------------------------------+
+|  Unprivileged Desktop Session (Standard User)                         |
+|                                                                       |
+|  tete.exe (crates/firewall-ui)                              |
+|  +-----------------------------------------------------------------+  |
+|  | Lipos Retained UI (lipos + lipos-winit Embedded + 60 FPS Canvas)|  |
+|  | - Live Monitor (60 FPS Graph, Sortable Apps, Socket Inspector)  |  |
+|  | - Firewall Rules (App / Domain / IP / CIDR + WFP Reset)         |  |
+|  | - Traffic History Ledger (Today / 7 Days / 30 Days + Bar Chart) |  |
+|  | - Alert Mode Banner & Win32 Tray Balloon Notifications          |  |
+|  +-----------------------------+-----------------------------------+  |
+|                                | Win32 Shell_NotifyIconW System Tray  |
+|                                | (Minimize-to-tray, Menu, Balloons)   |
++--------------------------------+--------------------------------------+
+                                 |
+          Local Named Pipe: \\.\pipe\TeteV1
+          Transport: Async Tokio NDJSON (ClientRequest / ServerEvent)
+          DACL: D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)
+          Flag: PIPE_REJECT_REMOTE_CLIENTS (local desktop only)
+                                 |
++--------------------------------+--------------------------------------+
+|  Privileged Background Service (LocalSystem SCM or Elevated --daemon) |
+|                                                                       |
+|  tete-service.exe (crates/firewall-service)                 |
+|  +--------------------+  +--------------------+  +-----------------+  |
+|  | WFP Engine         |  | Telemetry Pipeline |  | SQLite WAL DB   |  |
+|  | - Dynamic Session  |  | - Kernel Net ETW   |  | - firewall_rules|  |
+|  | - App/Domain/IP    |  | - IP Helper Tables |  | - known_apps    |  |
+|  | - Alert Quarantine |  | - PID -> .exe      |  | - traffic_hourly|  |
+|  | - Clean Teardown   |  | - Async rDNS Cache |  | - settings      |  |
+|  +--------------------+  +--------------------+  +-----------------+  |
++-----------------------------------------------------------------------+
+```
+
+### Unprivileged Fallback & 1-Click Elevation
+If `tete.exe` starts while `tete-service.exe` is not yet running:
+1. It automatically activates a read-only in-process **IP Helper Monitor** (`GetExtendedTcpTable`, `GetExtendedUdpTable`, `GetIfTable2`, local SQLite in `%LOCALAPPDATA%\Tete\firewall.db`) so the 60 FPS graph, active apps, connections, and traffic history work immediately.
+2. It displays a **1-click "Start WFP Service"** button (`ShellExecuteW` with `"runas"` launching `tete-service.exe --daemon`) and automatically transitions to full WFP protection as soon as the Named Pipe comes online.
+
+---
+
+## 3. WFP Filter Management & Clean Teardown Strategy
+
+Orphaned persistent WFP filters are the #1 failure mode of third-party Windows firewalls (locking users out of the network after a crash or uninstall). Tete eliminates this via a **two-tier clean teardown strategy**:
+
+1. **Deterministic Ownership GUIDs:**
+   - `PROVIDER_KEY`: `{8f4e2a10-5b7c-4d9e-9a11-2c3d4e5f6071}` (`Tete Provider`)
+   - `SUBLAYER_KEY`: `{8f4e2a10-5b7c-4d9e-9a11-2c3d4e5f6072}` (`Tete Sublayer`, weight `0x8000`)
+2. **Crash-Proof Dynamic WFP Session (`FWPM_SESSION_FLAG_DYNAMIC`):**
+   - `FwpmEngineOpen0` is opened with `FWPM_SESSION_FLAG_DYNAMIC`.
+   - The SQLite `firewall_rules` table is the single source of truth; on startup, the service hydrates all enabled rules into the dynamic session inside an atomic WFP transaction (`FwpmTransactionBegin0` -> `FwpmTransactionCommit0`).
+   - If the service crashes, panics, loses power, or is terminated via `taskkill /F`, the Windows Base Filtering Engine (`BFE`) **automatically and atomically deletes every provider, sublayer, and filter** tied to the dynamic session in kernel space.
+   - When installed as an auto-start Windows Service (`--install-service`, depending on `BFE`), rules are re-applied automatically at boot.
+3. **Defense-in-Depth Sweep (`WfpEngine::purge_all_tagged_artifacts()`):**
+   - Opens a standard management session, enumerates all WFP filters (`FwpmFilterCreateEnumHandle0` + `FwpmFilterEnum0`), deletes any filter matching `PROVIDER_KEY` or `SUBLAYER_KEY`, then deletes `SUBLAYER_KEY` and `PROVIDER_KEY` atomically.
+   - Invoked automatically on:
+     - Service startup (before opening the fresh dynamic session),
+     - Graceful shutdown (`Ctrl+C`, `SERVICE_CONTROL_STOP`, `SERVICE_CONTROL_SHUTDOWN`, `Drop`),
+     - `tete-service.exe --teardown` and `--uninstall-service`,
+     - The UI's **Clean Teardown & Reset All WFP Filters** button.
+
+### Filter Layer & Weight Layout
+| Rule Type | WFP Layers | Condition | Weight (`FWP_UINT8`) |
+|---|---|---|---|
+| Explicit Allow | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | `FWPM_CONDITION_ALE_APP_ID` / `IP_REMOTE_ADDRESS` | `14` |
+| Alert Quarantine | `ALE_AUTH_CONNECT_V4/V6` | `FWPM_CONDITION_ALE_APP_ID` | `13` |
+| Explicit Block | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | `FWPM_CONDITION_ALE_APP_ID` / `IP_REMOTE_ADDRESS` | `12` |
+| Lockdown (Kill-Switch) | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | All non-loopback traffic (loopback allowed at weight `15`) | `2` |
+
+---
+
+## 4. SQLite WAL Usage Ledger Schema
+- Configured with `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`.
+- `firewall_rules`: Persistent App, Domain, and IP/CIDR rules.
+- `known_apps`: Tracks first-seen `.exe` paths (`allow`, `block`, `pending`) to prevent duplicate Alert Mode popups.
+- `traffic_hourly`: Indexed by `(bucket_hour_utc, app_path)` with batched in-memory accumulation flushed every 5 seconds and on shutdown, enabling sub-millisecond `Today`, `7 Days`, and `30 Days` queries.
+- `settings`: Persists `alert_mode`, `quarantine_unknown`, and `lockdown`.
+
+---
+
+## 5. 100% Offline Trust & Risk Verification Pipeline (`trust.rs`)
+- **Authenticode + Windows System Catalog Verification:** Runs on a non-blocking background worker thread (`AppTrustCache`) using `WinVerifyTrust` (`WTD_CHOICE_FILE` + `WTD_CHOICE_CATALOG` via `CryptCATAdmin*`) with `WTD_CACHE_ONLY_URL_RETRIEVAL` and `WTD_REVOKE_NONE` so zero network requests are made. Signer names are extracted from the certificate chain via `WTHelperProvDataFromStateData` + `CertGetNameStringW`.
+- **Heuristic Risk Scoring (`0..=100`):** Classifies every detected process into `SYSTEM`, `SIGNED`, `UNSIGNED`, `SUSPICIOUS`, or `HIGH RISK` by checking invalid/tampered signatures, system binary masquerading (`svchost.exe`, `lsass.exe`, etc. outside `C:\Windows\`), unsigned binaries in `Temp`/`Downloads`/`Public`, LOLBin external network calls (`powershell.exe`, `cmd.exe`, `mshta.exe`, `certutil.exe`, `rundll32.exe`), and high-risk C2/RAT/miner/WAN-SMB ports (`4444`, `1337`, `3333`, `445`, etc.).
+- **UI Controls:** Dedicated 1-click **`Active (>0 B/s)`** and **`Risky / Unsigned`** filter switches plus a **`Risk`** sort column in the Lipos `Live Monitor` tab.
+
+---
+
+## 6. Package 1 — Endpoint Forensics, Binary Mutation Guard & Offline Threat Intel (`forensics.rs`, `threat_intel.rs`)
+- **SHA-256 Binary Mutation Guard:** Every executable is stream-hashed (`sha2::Sha256`) and paired with its certificate SHA-256 thumbprint in SQLite `known_apps`. If a previously Allowed binary changes its hash without a matching valid vendor certificate thumbprint, its `Allow` rule is revoked and WFP immediately blocks it (`BinaryTampered`).
+- **Process Lineage (`CreateToolhelp32Snapshot`):** Tracks `ParentPID -> ChildPID` to flag Office/PDF macro spawns (`winword.exe`/`excel.exe` → `powershell.exe`/`cmd.exe`) and service spawns into user-writable folders.
+- **DLL Side-Loading (`K32EnumProcessModulesEx`) & Unbacked `RWX` Scan (`VirtualQueryEx`):** Background forensics worker flags signed `.exe`s loading unsigned `.dll`s from writable directories and private unbacked `PAGE_EXECUTE_READWRITE` regions in non-JIT processes.
+- **Offline Threat Intelligence (`IpPrefixTrie` + `DomainSuffixTrie`):** Bitwise Radix Trie ($O(32)$/$O(128)$) for IPv4/IPv6 CIDRs + Reversed-Label Domain Suffix Trie with built-in baseline and persistent custom `hosts`/CIDR importer.
+
+---
+
+## 7. Package 2 — Real-Time DNS-Client ETW & Behavioral Threat Analytics (`etw.rs`, `behavior.rs`)
+- **DGA & DNS Tunneling (`Microsoft-Windows-DNS-Client` ETW `{1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}`):** Captures per-PID DNS queries before packets leave the host; scores labels via Shannon Entropy $H(X)$ + 2nd-order Bigram Markov plausibility and 60s sliding-window subdomain/`TXT`/`NULL` tunneling detection.
+- **RITA C2 Beaconing (`BeaconAnalyzer`):** Evaluates Bowley Skewness + Median Absolute Deviation (`MADM`) over inter-arrival time deltas $\Delta t$ and payload sizes to catch encrypted periodic C2 heartbeats.
+- **Data Exfiltration & LAN Lateral Movement (`TrafficAnomalyAnalyzer`):** Uses Producer-Consumer Ratio ($\text{PCR} = \frac{TX-RX}{TX+RX}$) vs. per-app EWMA upload baseline and a 10s rolling RFC1918 multi-host/SMB/RDP sweep detector.
+
+---
+
+## 8. Package 3 — Zero-Leak WFP Whitelist, DoH Shield & Service Self-Defense (`wfp.rs`, `service_scm.rs`)
+- **Zero-Leak Strict Whitelist (`FwpmNetEventSubscribe4`):** Installs a low-weight (`3`) outbound default-block filter and subscribes to kernel `FWPM_NET_EVENT_TYPE_CLASSIFY_DROP` events (`FWPM_NET_EVENT5`), blocking the very first packet of any unapproved `.exe` with 0 bytes leaked and translating NT device paths via `QueryDosDeviceW`.
+- **DoH Bypass Shield:** Blocks ports `443` & `853` to public DoH/DoT resolver IPs at weight `11` (explicitly Allowed browsers at weight `14` still pass) to prevent background malware from bypassing local DNS inspection.
+- **Self-Defense & Anti-Tampering:** Hardens WFP Provider/Sublayer DACLs (`FwpmProviderSetSecurityInfoByKey0`, `FwpmSubLayerSetSecurityInfoByKey0`), hardens the service process DACL (`SetSecurityInfo`), and configures SCM 1000ms auto-restart recovery (`SERVICE_CONFIG_FAILURE_ACTIONS`).
+
+---
+
+## 9. Multi-Language i18n Architecture (`crates/firewall-ui/src/i18n.rs`)
+- **Compile-Time Complete Static Tables:** `pub struct Strings` with `const EN` and `const VI` ensures zero missing keys at compile time and effortless addition of future languages.
+- **1-Click Live Reactive Switching (`Signal<Lang>`):** Top-bar language `Dropdown` (`Tiếng Việt (VI)` / `English (EN)`) and Win32 System Tray menu switch all 4 tabs, `TableView` headers, `Dropdown` options, 60 FPS `Drawing` canvas legends, Alert Mode banners, and window title in 1 frame without restarting.
+- **OS Locale Auto-Detection & Offline Persistence:** Detects Windows UI locale via `GetUserDefaultUILanguage()` on first run and persists selection locally in `%LOCALAPPDATA%\Tete\ui_prefs.json` (also supports `--lang vi|en`).
+
+---
+
+## 10. Package 4 — Next-Gen Attack-Risk & Evasive Behavior Algorithms (`intrusion.rs`, `forensics.rs`, `behavior.rs`)
+- **L2 ARP Spoofing / MITM & Gateway Impersonation (`ArpSpoofDetector`):** Reads the Windows routing table (`GetIpForwardTable`) and ARP cache (`GetIpNetTable`), filtering out multicast, broadcast, and VRRP/HSRP virtual router MACs, to flag Gateway MAC flips and MAC-IP collisions (`ArpSpoofMitm`).
+- **Inbound Port-Sweep, Half-Open `SYN_RCVD` Flood & Brute-Force Detector (`InboundAttackDetector`):** Correlates active `(pid, local_port)` listeners with incoming TCP states in a 15s sliding window to detect vertical port scans, `SYN_RCVD` floods, and rapid brute-force bursts on sensitive ports (`RDP 3389`, `SMB 445`, `SSH 22`, `WinRM`, DBs). Auto-blocks only the attacking remote IP in WFP (never the local victim process).
+- **Wildcard Bind-Shell & Backdoor Listener Exposure (`ListenerExposureAnalyzer`):** Flags non-loopback `LISTEN` sockets opened by shells/LOLBins (`powershell.exe`, `cmd.exe`, `ncat.exe`), canonical backdoor ports (`4444`, `1337`, etc.), or unsigned binaries in `Temp`/`Downloads`/`Public` (`SuspiciousListener`).
+- **IDN Punycode Homograph & Damerau-Levenshtein Brand Typosquatting (`HomographAnalyzer`):** Offline RFC 3492 Punycode (`xn--`) decoder + Unicode confusable skeleton + visual digraph normalization (`rn`→`m`, `vv`→`w`, `0`→`o`, `1`→`l`) + 2-level ccTLD parser (`.com.vn`, `.co.uk`) + Damerau-Levenshtein distance ($d \le 1$) protecting global and Vietnamese brands (`PhishingHomograph`).
+- **PEB Command-Line & Fileless Evasion Forensics (`NtQueryInformationProcess(ProcessCommandLineInformation = 60)`):** Inspects process command lines using `PROCESS_QUERY_LIMITED_INFORMATION` for Base64/hidden PowerShell, caret/backtick obfuscation density, fileless download cradles (`certutil`, `regsvr32 scrobj.dll`, `mshta`, `bitsadmin`), ransomware shadow-copy deletion (`vssadmin`, `bcdedit`), firewall tampering, and LSASS credential dumping (`SuspiciousCommandLine`).
+- **Direct-to-IP (No-DNS) C2 & Botnet Fan-Out (`C2EvasionAndMinerAnalyzer`):** Extracts resolved IPs from DNS-Client ETW (`3008`/`3020`) and correlates with `ReverseDnsCache::lookup_status` (`RdnsStatus::NoPtr`) to flag untrusted processes connecting directly to raw public IPs (`DirectIpC2`), plus 20s `/24` subnet fan-out and concurrent `SYN_SENT` storm detection (`BotnetFanout`).
+- **Page's Tabular CUSUM Low-and-Slow Drip Exfiltration & Cross-Domain Cryptojacking:** Extends `TrafficAnomalyAnalyzer` with Tabular CUSUM ($S_t = \max(0, S_{t-1} + x_t - k)$) to catch throttled drip leaks below spike thresholds, and correlates `GetProcessTimes` sustained CPU saturation ($\ge 65\%$) with Stratum ports/domains and persistent micro-flows (`Cryptomining`).
+- **Real-Time Bilingual Warning System:** Live Coral Threat Warning Banner (with `View Details`, smart Attacker-IP / App / Lockdown 1-click response, and `Dismiss`), in-app Toasts, rate-limited Win32 System Tray balloons, dynamic `Security & Threats (N)` tab badge, inline app-row threat tags, and active detection in both Elevated WFP Service and Unprivileged Monitor Mode.
+
+---
+
+## 11. Managed Admin Deployment & Tamper-Proof Standard-User Mode — Option B (`managed.rs`, `service_scm.rs`, `ipc_server.rs`, `wfp.rs`)
+- **Admin Managed Installer & Anti-Uninstall (`tete-service.exe --install-managed` / `--uninstall-managed`):**
+  - Installs immutable binaries into `C:\Program Files\Tete\` (Protected NTFS DACL: `SY:GA`, `BA:GA`, `BU:GXGR` — Standard Users have Read & Execute only) and locks `C:\ProgramData\Tete\firewall.db` to `SY:GA` + `BA:GA` only.
+  - Registers machine-wide `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Tete` pointing to `--uninstall-managed`, which triggers Windows UAC Administrator elevation when invoked unprivileged — preventing Standard Users from uninstalling via Windows Settings.
+- **SCM Hardening & Persistent WFP Mode:**
+  - Hardens the `TeteService` SCM object DACL (`SetServiceObjectSecurity`) so Interactive Users have query-only rights (no Stop/Delete/Reconfigure), enables `SERVICE_FAILURE_ACTIONS_FLAG` (`fFailureActionsOnNonCrashFailures = TRUE`) for 1000ms auto-restart, and switches `WfpEngine::open(true)` to `FWPM_*_FLAG_PERSISTENT` filters so blocking rules stay enforced across reboots and restarts until explicit Admin uninstall/teardown.
+- **Kernel-Verified Named Pipe RBAC (Option B — One-Way Self-Defense):**
+  - `ipc_server.rs` inspects every connecting client's PID via `GetNamedPipeClientProcessId` and verifies elevated Administrator/LocalSystem token membership (`OpenProcessToken` + `TokenElevation` + `CheckTokenMembership`).
+  - Under `managed_mode == true`, `StandardUser` clients can monitor traffic, view history, import offline threat indicators, and add **one-way `Block` rules** on new threats, while `Allow`, `DeleteRule`, `ToggleRule`, `RemoveAppRule`, shield weakening, `PurgeAllWfpFilters`, and `ShutdownDaemon` are authoritatively denied by `engine.rs`.
+- **Session-0 Anti-Kill UI Watchdog & 1-Click Admin Console (`--admin-console`):**
+  - In Managed Service Mode, a 3-second watchdog spawns `tete.exe --minimized` into the active desktop session via `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken` + `CreateProcessAsUserW`, sets process object **Owner = `SYSTEM`** and a Protected DACL stripping `PROCESS_TERMINATE`/`WRITE_DAC` (`Task Manager` -> `Access Denied`), and hides `"Quit"` from the System Tray.
+  - Administrators can click **Unlock Admin (UAC)** to launch an elevated `tete.exe --admin-console` window that exits cleanly on close so no elevated console lingers in the Standard User's tray.
+
+---
+
+## 12. Portable-First Storage & Automatic `%LOCALAPPDATA%` Read-Only Fallback (`db.rs`, `i18n.rs`, `ipc_client.rs`)
+- **Zero-Install Portable Mode (`<exe_dir>\data\`):** Extracting the 2 binaries (`tete.exe`, `tete-service.exe`) into any writable folder or USB drive automatically stores `firewall.db` (+ WAL/SHM), `threat_feeds\custom_blocklist.txt`, and `ui_prefs.json` inside `./data/` next to the executable.
+- **Automatic Read-Only Fallback (`%LOCALAPPDATA%\Tete\`):** Before writing, `resolve_portable_data_dir()` probes real directory/file writability (creating, flushing, and deleting a unique probe file, and checking read-only attributes on existing target files) and excludes protected system roots (`Program Files`, `Program Files (x86)`, `Windows`). Whenever `<exe_dir>` is read-only or restricted, storage seamlessly switches to `%LOCALAPPDATA%\Tete\` (seeding any bundled read-only `./data/` file on first run with its read-only bit cleared).
+- **Split-Account UAC Consistency:** 1-click elevation (`launch_elevated_service`) passes `--daemon --db "<resolved_db_path>"` so the elevated WFP daemon and Standard User UI always share the exact same database path.
+
+## 13. Package 5 — Resource Monitor, Process Risk & Persistence Scanner (`sysres.rs`, `autoruns.rs`)
+Ideas adapted from the open-source Argus task manager (no code copied).
+- **Process sampler** (`spawn_process_sampler`, 2 s on its own thread): Toolhelp snapshot + per-process CPU / private bytes / working set / I/O / handle and thread counts, plus machine gauges (CPU, RAM, commit, aggregate I/O) → `ServerEvent::ProcessTick`. A process is identified by `(PID, creation FILETIME)` so actions survive PID reuse.
+- **Resource-hog analyzer** (`ResourceHogAnalyzer`): CPU hog (≥0.9 core or ≥40 % of the machine sustained 60 s, hysteresis), RAM hog (private ≥ max(2 GiB, 25 % RAM)), disk I/O hog (≥64 MiB/s for 120 s). Leak detection uses *floors* (per-30 s segment minimums over ≥10 min) so GC spikes never trigger; memory and handle leaks require a monotonically rising floor.
+- **Process risk** (`evaluate_process_risk`): look-alike system names (Damerau-Levenshtein 1), wrong parent for core processes (lsass/services/svchost/…), deleted image, double extension / `.scr`, unsigned binary in AppData/ProgramData, suspicious command lines (encoded PowerShell, LOLBins), Office/browser → shell lineage, unsigned sustained-CPU process (miner). High-risk processes and hogs become `SuspiciousProcess` / `ResourceAbuse` findings (deduplicated).
+- **Terminate** (`ClientRequest::TerminateProcess`): rechecks creation time, refuses PID ≤ 4, critical system processes and Tete itself; admin-only in Managed Mode.
+- **Autoruns scanner** (`scan_autoruns`, on demand + 60 s after start + every 30 min): Run/RunOnce/Policies (HKLM 64/32-bit, every HKU hive, StartupApproved state), Startup folders (`.lnk` targets parsed), auto-start services/drivers and `ServiceDll`, Task Scheduler XML, Winlogon Shell/Userinit, IFEO Debugger, SilentProcessExit, AppInit_DLLs. Each image is resolved (env vars, script-host payloads) and Authenticode-verified; enabled High-Risk entries raise `SuspiciousPersistence` findings → `ServerEvent::AutorunsReport`.
+- **UI**: tabs *Processes & Resources* (gauges, search, risky/hog filters, sort, Block Net / End) and *Startup & Persistence* (scan, hide Microsoft). The unprivileged fallback runs the same sampler and scanner in-process.
+- **Offline file IOCs** (`filescan.rs`): SHA-256 malware-hash list (plain, `hash ; tag`, MalwareBazaar CSV) plus a dependency-light **YARA-lite** engine (text strings `ascii/wide/nocase`, hex with `??` and `[n]`, `any/all/N of`, `filesize`, `uint8/16/32[be]`, boolean logic; anything else is rejected, never mis-evaluated). Only running images and autostart files are scanned: Microsoft-signed skipped, vendor-signed hash-only, unsigned ≤32 MiB fully scanned. One 1 MiB-chunk read pass feeds SHA-256 and a single Aho-Corasick automaton of rule atoms; verdicts are cached by path + size + mtime; the worker thread runs in Windows background mode. Feeds live in `<data>/threat_feeds/hash_iocs.txt`, `hashes/*.txt|csv`, `yara/*.yar|yara`, and the Security tab import box accepts hashes and rules. Hits raise `KnownMalware` findings and force High Risk.
+- **MalwareBazaar feed (manual)**: Threat-Intel card → "Update MalwareBazaar Feed" (`ClientRequest::UpdateMalwareFeed`, `feeds.rs`). Downloads `https://mb-api.abuse.ch/v2/files/exports/{AUTH-KEY}/recent.csv` (last 48 h) via WinHTTP (system proxy, TLS validation), ≥5 min between fetches, 64 MB cap, zip exports rejected. The free abuse.ch Auth-Key is stored DPAPI-encrypted (machine scope) in `threat_feeds/abusech.key`; the CSV is saved as `threat_feeds/hashes/malwarebazaar_recent.csv` and merged into the live `FileScanner`.
+- **Launch-time scan**: the ETW session also enables `Microsoft-Windows-Kernel-Process` (ProcessStart, keyword 0x10). New PIDs are resolved to image paths and pushed to the *front* of the scanner queue (`scan_new_image`, signature verified by the worker); hits raise `KnownMalware` immediately (auto-quarantined when "auto block threats" is on). Without ETW, processes first seen after the initial sample still jump the queue via `lookup_priority`.
+- **Seed hash pack**: `crates/firewall-service/data/seed_hashes.bin` (XOR 0xA5 of `seed_hashes.txt`, embedded with `include_bytes!` so tool names are not plain strings in Tete's exe — Defender blocked the test binary otherwise). Built by `python -I tools/build_seed_hashes.py` from the official GitHub releases of mimikatz, kekeo, LaZagne, XMRig and SharpHound (latest 25 releases each; hashed in memory, nothing written to disk). These binaries keep their hashes for years, unlike daily malware feeds. Hash tags are interned (`Arc<str>`) so large feeds cost ~1 pointer per hash for the tag.
+- **YARA-lite engine** (`crates/firewall-service/src/yara/`): own parser + evaluator on top of `aho-corasick` (no libyara / wasmtime). Supports text strings (`ascii`, `wide`, `nocase`, `fullword`), hex strings (`??`, nibbles, `~XX`, `[n]`, `[n-m]`, `[n-]`, alternatives), full condition language (arithmetic, bitwise, `#`/`@`/`!`, `at`/`in`, `of`/`for`, `none`, `%`, rule references, `global`/`private`, `defined`), LOKI externals `filename`/`filepath`/`extension`, and a `pe` subset (headers, sections, imports, exports, `imphash()`, unsigned check). Regex / `xor` / `base64` strings are rejected; other module fields evaluate to *undefined* (Kleene logic), so unsupported parts can only cause a miss, never a false hit. Atoms must be selective (uncommon bytes); verification has a per-pattern budget (a string that exceeds it becomes undefined) and a per-file cap. Accepts ~95 % of signature-base (`cargo run --release -p firewall-service --example yara_compat -- <dir>`).
+- **Rule pack**: shipped as `tete-rules.pack` next to `tete-service.exe` (source: `crates/firewall-service/data/yara_pack.bin`; copied by the managed installer, removed by uninstall). It is a separate data file, encrypted with the xorshift keystream `filescan::pack_cipher`, because embedding 6 MB of malware signatures in the exe got it flagged by Defender's ML (`!AMTB`). Built by `examples/yara_pack.rs` from signature-base (DRL 1.1): PE-relevant files only, rules with a foreign `license` meta dropped, then every rule firing on — or too slow for — a clean corpus (System32 + Program Files) dropped; report in `data/yara_pack.txt`. Match reasons keep the rule author (`YARA rule match: X (by Author)`), as DRL 1.1 requires.
+- **Shipping the rule pack**: `crates/firewall-service/build.rs` copies `data/yara_pack.bin` to `target/<profile>/tete-rules.pack` on every build; `python -I tools/package_release.py` builds release and assembles `dist/Tete/` (`tete-service.exe`, `tete.exe`, `tete-rules.pack`, `THIRD_PARTY_NOTICES.txt` with the DRL 1.1 attribution, `SHA256SUMS.txt`).
+- **`math` module**: `entropy`, `mean`, `deviation`, `count`, `percentage`, `mode` (file ranges ≤ 64 MiB or strings; histograms cached per scan), `in_range`, `min`, `max`, `abs`, `to_number`. Ranges outside the file are undefined, as in YARA.

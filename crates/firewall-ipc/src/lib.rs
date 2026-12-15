@@ -1,0 +1,866 @@
+pub mod ring;
+
+use serde::{Deserialize, Serialize};
+
+pub use ring::{BandwidthRing, BandwidthSample};
+
+/// Default local Windows Named Pipe exposed by `tete-service`.
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\TeteV1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Protocol {
+    TcpV4,
+    TcpV6,
+    UdpV4,
+    UdpV6,
+}
+
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Protocol::TcpV4 => "TCP",
+            Protocol::TcpV6 => "TCP6",
+            Protocol::UdpV4 => "UDP",
+            Protocol::UdpV6 => "UDP6",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RuleAction {
+    Allow,
+    Block,
+}
+
+impl RuleAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleAction::Allow => "allow",
+            RuleAction::Block => "block",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "allow" => Some(RuleAction::Allow),
+            "block" => Some(RuleAction::Block),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RuleDirection {
+    Outbound,
+    Inbound,
+    Both,
+}
+
+impl RuleDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleDirection::Outbound => "outbound",
+            RuleDirection::Inbound => "inbound",
+            RuleDirection::Both => "both",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "outbound" => Some(RuleDirection::Outbound),
+            "inbound" => Some(RuleDirection::Inbound),
+            "both" => Some(RuleDirection::Both),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleTarget {
+    App { app_path: String },
+    Domain { domain: String },
+    Ip { ip: String },
+}
+
+impl RuleTarget {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            RuleTarget::App { .. } => "app",
+            RuleTarget::Domain { .. } => "domain",
+            RuleTarget::Ip { .. } => "ip",
+        }
+    }
+
+    pub fn value_str(&self) -> &str {
+        match self {
+            RuleTarget::App { app_path } => app_path,
+            RuleTarget::Domain { domain } => domain,
+            RuleTarget::Ip { ip } => ip,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ClientRole {
+    #[default]
+    Admin,
+    StandardUser,
+}
+
+impl ClientRole {
+    pub fn is_admin(self) -> bool {
+        matches!(self, ClientRole::Admin)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum StorageMode {
+    #[default]
+    PortableExeDir,
+    LocalAppDataFallback,
+    ManagedProgramData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallRule {
+    pub id: i64,
+    pub target: RuleTarget,
+    pub action: RuleAction,
+    pub direction: RuleDirection,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub note: Option<String>,
+    #[serde(default)]
+    pub locked_by_admin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionSnapshot {
+    pub protocol: Protocol,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub remote_hostname: Option<String>,
+    pub state: String,
+    pub pid: u32,
+    pub app_path: String,
+    pub app_name: String,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TrustLevel {
+    SystemTrusted,
+    VerifiedPublisher,
+    #[default]
+    Unsigned,
+    Suspicious,
+    HighRisk,
+}
+
+impl TrustLevel {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            TrustLevel::SystemTrusted => "SYSTEM",
+            TrustLevel::VerifiedPublisher => "SIGNED",
+            TrustLevel::Unsigned => "UNSIGNED",
+            TrustLevel::Suspicious => "SUSPICIOUS",
+            TrustLevel::HighRisk => "HIGH RISK",
+        }
+    }
+
+    pub fn severity_rank(self) -> u8 {
+        match self {
+            TrustLevel::SystemTrusted => 0,
+            TrustLevel::VerifiedPublisher => 1,
+            TrustLevel::Unsigned => 2,
+            TrustLevel::Suspicious => 3,
+            TrustLevel::HighRisk => 4,
+        }
+    }
+
+    pub fn is_risky_or_unsigned(self) -> bool {
+        matches!(
+            self,
+            TrustLevel::Unsigned | TrustLevel::Suspicious | TrustLevel::HighRisk
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SecurityFindingKind {
+    BinaryTampered,
+    DllSideLoading,
+    SuspiciousLineage,
+    UnbackedRwxMemory,
+    ThreatIntelMatch,
+    DnsDga,
+    DnsTunneling,
+    C2Beaconing,
+    DataExfiltration,
+    LanPortScan,
+    ZeroLeakBlocked,
+    ArpSpoofMitm,
+    InboundAttack,
+    SuspiciousListener,
+    PhishingHomograph,
+    SuspiciousCommandLine,
+    DirectIpC2,
+    BotnetFanout,
+    Cryptomining,
+    /// Running process scored High Risk by the process inventory heuristics
+    /// (masquerading, look-alike names, deleted image, parent mismatch...).
+    SuspiciousProcess,
+    /// Untrusted process abusing CPU / RAM / handles / disk I/O.
+    ResourceAbuse,
+    /// High-risk autostart entry (Run keys, services, tasks, Winlogon, IFEO...).
+    SuspiciousPersistence,
+    /// Running image or autostart file matched an offline SHA-256 IOC or a YARA-lite rule.
+    KnownMalware,
+}
+
+impl SecurityFindingKind {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            SecurityFindingKind::BinaryTampered => "TAMPERED",
+            SecurityFindingKind::DllSideLoading => "DLL SIDELOAD",
+            SecurityFindingKind::SuspiciousLineage => "LINEAGE",
+            SecurityFindingKind::UnbackedRwxMemory => "RWX MEM",
+            SecurityFindingKind::ThreatIntelMatch => "THREAT INTEL",
+            SecurityFindingKind::DnsDga => "DGA DNS",
+            SecurityFindingKind::DnsTunneling => "DNS TUNNEL",
+            SecurityFindingKind::C2Beaconing => "C2 BEACON",
+            SecurityFindingKind::DataExfiltration => "EXFILTRATION",
+            SecurityFindingKind::LanPortScan => "LAN SCAN",
+            SecurityFindingKind::ZeroLeakBlocked => "ZERO-LEAK",
+            SecurityFindingKind::ArpSpoofMitm => "ARP MITM",
+            SecurityFindingKind::InboundAttack => "INBOUND ATK",
+            SecurityFindingKind::SuspiciousListener => "BIND SHELL",
+            SecurityFindingKind::PhishingHomograph => "PHISHING IDN",
+            SecurityFindingKind::SuspiciousCommandLine => "MAL-CMDLINE",
+            SecurityFindingKind::DirectIpC2 => "DIRECT-IP C2",
+            SecurityFindingKind::BotnetFanout => "BOTNET SCAN",
+            SecurityFindingKind::Cryptomining => "CRYPTOMINER",
+            SecurityFindingKind::SuspiciousProcess => "SUSP PROCESS",
+            SecurityFindingKind::ResourceAbuse => "RESOURCE ABUSE",
+            SecurityFindingKind::SuspiciousPersistence => "PERSISTENCE",
+            SecurityFindingKind::KnownMalware => "MALWARE IOC",
+        }
+    }
+
+    /// True when the threat originates from an external/LAN attacking IP targeting this host.
+    pub fn is_inbound_ip_attack(self) -> bool {
+        matches!(self, SecurityFindingKind::InboundAttack)
+    }
+
+    /// True when the threat is a Layer-2 LAN/ARP spoofing attack without a local offending `.exe`.
+    pub fn is_l2_network_attack(self) -> bool {
+        matches!(self, SecurityFindingKind::ArpSpoofMitm)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityFinding {
+    pub id: u64,
+    pub timestamp_unix: i64,
+    pub kind: SecurityFindingKind,
+    pub severity: TrustLevel,
+    pub app_path: String,
+    pub app_name: String,
+    pub pid: u32,
+    pub target: String,
+    pub detail: String,
+    pub auto_blocked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppTrafficRow {
+    pub app_path: String,
+    pub app_name: String,
+    pub active_connections: u32,
+    pub primary_remote: String,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub session_rx_bytes: u64,
+    pub session_tx_bytes: u64,
+    pub rule_action: Option<RuleAction>,
+    pub last_seen_unix: i64,
+    #[serde(default)]
+    pub trust_level: TrustLevel,
+    #[serde(default)]
+    pub publisher: Option<String>,
+    #[serde(default)]
+    pub risk_score: u8,
+    #[serde(default)]
+    pub risk_reasons: Vec<String>,
+    #[serde(default)]
+    pub sha256_prefix: Option<String>,
+    #[serde(default)]
+    pub parent_name: Option<String>,
+    #[serde(default)]
+    pub active_findings: Vec<SecurityFindingKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertPrompt {
+    pub alert_id: u64,
+    pub app_path: String,
+    pub app_name: String,
+    pub pid: u32,
+    pub protocol: Protocol,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub remote_hostname: Option<String>,
+    pub timestamp_unix: i64,
+    pub quarantined: bool,
+    #[serde(default)]
+    pub trust_level: TrustLevel,
+    #[serde(default)]
+    pub publisher: Option<String>,
+    #[serde(default)]
+    pub risk_score: u8,
+    #[serde(default)]
+    pub risk_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HistoryWindow {
+    Today,
+    Days7,
+    Days30,
+}
+
+impl HistoryWindow {
+    pub fn label(self) -> &'static str {
+        match self {
+            HistoryWindow::Today => "Today",
+            HistoryWindow::Days7 => "7 Days",
+            HistoryWindow::Days30 => "30 Days",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUsageSummary {
+    pub app_path: String,
+    pub app_name: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+    pub conn_count: u64,
+    pub rule_action: Option<RuleAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HourlyBucketPoint {
+    pub bucket_hour_utc: i64,
+    pub label: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceMode {
+    ElevatedWfpEtw,
+    ElevatedWfpIpHelper,
+    UnprivilegedFallback,
+}
+
+impl ServiceMode {
+    pub fn is_wfp_active(self) -> bool {
+        matches!(
+            self,
+            ServiceMode::ElevatedWfpEtw | ServiceMode::ElevatedWfpIpHelper
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceMode::ElevatedWfpEtw => "WFP + ETW Active",
+            ServiceMode::ElevatedWfpIpHelper => "WFP + IP Helper Active",
+            ServiceMode::UnprivilegedFallback => "Monitor Mode (Unprivileged)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientRequest {
+    Subscribe,
+    SetAppRule {
+        app_path: String,
+        app_name: String,
+        action: RuleAction,
+        direction: RuleDirection,
+    },
+    RemoveAppRule {
+        app_path: String,
+    },
+    AddDomainOrIpRule {
+        target: RuleTarget,
+        action: RuleAction,
+        direction: RuleDirection,
+        note: Option<String>,
+    },
+    ToggleRule {
+        rule_id: i64,
+        enabled: bool,
+    },
+    DeleteRule {
+        rule_id: i64,
+    },
+    SetAlertMode {
+        enabled: bool,
+        quarantine_unknown: bool,
+    },
+    ResolveAlert {
+        alert_id: u64,
+        action: RuleAction,
+        remember: bool,
+    },
+    SetLockdown {
+        enabled: bool,
+    },
+    SetProtectionSettings {
+        alert_mode: bool,
+        quarantine_unknown: bool,
+        lockdown: bool,
+        zero_leak_whitelist: bool,
+        block_doh_bypass: bool,
+        auto_block_threats: bool,
+    },
+    SetManagedMode {
+        enabled: bool,
+    },
+    ImportThreatFeed {
+        indicators_text: String,
+    },
+    ClearSecurityFindings,
+    QueryHistory {
+        window: HistoryWindow,
+    },
+    PurgeAllWfpFilters,
+    ShutdownDaemon,
+    /// Enumerate autostart / persistence entries; answered with `AutorunsReport`.
+    ScanAutoruns,
+    /// End a process instance; `create_time` must match to defeat PID reuse.
+    TerminateProcess {
+        pid: u32,
+        create_time: u64,
+    },
+    /// Download the MalwareBazaar "recent" SHA-256 feed. A non-empty `auth_key` is stored
+    /// (DPAPI-encrypted) first; otherwise the saved key is used.
+    UpdateMalwareFeed {
+        #[serde(default)]
+        auth_key: Option<String>,
+    },
+}
+
+/// Machine-wide resource gauges, sampled on every process tick.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct SystemResources {
+    /// Whole-machine CPU utilisation (`0.0..=100.0`).
+    pub cpu_percent: f32,
+    pub logical_cpus: u32,
+    pub mem_total_bytes: u64,
+    pub mem_used_bytes: u64,
+    pub commit_used_bytes: u64,
+    pub commit_limit_bytes: u64,
+    pub process_count: u32,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    /// Sum of per-process read transfer rates (file + device + network I/O).
+    pub io_read_bps: u64,
+    /// Sum of per-process write transfer rates.
+    pub io_write_bps: u64,
+}
+
+/// Kind of resource abuse currently observed for a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceHogKind {
+    /// Sustained high share of total machine CPU.
+    CpuHog,
+    /// Private memory above an absolute / relative ceiling.
+    MemoryHog,
+    /// Private memory floor growing steadily over >= 10 minutes.
+    MemoryLeak,
+    /// Handle-count floor growing steadily, or an extreme handle count.
+    HandleLeak,
+    /// Sustained heavy read/write I/O throughput.
+    DiskIoHog,
+}
+
+impl ResourceHogKind {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            ResourceHogKind::CpuHog => "CPU HOG",
+            ResourceHogKind::MemoryHog => "RAM HOG",
+            ResourceHogKind::MemoryLeak => "MEM LEAK",
+            ResourceHogKind::HandleLeak => "HANDLE LEAK",
+            ResourceHogKind::DiskIoHog => "DISK I/O",
+        }
+    }
+}
+
+/// One running process with live resource counters and offline risk assessment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub parent_pid: u32,
+    /// Process creation `FILETIME` (100 ns ticks); with `pid` it identifies the
+    /// process instance and guards actions against PID reuse.
+    pub create_time: u64,
+    pub name: String,
+    /// Full image path, or the bare name when the process cannot be opened.
+    pub path: String,
+    pub parent_name: Option<String>,
+    /// Share of whole-machine CPU (`0.0..=100.0`, Task Manager semantics).
+    pub cpu_percent: f32,
+    pub working_set_bytes: u64,
+    pub private_bytes: u64,
+    pub io_read_bps: u64,
+    pub io_write_bps: u64,
+    pub handle_count: u32,
+    pub thread_count: u32,
+    pub net_connections: u32,
+    pub trust_level: TrustLevel,
+    pub publisher: Option<String>,
+    pub risk_score: u8,
+    pub risk_reasons: Vec<String>,
+    pub hogs: Vec<ResourceHogKind>,
+}
+
+/// Where an autostart (persistence) entry is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AutorunLocation {
+    RunKey,
+    RunOnceKey,
+    StartupFolder,
+    Service,
+    Driver,
+    ScheduledTask,
+    Winlogon,
+    IfeoDebugger,
+    SilentProcessExit,
+    AppInitDlls,
+}
+
+impl AutorunLocation {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            AutorunLocation::RunKey => "RUN KEY",
+            AutorunLocation::RunOnceKey => "RUNONCE",
+            AutorunLocation::StartupFolder => "STARTUP",
+            AutorunLocation::Service => "SERVICE",
+            AutorunLocation::Driver => "DRIVER",
+            AutorunLocation::ScheduledTask => "TASK",
+            AutorunLocation::Winlogon => "WINLOGON",
+            AutorunLocation::IfeoDebugger => "IFEO",
+            AutorunLocation::SilentProcessExit => "SILENT EXIT",
+            AutorunLocation::AppInitDlls => "APPINIT",
+        }
+    }
+}
+
+/// One autostart entry with its resolved image and offline risk assessment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutorunEntry {
+    pub location: AutorunLocation,
+    /// Value name, service name, task path or startup file name.
+    pub name: String,
+    /// Registry key or file the entry was read from.
+    pub source: String,
+    /// Raw command line as registered.
+    pub command: String,
+    /// Resolved executable / DLL / script that actually runs (if resolvable).
+    pub image_path: Option<String>,
+    pub image_exists: bool,
+    pub enabled: bool,
+    pub trust_level: TrustLevel,
+    pub publisher: Option<String>,
+    pub is_microsoft: bool,
+    pub risk_score: u8,
+    pub risk_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    InitialState {
+        service_mode: ServiceMode,
+        alert_mode: bool,
+        quarantine_unknown: bool,
+        lockdown: bool,
+        #[serde(default)]
+        zero_leak_whitelist: bool,
+        #[serde(default)]
+        block_doh_bypass: bool,
+        #[serde(default)]
+        auto_block_threats: bool,
+        #[serde(default)]
+        managed_mode: bool,
+        #[serde(default)]
+        client_role: ClientRole,
+        #[serde(default)]
+        storage_mode: StorageMode,
+        #[serde(default)]
+        storage_dir: String,
+        #[serde(default)]
+        threat_intel_count: usize,
+        #[serde(default)]
+        findings: Vec<SecurityFinding>,
+        rules: Vec<FirewallRule>,
+        pending_alerts: Vec<AlertPrompt>,
+        history_today: Vec<AppUsageSummary>,
+        hourly_today: Vec<HourlyBucketPoint>,
+    },
+    TelemetryTick {
+        timestamp_ms: u64,
+        total_rx_bps: u64,
+        total_tx_bps: u64,
+        active_apps: Vec<AppTrafficRow>,
+        connections: Vec<ConnectionSnapshot>,
+    },
+    RulesUpdated {
+        rules: Vec<FirewallRule>,
+    },
+    AlertRaised {
+        alert: AlertPrompt,
+    },
+    AlertResolved {
+        alert_id: u64,
+    },
+    SettingsUpdated {
+        alert_mode: bool,
+        quarantine_unknown: bool,
+        lockdown: bool,
+        #[serde(default)]
+        zero_leak_whitelist: bool,
+        #[serde(default)]
+        block_doh_bypass: bool,
+        #[serde(default)]
+        auto_block_threats: bool,
+        #[serde(default)]
+        managed_mode: bool,
+    },
+    SecurityFindingRaised {
+        finding: SecurityFinding,
+    },
+    ThreatIntelUpdated {
+        total_indicators: usize,
+    },
+    HistoryReport {
+        window: HistoryWindow,
+        apps: Vec<AppUsageSummary>,
+        buckets: Vec<HourlyBucketPoint>,
+    },
+    OperationResult {
+        ok: bool,
+        message: String,
+    },
+    /// Process inventory + machine resource gauges (every ~2 s).
+    ProcessTick {
+        system: SystemResources,
+        processes: Vec<ProcessRow>,
+    },
+    /// Result of `ClientRequest::ScanAutoruns`, sorted by descending risk.
+    AutorunsReport {
+        entries: Vec<AutorunEntry>,
+    },
+}
+
+/// Encode a message as a single newline-delimited JSON frame.
+pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {
+    let mut bytes = serde_json::to_vec(msg)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Decode a single newline-delimited JSON frame.
+pub fn decode_frame<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T, serde_json::Error> {
+    serde_json::from_str(line.trim_end_matches(&['\r', '\n'][..]))
+}
+
+/// Format a byte count into a concise human-readable string.
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else if b < TB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.2} TB", b / TB)
+    }
+}
+
+/// Format a bytes-per-second throughput rate into a concise human-readable string.
+pub fn format_rate(bps: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let b = bps as f64;
+    if bps < 1024 {
+        format!("{bps} B/s")
+    } else if b < MB {
+        format!("{:.1} KB/s", b / KB)
+    } else if b < GB {
+        format!("{:.2} MB/s", b / MB)
+    } else {
+        format!("{:.2} GB/s", b / GB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ndjson_roundtrip_client_requests() {
+        let requests = vec![
+            ClientRequest::Subscribe,
+            ClientRequest::SetAppRule {
+                app_path: r"C:\Program Files\App\app.exe".into(),
+                app_name: "app.exe".into(),
+                action: RuleAction::Block,
+                direction: RuleDirection::Both,
+            },
+            ClientRequest::AddDomainOrIpRule {
+                target: RuleTarget::Domain {
+                    domain: "telemetry.example.com".into(),
+                },
+                action: RuleAction::Block,
+                direction: RuleDirection::Outbound,
+                note: Some("Block telemetry".into()),
+            },
+            ClientRequest::SetAlertMode {
+                enabled: true,
+                quarantine_unknown: true,
+            },
+            ClientRequest::ResolveAlert {
+                alert_id: 42,
+                action: RuleAction::Allow,
+                remember: true,
+            },
+            ClientRequest::QueryHistory {
+                window: HistoryWindow::Days7,
+            },
+            ClientRequest::PurgeAllWfpFilters,
+            ClientRequest::ScanAutoruns,
+            ClientRequest::UpdateMalwareFeed {
+                auth_key: Some("k".repeat(32)),
+            },
+            ClientRequest::TerminateProcess {
+                pid: 4242,
+                create_time: 133_000_000_000_000_000,
+            },
+        ];
+
+        for req in requests {
+            let encoded = encode_frame(&req).expect("encode");
+            assert!(encoded.ends_with(b"\n"));
+            let line = std::str::from_utf8(&encoded).expect("utf8");
+            let decoded: ClientRequest = decode_frame(line).expect("decode");
+            assert_eq!(req, decoded);
+        }
+    }
+
+    #[test]
+    fn ndjson_roundtrip_server_events() {
+        let ev = ServerEvent::TelemetryTick {
+            timestamp_ms: 1_700_000_000_000,
+            total_rx_bps: 1_500_000,
+            total_tx_bps: 250_000,
+            active_apps: vec![AppTrafficRow {
+                app_path: r"C:\Windows\System32\svchost.exe".into(),
+                app_name: "svchost.exe".into(),
+                active_connections: 3,
+                primary_remote: "1.1.1.1:443".into(),
+                rx_bps: 1024,
+                tx_bps: 512,
+                session_rx_bytes: 50_000,
+                session_tx_bytes: 20_000,
+                rule_action: Some(RuleAction::Allow),
+                last_seen_unix: 1_700_000_000,
+                trust_level: TrustLevel::SystemTrusted,
+                publisher: Some("Microsoft Windows".into()),
+                risk_score: 0,
+                risk_reasons: vec![],
+                sha256_prefix: Some("a1b2c3d4e5f60708".into()),
+                parent_name: Some("services.exe".into()),
+                active_findings: vec![],
+            }],
+            connections: vec![],
+        };
+        let encoded = encode_frame(&ev).expect("encode");
+        let decoded: ServerEvent =
+            decode_frame(std::str::from_utf8(&encoded).unwrap()).expect("decode");
+        assert_eq!(ev, decoded);
+
+        let proc_ev = ServerEvent::ProcessTick {
+            system: SystemResources {
+                cpu_percent: 42.5,
+                logical_cpus: 8,
+                mem_total_bytes: 16 << 30,
+                mem_used_bytes: 9 << 30,
+                commit_used_bytes: 12 << 30,
+                commit_limit_bytes: 24 << 30,
+                process_count: 210,
+                thread_count: 3100,
+                handle_count: 98_000,
+                io_read_bps: 1_000_000,
+                io_write_bps: 250_000,
+            },
+            processes: vec![ProcessRow {
+                pid: 4242,
+                parent_pid: 1000,
+                create_time: 133_000_000_000_000_000,
+                name: "xmrig.exe".into(),
+                path: r"C:\Users\A\AppData\Roaming\xmrig.exe".into(),
+                parent_name: Some("explorer.exe".into()),
+                cpu_percent: 87.5,
+                working_set_bytes: 300 << 20,
+                private_bytes: 280 << 20,
+                io_read_bps: 0,
+                io_write_bps: 0,
+                handle_count: 400,
+                thread_count: 9,
+                net_connections: 1,
+                trust_level: TrustLevel::HighRisk,
+                publisher: None,
+                risk_score: 75,
+                risk_reasons: vec!["Unsigned process with sustained high CPU".into()],
+                hogs: vec![ResourceHogKind::CpuHog],
+            }],
+        };
+        let encoded = encode_frame(&proc_ev).expect("encode");
+        let decoded: ServerEvent =
+            decode_frame(std::str::from_utf8(&encoded).unwrap()).expect("decode");
+        assert_eq!(proc_ev, decoded);
+    }
+
+    #[test]
+    fn format_bytes_and_rates() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(842), "842 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+
+        assert_eq!(format_rate(0), "0 B/s");
+        assert_eq!(format_rate(1024), "1.0 KB/s");
+        assert_eq!(format_rate(2 * 1024 * 1024), "2.00 MB/s");
+    }
+}

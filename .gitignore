@@ -1,0 +1,8 @@
+/target/
+/dist/
+/.agents/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,1008 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use firewall_ipc::{
+    AppUsageSummary, FirewallRule, HistoryWindow, HourlyBucketPoint, RuleAction, RuleDirection,
+    RuleTarget, StorageMode,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceSettings {
+    pub alert_mode: bool,
+    pub quarantine_unknown: bool,
+    pub lockdown: bool,
+    pub zero_leak_whitelist: bool,
+    pub block_doh_bypass: bool,
+    pub auto_block_threats: bool,
+    pub managed_mode: bool,
+}
+
+impl Default for ServiceSettings {
+    fn default() -> Self {
+        Self {
+            alert_mode: false,
+            quarantine_unknown: true,
+            lockdown: false,
+            zero_leak_whitelist: false,
+            block_doh_bypass: false,
+            auto_block_threats: true,
+            managed_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownAppIdentity {
+    pub decision: String,
+    pub sha256: Option<String>,
+    pub signer_thumbprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownAppState {
+    NewApp,
+    Allowed,
+    Blocked,
+    Pending,
+}
+
+#[derive(Debug, Default)]
+pub struct UsageAccumulator {
+    /// Key: (bucket_hour_utc, app_path) -> (app_name, rx_bytes, tx_bytes, conn_count)
+    entries: HashMap<(i64, String), (String, u64, u64, u64)>,
+}
+
+impl UsageAccumulator {
+    pub fn record(
+        &mut self,
+        now_unix: i64,
+        app_path: &str,
+        app_name: &str,
+        rx_delta: u64,
+        tx_delta: u64,
+        conn_count: u64,
+    ) {
+        if rx_delta == 0 && tx_delta == 0 && conn_count == 0 {
+            return;
+        }
+        let bucket = (now_unix / 3600) * 3600;
+        let entry = self
+            .entries
+            .entry((bucket, app_path.to_string()))
+            .or_insert_with(|| (app_name.to_string(), 0, 0, 0));
+        entry.1 = entry.1.saturating_add(rx_delta);
+        entry.2 = entry.2.saturating_add(tx_delta);
+        entry.3 = entry.3.max(conn_count);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn drain(&mut self) -> Vec<(i64, String, String, u64, u64, u64)> {
+        self.entries
+            .drain()
+            .map(|((bucket, path), (name, rx, tx, conns))| (bucket, path, name, rx, tx, conns))
+            .collect()
+    }
+}
+
+pub struct FirewallDb {
+    conn: Connection,
+}
+
+impl FirewallDb {
+    /// Open or create the embedded SQLite database in WAL mode.
+    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        let db = Self { conn };
+        db.configure_and_migrate()?;
+        Ok(db)
+    }
+
+    /// Canonical machine-wide managed database path (`C:\ProgramData\Tete\firewall.db`).
+    pub fn managed_db_path() -> PathBuf {
+        let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        PathBuf::from(base).join("Tete").join("firewall.db")
+    }
+
+    /// Resolve Portable-first database path (`<exe_dir>\data\firewall.db`), automatically
+    /// falling back to `%LOCALAPPDATA%\Tete\firewall.db` when the `.exe` folder
+    /// is read-only, write-denied, or inside a protected system install directory (`Program Files`).
+    pub fn default_db_location() -> (PathBuf, StorageMode) {
+        let (dir, mode) = resolve_portable_data_dir("firewall.db");
+        (dir.join("firewall.db"), mode)
+    }
+
+    /// Resolve default Portable-first storage path (with automatic `%LOCALAPPDATA%\Tete` fallback).
+    pub fn default_db_path() -> PathBuf {
+        Self::default_db_location().0
+    }
+
+    fn configure_and_migrate(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS firewall_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_kind TEXT NOT NULL CHECK(target_kind IN ('app', 'domain', 'ip')),
+                target_value TEXT NOT NULL,
+                action TEXT NOT NULL CHECK(action IN ('allow', 'block')),
+                direction TEXT NOT NULL DEFAULT 'both' CHECK(direction IN ('outbound', 'inbound', 'both')),
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                note TEXT,
+                UNIQUE(target_kind, target_value)
+            );
+
+            CREATE TABLE IF NOT EXISTS known_apps (
+                app_path TEXT PRIMARY KEY,
+                app_name TEXT NOT NULL,
+                first_seen INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                decision TEXT NOT NULL CHECK(decision IN ('allow', 'block', 'pending'))
+            );
+
+            CREATE TABLE IF NOT EXISTS traffic_hourly (
+                bucket_hour_utc INTEGER NOT NULL,
+                app_path TEXT NOT NULL,
+                app_name TEXT NOT NULL,
+                rx_bytes INTEGER NOT NULL DEFAULT 0,
+                tx_bytes INTEGER NOT NULL DEFAULT 0,
+                conn_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (bucket_hour_utc, app_path)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_traffic_hourly_bucket
+                ON traffic_hourly(bucket_hour_utc);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        // Idempotent column migrations for Binary Mutation Guard & Managed Admin Rule Locks.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE known_apps ADD COLUMN sha256 TEXT", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE known_apps ADD COLUMN signer_thumbprint TEXT",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE firewall_rules ADD COLUMN locked_by_admin INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn journal_mode(&self) -> rusqlite::Result<String> {
+        self.conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+    }
+
+    pub fn upsert_app_rule(
+        &self,
+        app_path: &str,
+        app_name: &str,
+        action: RuleAction,
+        direction: RuleDirection,
+    ) -> rusqlite::Result<FirewallRule> {
+        self.upsert_app_rule_with_lock(app_path, app_name, action, direction, false)
+    }
+
+    pub fn upsert_app_rule_with_lock(
+        &self,
+        app_path: &str,
+        app_name: &str,
+        action: RuleAction,
+        direction: RuleDirection,
+        locked_by_admin: bool,
+    ) -> rusqlite::Result<FirewallRule> {
+        let target = RuleTarget::App {
+            app_path: app_path.to_string(),
+        };
+        let rule = self.add_rule_with_lock(
+            &target,
+            action,
+            direction,
+            Some(app_name.to_string()),
+            locked_by_admin,
+        )?;
+        self.set_known_app_decision(app_path, app_name, action.as_str())?;
+        Ok(rule)
+    }
+
+    pub fn remove_app_rule(&self, app_path: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM firewall_rules WHERE target_kind = 'app' AND target_value = ?1",
+            params![app_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_rule(
+        &self,
+        target: &RuleTarget,
+        action: RuleAction,
+        direction: RuleDirection,
+        note: Option<String>,
+    ) -> rusqlite::Result<FirewallRule> {
+        self.add_rule_with_lock(target, action, direction, note, false)
+    }
+
+    pub fn add_rule_with_lock(
+        &self,
+        target: &RuleTarget,
+        action: RuleAction,
+        direction: RuleDirection,
+        note: Option<String>,
+        locked_by_admin: bool,
+    ) -> rusqlite::Result<FirewallRule> {
+        let now = now_unix();
+        let locked_i: i64 = if locked_by_admin { 1 } else { 0 };
+        self.conn.execute(
+            "
+            INSERT INTO firewall_rules (target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin)
+            VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+            ON CONFLICT(target_kind, target_value) DO UPDATE SET
+                action = excluded.action,
+                direction = excluded.direction,
+                enabled = 1,
+                note = COALESCE(excluded.note, firewall_rules.note),
+                locked_by_admin = CASE WHEN excluded.locked_by_admin = 1 THEN 1 ELSE firewall_rules.locked_by_admin END
+            ",
+            params![
+                target.kind_str(),
+                target.value_str(),
+                action.as_str(),
+                direction.as_str(),
+                now,
+                note,
+                locked_i
+            ],
+        )?;
+
+        self.conn.query_row(
+            "
+            SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin
+            FROM firewall_rules
+            WHERE target_kind = ?1 AND target_value = ?2
+            ",
+            params![target.kind_str(), target.value_str()],
+            row_to_rule,
+        )
+    }
+
+    pub fn lock_all_existing_rules_as_admin(&self) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE firewall_rules SET locked_by_admin = 1", [])?;
+        Ok(())
+    }
+
+    pub fn toggle_rule(&self, rule_id: i64, enabled: bool) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE firewall_rules SET enabled = ?1 WHERE id = ?2",
+            params![if enabled { 1 } else { 0 }, rule_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_rule(&self, rule_id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM firewall_rules WHERE id = ?1", params![rule_id])?;
+        Ok(())
+    }
+
+    pub fn clear_all_rules(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM firewall_rules", [])?;
+        Ok(())
+    }
+
+    pub fn list_rules(&self) -> rusqlite::Result<Vec<FirewallRule>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin
+            FROM firewall_rules
+            ORDER BY id DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], row_to_rule)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Check if `app_path` has been seen before. If not, registers it as `'pending'`
+    /// and returns `KnownAppState::NewApp` so Alert Mode only triggers once per `.exe`.
+    pub fn check_or_register_known_app(
+        &self,
+        app_path: &str,
+        app_name: &str,
+    ) -> rusqlite::Result<KnownAppState> {
+        let now = now_unix();
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT decision FROM known_apps WHERE app_path = ?1",
+                params![app_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match existing.as_deref() {
+            Some("allow") => {
+                let _ = self.conn.execute(
+                    "UPDATE known_apps SET last_seen = ?1 WHERE app_path = ?2",
+                    params![now, app_path],
+                );
+                Ok(KnownAppState::Allowed)
+            }
+            Some("block") => {
+                let _ = self.conn.execute(
+                    "UPDATE known_apps SET last_seen = ?1 WHERE app_path = ?2",
+                    params![now, app_path],
+                );
+                Ok(KnownAppState::Blocked)
+            }
+            Some(_) => Ok(KnownAppState::Pending),
+            None => {
+                self.conn.execute(
+                    "
+                    INSERT INTO known_apps (app_path, app_name, first_seen, last_seen, decision)
+                    VALUES (?1, ?2, ?3, ?3, 'pending')
+                    ",
+                    params![app_path, app_name, now],
+                )?;
+                Ok(KnownAppState::NewApp)
+            }
+        }
+    }
+
+    pub fn get_known_app_identity(
+        &self,
+        app_path: &str,
+    ) -> rusqlite::Result<Option<KnownAppIdentity>> {
+        self.conn
+            .query_row(
+                "SELECT decision, sha256, signer_thumbprint FROM known_apps WHERE app_path = ?1",
+                params![app_path],
+                |row| {
+                    Ok(KnownAppIdentity {
+                        decision: row.get(0)?,
+                        sha256: row.get(1)?,
+                        signer_thumbprint: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn update_known_app_identity(
+        &self,
+        app_path: &str,
+        app_name: &str,
+        decision: &str,
+        sha256: Option<&str>,
+        signer_thumbprint: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let now = now_unix();
+        self.conn.execute(
+            "
+            INSERT INTO known_apps (app_path, app_name, first_seen, last_seen, decision, sha256, signer_thumbprint)
+            VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)
+            ON CONFLICT(app_path) DO UPDATE SET
+                app_name = excluded.app_name,
+                last_seen = excluded.last_seen,
+                decision = excluded.decision,
+                sha256 = COALESCE(excluded.sha256, known_apps.sha256),
+                signer_thumbprint = COALESCE(excluded.signer_thumbprint, known_apps.signer_thumbprint)
+            ",
+            params![app_path, app_name, now, decision, sha256, signer_thumbprint],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_known_app_decision(
+        &self,
+        app_path: &str,
+        app_name: &str,
+        decision: &str,
+    ) -> rusqlite::Result<()> {
+        let now = now_unix();
+        self.conn.execute(
+            "
+            INSERT INTO known_apps (app_path, app_name, first_seen, last_seen, decision)
+            VALUES (?1, ?2, ?3, ?3, ?4)
+            ON CONFLICT(app_path) DO UPDATE SET
+                app_name = excluded.app_name,
+                last_seen = excluded.last_seen,
+                decision = excluded.decision
+            ",
+            params![app_path, app_name, now, decision],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_settings(&self) -> rusqlite::Result<ServiceSettings> {
+        let mut settings = ServiceSettings::default();
+        let mut stmt = self.conn.prepare("SELECT key, value FROM settings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            let b = v == "1" || v.eq_ignore_ascii_case("true");
+            match k.as_str() {
+                "alert_mode" => settings.alert_mode = b,
+                "quarantine_unknown" => settings.quarantine_unknown = b,
+                "lockdown" => settings.lockdown = b,
+                "zero_leak_whitelist" => settings.zero_leak_whitelist = b,
+                "block_doh_bypass" => settings.block_doh_bypass = b,
+                "auto_block_threats" => settings.auto_block_threats = b,
+                "managed_mode" => settings.managed_mode = b,
+                _ => {}
+            }
+        }
+        Ok(settings)
+    }
+
+    pub fn set_settings(&self, settings: ServiceSettings) -> rusqlite::Result<()> {
+        let pairs = [
+            ("alert_mode", settings.alert_mode),
+            ("quarantine_unknown", settings.quarantine_unknown),
+            ("lockdown", settings.lockdown),
+            ("zero_leak_whitelist", settings.zero_leak_whitelist),
+            ("block_doh_bypass", settings.block_doh_bypass),
+            ("auto_block_threats", settings.auto_block_threats),
+            ("managed_mode", settings.managed_mode),
+        ];
+        for (k, v) in pairs {
+            self.conn.execute(
+                "
+                INSERT INTO settings (key, value) VALUES (?1, ?2)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                ",
+                params![k, if v { "1" } else { "0" }],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn flush_usage_batch(
+        &mut self,
+        batch: &[(i64, String, String, u64, u64, u64)],
+    ) -> rusqlite::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "
+                INSERT INTO traffic_hourly (bucket_hour_utc, app_path, app_name, rx_bytes, tx_bytes, conn_count)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(bucket_hour_utc, app_path) DO UPDATE SET
+                    app_name = excluded.app_name,
+                    rx_bytes = traffic_hourly.rx_bytes + excluded.rx_bytes,
+                    tx_bytes = traffic_hourly.tx_bytes + excluded.tx_bytes,
+                    conn_count = MAX(traffic_hourly.conn_count, excluded.conn_count)
+                ",
+            )?;
+            for (bucket, path, name, rx, tx_bytes, conns) in batch {
+                stmt.execute(params![
+                    bucket,
+                    path,
+                    name,
+                    *rx as i64,
+                    *tx_bytes as i64,
+                    *conns as i64
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn query_history(
+        &self,
+        window: HistoryWindow,
+        now_unix: i64,
+    ) -> rusqlite::Result<(Vec<AppUsageSummary>, Vec<HourlyBucketPoint>)> {
+        let cutoff = match window {
+            HistoryWindow::Today => (now_unix / 86_400) * 86_400,
+            HistoryWindow::Days7 => now_unix - 7 * 86_400,
+            HistoryWindow::Days30 => now_unix - 30 * 86_400,
+        };
+
+        // Load enabled app rules for badge display.
+        let mut app_rules: HashMap<String, RuleAction> = HashMap::new();
+        for rule in self.list_rules()? {
+            if rule.enabled {
+                if let RuleTarget::App { app_path } = rule.target {
+                    app_rules.insert(app_path.to_lowercase(), rule.action);
+                }
+            }
+        }
+
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT app_path, app_name, SUM(rx_bytes), SUM(tx_bytes), SUM(conn_count)
+            FROM traffic_hourly
+            WHERE bucket_hour_utc >= ?1
+            GROUP BY app_path
+            ORDER BY (SUM(rx_bytes) + SUM(tx_bytes)) DESC
+            LIMIT 200
+            ",
+        )?;
+
+        let mut apps = Vec::new();
+        let rows = stmt.query_map(params![cutoff], |row| {
+            let app_path: String = row.get(0)?;
+            let app_name: String = row.get(1)?;
+            let rx: i64 = row.get(2)?;
+            let tx: i64 = row.get(3)?;
+            let conns: i64 = row.get(4)?;
+            Ok((
+                app_path,
+                app_name,
+                rx.max(0) as u64,
+                tx.max(0) as u64,
+                conns.max(0) as u64,
+            ))
+        })?;
+        for r in rows {
+            let (app_path, app_name, rx_bytes, tx_bytes, conn_count) = r?;
+            let rule_action = app_rules.get(&app_path.to_lowercase()).copied();
+            apps.push(AppUsageSummary {
+                app_path,
+                app_name,
+                rx_bytes,
+                tx_bytes,
+                total_bytes: rx_bytes.saturating_add(tx_bytes),
+                conn_count,
+                rule_action,
+            });
+        }
+
+        // Aggregate timeline buckets (hourly for Today, daily for 7d / 30d).
+        let bucket_span: i64 = match window {
+            HistoryWindow::Today => 3600,
+            HistoryWindow::Days7 | HistoryWindow::Days30 => 86_400,
+        };
+        let mut bstmt = self.conn.prepare(
+            "
+            SELECT (bucket_hour_utc / ?2) * ?2 AS slot, SUM(rx_bytes), SUM(tx_bytes)
+            FROM traffic_hourly
+            WHERE bucket_hour_utc >= ?1
+            GROUP BY slot
+            ORDER BY slot ASC
+            ",
+        )?;
+        let mut buckets = Vec::new();
+        let brows = bstmt.query_map(params![cutoff, bucket_span], |row| {
+            let slot: i64 = row.get(0)?;
+            let rx: i64 = row.get(1)?;
+            let tx: i64 = row.get(2)?;
+            Ok((slot, rx.max(0) as u64, tx.max(0) as u64))
+        })?;
+        for b in brows {
+            let (slot, rx_bytes, tx_bytes) = b?;
+            let label = match window {
+                HistoryWindow::Today => {
+                    let hour = (slot.rem_euclid(86_400)) / 3600;
+                    format!("{hour:02}:00")
+                }
+                HistoryWindow::Days7 | HistoryWindow::Days30 => {
+                    let days_ago = ((now_unix / 86_400) - (slot / 86_400)).max(0);
+                    if days_ago == 0 {
+                        "Today".to_string()
+                    } else {
+                        format!("-{days_ago}d")
+                    }
+                }
+            };
+            buckets.push(HourlyBucketPoint {
+                bucket_hour_utc: slot,
+                label,
+                rx_bytes,
+                tx_bytes,
+            });
+        }
+
+        Ok((apps, buckets))
+    }
+}
+
+fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<FirewallRule> {
+    let id: i64 = row.get(0)?;
+    let kind: String = row.get(1)?;
+    let value: String = row.get(2)?;
+    let action_s: String = row.get(3)?;
+    let dir_s: String = row.get(4)?;
+    let enabled_i: i64 = row.get(5)?;
+    let created_at: i64 = row.get(6)?;
+    let note: Option<String> = row.get(7)?;
+    let locked_i: i64 = row.get(8).unwrap_or(0);
+
+    let target = match kind.as_str() {
+        "app" => RuleTarget::App { app_path: value },
+        "domain" => RuleTarget::Domain { domain: value },
+        _ => RuleTarget::Ip { ip: value },
+    };
+    let action = RuleAction::from_db_str(&action_s).unwrap_or(RuleAction::Block);
+    let direction = RuleDirection::from_db_str(&dir_s).unwrap_or(RuleDirection::Both);
+
+    Ok(FirewallRule {
+        id,
+        target,
+        action,
+        direction,
+        enabled: enabled_i != 0,
+        created_at,
+        note,
+        locked_by_admin: locked_i != 0,
+    })
+}
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// True when `dir` is located inside a protected Windows system installation root
+/// (`Program Files`, `Program Files (x86)`, or `Windows`) where portable `./data` must not be written.
+pub fn is_system_install_dir(dir: &Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let mut roots: Vec<String> = vec![
+        r"c:\program files".into(),
+        r"c:\program files (x86)".into(),
+        r"c:\windows".into(),
+    ];
+    for var in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "SystemRoot",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let v = val.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+            if !v.is_empty() && !roots.contains(&v) {
+                roots.push(v);
+            }
+        }
+    }
+    roots
+        .iter()
+        .any(|root| norm == *root || norm.starts_with(&format!("{root}\\")))
+}
+
+/// Verify that `dir` can be created and written to (creating, flushing, and removing a unique
+/// probe file) AND that `dir.join(target_filename)` is not read-only if it already exists.
+pub fn probe_dir_and_file_writable(dir: &Path, target_filename: &str) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let target = dir.join(target_filename);
+    if target.exists() {
+        if !target.is_file() {
+            return false;
+        }
+        let is_ro = std::fs::metadata(&target)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(true);
+        if is_ro {
+            return false;
+        }
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .is_err()
+        {
+            return false;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(
+        ".tete_write_probe_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(mut file) => {
+            use std::io::Write;
+            let ok = file.write_all(b"ok").is_ok() && file.flush().is_ok();
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+/// Deterministic Portable-first data directory resolver:
+/// 1. If `exe_path` is NOT inside `Program Files`/`Windows`, tries `<exe_dir>\data\`.
+/// 2. If `<exe_dir>\data\` cannot be created/written (read-only folder, share, ISO, locked NTFS,
+///    or read-only target file), automatically switches to `%LOCALAPPDATA%\Tete\`,
+///    seeding any bundled read-only `<exe_dir>\data\<target_filename>` on first fallback.
+pub fn resolve_portable_data_dir_with_env(
+    exe_path: &Path,
+    local_appdata: Option<&Path>,
+    target_filename: &str,
+) -> (PathBuf, StorageMode) {
+    let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
+    if !is_system_install_dir(exe_dir) {
+        let portable_dir = exe_dir.join("data");
+        if probe_dir_and_file_writable(&portable_dir, target_filename) {
+            return (portable_dir, StorageMode::PortableExeDir);
+        }
+    }
+
+    let fallback_base = local_appdata
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    let fallback_dir = fallback_base.join("Tete");
+    let _ = std::fs::create_dir_all(&fallback_dir);
+
+    // Seed bundled read-only file into writable %LOCALAPPDATA%\Tete on first run.
+    if !is_system_install_dir(exe_dir) {
+        let bundled = exe_dir.join("data").join(target_filename);
+        let dest = fallback_dir.join(target_filename);
+        if bundled.is_file() && !dest.exists() && std::fs::copy(&bundled, &dest).is_ok() {
+            if let Ok(meta) = std::fs::metadata(&dest) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    // reason: Windows-only app; clears FILE_ATTRIBUTE_READONLY on a copied seed DB
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&dest, perms);
+                }
+            }
+        }
+    }
+
+    (fallback_dir, StorageMode::LocalAppDataFallback)
+}
+
+/// Resolve the active Portable-first data directory for the current running executable.
+pub fn resolve_portable_data_dir(target_filename: &str) -> (PathBuf, StorageMode) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tete.exe"));
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    resolve_portable_data_dir_with_env(&exe, local.as_deref(), target_filename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> (PathBuf, FirewallDb) {
+        let dir = std::env::temp_dir().join("tete_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{name}_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+        let db = FirewallDb::open(&path).expect("open db");
+        (path, db)
+    }
+
+    #[test]
+    fn sqlite_wal_rules_known_apps_and_history_queries() {
+        let (path, mut db) = temp_db("wal_ledger");
+        assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
+
+        // 1. Rules CRUD (App, Domain, IP)
+        let app_rule = db
+            .upsert_app_rule(
+                r"C:\Apps\browser.exe",
+                "browser.exe",
+                RuleAction::Block,
+                RuleDirection::Both,
+            )
+            .unwrap();
+        let dom_rule = db
+            .add_rule(
+                &RuleTarget::Domain {
+                    domain: "ads.example.com".into(),
+                },
+                RuleAction::Block,
+                RuleDirection::Outbound,
+                None,
+            )
+            .unwrap();
+        assert_eq!(db.list_rules().unwrap().len(), 2);
+        db.toggle_rule(dom_rule.id, false).unwrap();
+        let rules = db.list_rules().unwrap();
+        assert!(!rules.iter().find(|r| r.id == dom_rule.id).unwrap().enabled);
+        assert!(rules.iter().find(|r| r.id == app_rule.id).unwrap().enabled);
+
+        // 2. Known apps Alert Mode deduplication
+        assert_eq!(
+            db.check_or_register_known_app(r"C:\Apps\new.exe", "new.exe")
+                .unwrap(),
+            KnownAppState::NewApp
+        );
+        assert_eq!(
+            db.check_or_register_known_app(r"C:\Apps\new.exe", "new.exe")
+                .unwrap(),
+            KnownAppState::Pending
+        );
+        db.set_known_app_decision(r"C:\Apps\new.exe", "new.exe", "allow")
+            .unwrap();
+        assert_eq!(
+            db.check_or_register_known_app(r"C:\Apps\new.exe", "new.exe")
+                .unwrap(),
+            KnownAppState::Allowed
+        );
+
+        // 3. Hourly usage batching & Today / 7d / 30d queries
+        let now: i64 = 1_750_000_000;
+        let today_bucket = (now / 86_400) * 86_400 + 3600;
+        let three_days_ago = now - 3 * 86_400;
+        let twenty_days_ago = now - 20 * 86_400;
+
+        let mut acc = UsageAccumulator::default();
+        acc.record(
+            today_bucket,
+            r"C:\Apps\browser.exe",
+            "browser.exe",
+            5000,
+            1000,
+            4,
+        );
+        acc.record(
+            three_days_ago,
+            r"C:\Apps\sync.exe",
+            "sync.exe",
+            20_000,
+            4000,
+            2,
+        );
+        acc.record(
+            twenty_days_ago,
+            r"C:\Apps\old.exe",
+            "old.exe",
+            100_000,
+            10_000,
+            1,
+        );
+        db.flush_usage_batch(&acc.drain()).unwrap();
+
+        let (today_apps, today_buckets) = db.query_history(HistoryWindow::Today, now).unwrap();
+        assert_eq!(today_apps.len(), 1);
+        assert_eq!(today_apps[0].app_name, "browser.exe");
+        assert_eq!(today_apps[0].total_bytes, 6000);
+        assert_eq!(today_apps[0].rule_action, Some(RuleAction::Block));
+        assert_eq!(today_buckets.len(), 1);
+
+        let (d7_apps, _) = db.query_history(HistoryWindow::Days7, now).unwrap();
+        assert_eq!(d7_apps.len(), 2);
+        assert_eq!(d7_apps[0].app_name, "sync.exe");
+
+        let (d30_apps, _) = db.query_history(HistoryWindow::Days30, now).unwrap();
+        assert_eq!(d30_apps.len(), 3);
+        assert_eq!(d30_apps[0].app_name, "old.exe");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn portable_data_dir_writes_next_to_exe_and_falls_back_on_readonly() {
+        let base = std::env::temp_dir().join(format!("tete_portable_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mock_local = base.join("mock_localappdata");
+        std::fs::create_dir_all(&mock_local).unwrap();
+
+        // 1. Writable portable directory -> uses `<exe_dir>\data`
+        let ok_dir = base.join("portable_ok");
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        let ok_exe = ok_dir.join("tete.exe");
+        let (resolved1, mode1) =
+            resolve_portable_data_dir_with_env(&ok_exe, Some(&mock_local), "firewall.db");
+        assert_eq!(mode1, StorageMode::PortableExeDir);
+        assert_eq!(resolved1, ok_dir.join("data"));
+        let db1 = FirewallDb::open(resolved1.join("firewall.db")).unwrap();
+        assert_eq!(db1.journal_mode().unwrap().to_lowercase(), "wal");
+        drop(db1);
+
+        // 2. Unwritable `<exe_dir>\data` (blocked by regular file) -> falls back to `%LOCALAPPDATA%\Tete`
+        let blocked_dir = base.join("portable_blocked");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::write(blocked_dir.join("data"), b"not-a-dir").unwrap();
+        let blocked_exe = blocked_dir.join("tete.exe");
+        let (resolved2, mode2) =
+            resolve_portable_data_dir_with_env(&blocked_exe, Some(&mock_local), "firewall.db");
+        assert_eq!(mode2, StorageMode::LocalAppDataFallback);
+        assert_eq!(resolved2, mock_local.join("Tete"));
+
+        // 3. Read-only pre-seeded `data\firewall.db` -> falls back & seeds writable copy in `%LOCALAPPDATA%\Tete`
+        let iso_dir = base.join("portable_iso");
+        let iso_data = iso_dir.join("data");
+        std::fs::create_dir_all(&iso_data).unwrap();
+        let iso_db_path = iso_data.join("firewall.db");
+        {
+            let seed = FirewallDb::open(&iso_db_path).unwrap();
+            seed.add_rule(
+                &RuleTarget::Domain {
+                    domain: "seeded.example".into(),
+                },
+                RuleAction::Block,
+                RuleDirection::Both,
+                None,
+            )
+            .unwrap();
+        }
+        let mut perms = std::fs::metadata(&iso_db_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&iso_db_path, perms).unwrap();
+
+        let mock_local_iso = base.join("mock_localappdata_iso");
+        std::fs::create_dir_all(&mock_local_iso).unwrap();
+        let iso_exe = iso_dir.join("tete.exe");
+        let (resolved3, mode3) =
+            resolve_portable_data_dir_with_env(&iso_exe, Some(&mock_local_iso), "firewall.db");
+        assert_eq!(mode3, StorageMode::LocalAppDataFallback);
+        assert_eq!(resolved3, mock_local_iso.join("Tete"));
+        let fallback_db = FirewallDb::open(resolved3.join("firewall.db")).unwrap();
+        assert_eq!(fallback_db.list_rules().unwrap().len(), 1);
+        // Must be writable (read-only bit cleared on fallback copy)
+        fallback_db
+            .add_rule(
+                &RuleTarget::Ip {
+                    ip: "198.51.100.1".into(),
+                },
+                RuleAction::Block,
+                RuleDirection::Both,
+                None,
+            )
+            .unwrap();
+        drop(fallback_db);
+
+        // 4. Protected `Program Files` install dir -> falls back to `%LOCALAPPDATA%\Tete`
+        let pf_exe = PathBuf::from(r"C:\Program Files\Tete\tete.exe");
+        let (resolved4, mode4) =
+            resolve_portable_data_dir_with_env(&pf_exe, Some(&mock_local), "ui_prefs.json");
+        assert_eq!(mode4, StorageMode::LocalAppDataFallback);
+        assert_eq!(resolved4, mock_local.join("Tete"));
+
+        // Restore writable bit before cleanup
+        if let Ok(meta) = std::fs::metadata(&iso_db_path) {
+            let mut p = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            // reason: Windows-only test cleanup of FILE_ATTRIBUTE_READONLY
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(&iso_db_path, p);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -1,0 +1,1051 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use firewall_ipc::{
+    format_rate, AlertPrompt, AppTrafficRow, AppUsageSummary, AutorunEntry, BandwidthRing,
+    ClientRequest, ClientRole, ConnectionSnapshot, FirewallRule, HistoryWindow, HourlyBucketPoint,
+    ProcessRow, RuleAction, RuleDirection, RuleTarget, SecurityFinding, ServerEvent, ServiceMode,
+    StorageMode, SystemResources, TrustLevel,
+};
+use lipos::prelude::*;
+use lipos::signal::SubscriptionHandle;
+
+use crate::i18n::{
+    format_active_summary, format_alert_banner, format_autoruns_summary, format_findings_count,
+    format_history_totals, format_process_summary, format_security_tab_title,
+    format_selected_app_connections, format_threat_intel_count, format_threat_toast,
+    format_threat_warning_banner, service_mode_label, tr, trust_badge_label, Lang,
+};
+
+/// Sort column of the Processes tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcSortCol {
+    Cpu,
+    Memory,
+    DiskIo,
+    Risk,
+    Name,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppSortCol {
+    Name,
+    Risk,
+    Connections,
+    Download,
+    Upload,
+    SessionTotal,
+    Status,
+}
+
+#[derive(Clone)]
+pub enum UiAction {
+    SendRequest(ClientRequest),
+    ElevateService,
+    UnlockAdminConsole,
+    InstallManagedProtection,
+    ManagedLockChanged(bool),
+    LanguageChanged(Lang),
+    ShowToast { message: String, kind: ToastKind },
+    QuitApp,
+}
+
+/// Last history query: (window, total rx, total tx, app count).
+pub type HistoryMeta = (HistoryWindow, u64, u64, usize);
+
+/// Reactive state container for the entire Tete UI.
+#[derive(Clone)]
+pub struct UiState {
+    pub lang: Signal<Lang>,
+    pub lang_dropdown: Signal<String>,
+    _lang_sub: Rc<RefCell<Option<SubscriptionHandle>>>,
+
+    pub active_tab: Signal<i32>,
+    pub service_mode: Signal<ServiceMode>,
+    pub service_status: Signal<String>,
+    pub is_wfp_active: Signal<bool>,
+
+    pub total_rx_text: Signal<String>,
+    pub total_tx_text: Signal<String>,
+    pub active_summary_text: Signal<String>,
+
+    pub alert_mode: Signal<bool>,
+    pub quarantine_unknown: Signal<bool>,
+    pub lockdown_mode: Signal<bool>,
+    pub zero_leak_whitelist: Signal<bool>,
+    pub block_doh_bypass: Signal<bool>,
+    pub auto_block_threats: Signal<bool>,
+    pub managed_mode: Signal<bool>,
+    pub client_role: Signal<ClientRole>,
+    pub is_managed_restricted: Signal<bool>,
+    pub storage_mode: Signal<StorageMode>,
+    pub storage_dir: Signal<String>,
+
+    pub last_ti_count: Rc<Cell<usize>>,
+    pub threat_intel_count_text: Signal<String>,
+    pub new_threat_indicator: Signal<String>,
+    /// abuse.ch Auth-Key being typed (cleared after it is sent; never stored in the UI).
+    pub abusech_key_input: Signal<String>,
+    pub raw_findings: Rc<RefCell<Vec<SecurityFinding>>>,
+    pub findings_model: Signal<ModelRc<SecurityFinding>>,
+    pub findings_count_text: Signal<String>,
+    pub security_tab_label: Signal<String>,
+
+    pub latest_threat_finding: Rc<RefCell<Option<SecurityFinding>>>,
+    pub has_threat_warning: Signal<bool>,
+    pub threat_warning_summary: Signal<String>,
+    pub threat_warning_detail: Signal<String>,
+    pub threat_warning_action_label: Signal<String>,
+
+    pub pending_alerts: Rc<RefCell<Vec<AlertPrompt>>>,
+    pub has_pending_alert: Signal<bool>,
+    pub current_alert_summary: Signal<String>,
+    pub current_alert_detail: Signal<String>,
+    pub current_alert_id: Signal<u64>,
+
+    pub ring: Rc<RefCell<BandwidthRing>>,
+    pub graph_tick: Signal<u64>,
+
+    pub search_query: Signal<String>,
+    pub filter_active_only: Signal<bool>,
+    pub filter_risky_only: Signal<bool>,
+    pub sort_col: Signal<AppSortCol>,
+    pub sort_asc: Signal<bool>,
+
+    pub raw_apps: Rc<RefCell<Vec<AppTrafficRow>>>,
+    pub raw_connections: Rc<RefCell<Vec<ConnectionSnapshot>>>,
+    pub apps_model: Signal<ModelRc<AppTrafficRow>>,
+    pub selected_app_path: Signal<Option<String>>,
+    pub selected_app_name: Rc<RefCell<Option<String>>>,
+    pub selected_app_label: Signal<String>,
+    pub connections_model: Signal<ModelRc<ConnectionSnapshot>>,
+    pub selected_conn_row: Signal<i32>,
+
+    pub rules_model: Signal<ModelRc<FirewallRule>>,
+    pub new_rule_target: Signal<String>,
+    pub new_rule_kind: Signal<String>,
+    pub new_rule_dir: Signal<String>,
+
+    pub history_window: Signal<HistoryWindow>,
+    pub last_history_meta: Rc<RefCell<Option<HistoryMeta>>>,
+    pub history_totals_text: Signal<String>,
+    pub history_apps_model: Signal<ModelRc<AppUsageSummary>>,
+    pub history_buckets: Rc<RefCell<Vec<HourlyBucketPoint>>>,
+    pub history_chart_tick: Signal<u64>,
+
+    pub status_banner: Signal<String>,
+
+    pub system_resources: Signal<SystemResources>,
+    pub raw_processes: Rc<RefCell<Vec<ProcessRow>>>,
+    pub processes_model: Signal<ModelRc<ProcessRow>>,
+    pub process_summary_text: Signal<String>,
+    pub proc_search: Signal<String>,
+    pub proc_risky_only: Signal<bool>,
+    pub proc_hogs_only: Signal<bool>,
+    pub proc_sort: Signal<ProcSortCol>,
+
+    pub raw_autoruns: Rc<RefCell<Vec<AutorunEntry>>>,
+    pub autoruns_model: Signal<ModelRc<AutorunEntry>>,
+    pub autoruns_summary_text: Signal<String>,
+    pub autoruns_hide_microsoft: Signal<bool>,
+    pub autoruns_scanning: Signal<bool>,
+
+    pub dispatch: Rc<dyn Fn(UiAction)>,
+}
+
+impl UiState {
+    pub fn new(dispatch: impl Fn(UiAction) + 'static) -> Self {
+        Self::new_with_lang(Lang::En, dispatch)
+    }
+
+    pub fn new_with_lang(initial_lang: Lang, dispatch: impl Fn(UiAction) + 'static) -> Self {
+        let s = tr(initial_lang);
+        let lang = Signal::new(initial_lang);
+        let lang_dropdown = Signal::new(initial_lang.display_name().to_string());
+        let lang_sub_slot = Rc::new(RefCell::new(None));
+
+        let state = Self {
+            lang: lang.clone(),
+            lang_dropdown: lang_dropdown.clone(),
+            _lang_sub: Rc::clone(&lang_sub_slot),
+
+            active_tab: Signal::new(0),
+            service_mode: Signal::new(ServiceMode::UnprivilegedFallback),
+            service_status: Signal::new(
+                service_mode_label(initial_lang, ServiceMode::UnprivilegedFallback).to_string(),
+            ),
+            is_wfp_active: Signal::new(false),
+
+            total_rx_text: Signal::new("↓ 0 B/s".into()),
+            total_tx_text: Signal::new("↑ 0 B/s".into()),
+            active_summary_text: Signal::new(format_active_summary(initial_lang, 0, 0, 0, 0)),
+
+            alert_mode: Signal::new(false),
+            quarantine_unknown: Signal::new(true),
+            lockdown_mode: Signal::new(false),
+            zero_leak_whitelist: Signal::new(false),
+            block_doh_bypass: Signal::new(false),
+            auto_block_threats: Signal::new(true),
+            managed_mode: Signal::new(false),
+            client_role: Signal::new(ClientRole::Admin),
+            is_managed_restricted: Signal::new(false),
+            storage_mode: Signal::new(StorageMode::PortableExeDir),
+            storage_dir: Signal::new(String::new()),
+
+            last_ti_count: Rc::new(Cell::new(0)),
+            threat_intel_count_text: Signal::new(format_threat_intel_count(initial_lang, 0)),
+            new_threat_indicator: Signal::new(String::new()),
+            abusech_key_input: Signal::new(String::new()),
+            raw_findings: Rc::new(RefCell::new(Vec::new())),
+            findings_model: Signal::new(ModelRc::new(VecModel::default())),
+            findings_count_text: Signal::new(format_findings_count(initial_lang, 0)),
+            security_tab_label: Signal::new(format_security_tab_title(initial_lang, 0)),
+
+            latest_threat_finding: Rc::new(RefCell::new(None)),
+            has_threat_warning: Signal::new(false),
+            threat_warning_summary: Signal::new(String::new()),
+            threat_warning_detail: Signal::new(String::new()),
+            threat_warning_action_label: Signal::new(s.btn_block_app_row.to_string()),
+
+            pending_alerts: Rc::new(RefCell::new(Vec::new())),
+            has_pending_alert: Signal::new(false),
+            current_alert_summary: Signal::new(String::new()),
+            current_alert_detail: Signal::new(String::new()),
+            current_alert_id: Signal::new(0),
+
+            ring: Rc::new(RefCell::new(BandwidthRing::new(360))),
+            graph_tick: Signal::new(0),
+
+            search_query: Signal::new(String::new()),
+            filter_active_only: Signal::new(false),
+            filter_risky_only: Signal::new(false),
+            sort_col: Signal::new(AppSortCol::Download),
+            sort_asc: Signal::new(false),
+
+            raw_apps: Rc::new(RefCell::new(Vec::new())),
+            raw_connections: Rc::new(RefCell::new(Vec::new())),
+            apps_model: Signal::new(ModelRc::new(VecModel::default())),
+            selected_app_path: Signal::new(None),
+            selected_app_name: Rc::new(RefCell::new(None)),
+            selected_app_label: Signal::new(s.all_active_connections.to_string()),
+            connections_model: Signal::new(ModelRc::new(VecModel::default())),
+            selected_conn_row: Signal::new(-1),
+
+            rules_model: Signal::new(ModelRc::new(VecModel::default())),
+            new_rule_target: Signal::new(String::new()),
+            new_rule_kind: Signal::new(s.rule_kind_domain.to_string()),
+            new_rule_dir: Signal::new(s.rule_dir_both.to_string()),
+
+            history_window: Signal::new(HistoryWindow::Today),
+            last_history_meta: Rc::new(RefCell::new(None)),
+            history_totals_text: Signal::new(s.no_recorded_traffic.to_string()),
+            history_apps_model: Signal::new(ModelRc::new(VecModel::default())),
+            history_buckets: Rc::new(RefCell::new(Vec::new())),
+            history_chart_tick: Signal::new(0),
+
+            status_banner: Signal::new(s.ready_status.to_string()),
+
+            system_resources: Signal::new(SystemResources::default()),
+            raw_processes: Rc::new(RefCell::new(Vec::new())),
+            processes_model: Signal::new(ModelRc::new(VecModel::default())),
+            process_summary_text: Signal::new(format_process_summary(initial_lang, 0, 0, 0)),
+            proc_search: Signal::new(String::new()),
+            proc_risky_only: Signal::new(false),
+            proc_hogs_only: Signal::new(false),
+            proc_sort: Signal::new(ProcSortCol::Cpu),
+
+            raw_autoruns: Rc::new(RefCell::new(Vec::new())),
+            autoruns_model: Signal::new(ModelRc::new(VecModel::default())),
+            autoruns_summary_text: Signal::new(s.autoruns_not_scanned.to_string()),
+            autoruns_hide_microsoft: Signal::new(true),
+            autoruns_scanning: Signal::new(false),
+
+            dispatch: Rc::new(dispatch),
+        };
+
+        // Keep top-bar language Dropdown synchronized with `lang`.
+        let st_clone = state.clone();
+        let dd_weak = lang_dropdown.downgrade();
+        let handle = lang_dropdown.subscribe(move || {
+            if let Some(dd) = dd_weak.upgrade() {
+                if let Some(chosen) = Lang::from_display_name(&dd.get()) {
+                    if *st_clone.lang.get() != chosen {
+                        st_clone.set_lang(chosen);
+                    }
+                }
+            }
+        });
+        *lang_sub_slot.borrow_mut() = Some(handle);
+
+        state
+    }
+
+    pub fn current_lang(&self) -> Lang {
+        *self.lang.get()
+    }
+
+    /// Switch the entire UI language live without restarting.
+    pub fn set_lang(&self, new_lang: Lang) {
+        if *self.lang.get() == new_lang {
+            return;
+        }
+        let s = tr(new_lang);
+
+        // Translate currently selected Rule Creator dropdown values before flipping `lang`.
+        let kind_norm = match self.new_rule_kind.get().as_str() {
+            "IP / CIDR" => s.rule_kind_ip,
+            "App (.exe)" | "Ứng dụng (.exe)" => s.rule_kind_app,
+            _ => s.rule_kind_domain,
+        };
+        let dir_norm = match self.new_rule_dir.get().as_str() {
+            "Outbound" | "Chiều đi" => s.rule_dir_outbound,
+            "Inbound" | "Chiều đến" => s.rule_dir_inbound,
+            _ => s.rule_dir_both,
+        };
+        self.new_rule_kind.set(kind_norm.to_string());
+        self.new_rule_dir.set(dir_norm.to_string());
+
+        self.lang.set(new_lang);
+        let disp = new_lang.display_name().to_string();
+        if *self.lang_dropdown.get() != disp {
+            self.lang_dropdown.set(disp);
+        }
+
+        // Refresh all cached dynamic text signals in the new language.
+        self.service_status
+            .set(service_mode_label(new_lang, *self.service_mode.get()).to_string());
+        self.refresh_active_summary();
+        self.rebuild_process_view();
+        self.rebuild_autoruns_view();
+        self.threat_intel_count_text.set(format_threat_intel_count(
+            new_lang,
+            self.last_ti_count.get(),
+        ));
+        let findings_len = self.raw_findings.borrow().len();
+        self.findings_count_text
+            .set(format_findings_count(new_lang, findings_len));
+        self.security_tab_label
+            .set(format_security_tab_title(new_lang, findings_len));
+        self.sync_threat_warning_banner();
+        self.selected_app_label.set(format_selected_app_connections(
+            new_lang,
+            self.selected_app_name.borrow().as_deref(),
+        ));
+        if let Some((w, rx, tx, cnt)) = *self.last_history_meta.borrow() {
+            self.history_totals_text
+                .set(format_history_totals(new_lang, w, rx, tx, cnt));
+        } else {
+            self.history_totals_text
+                .set(s.no_recorded_traffic.to_string());
+        }
+        self.status_banner.set(s.ready_status.to_string());
+        self.sync_alert_banner();
+        self.graph_tick.update(|n| *n = n.wrapping_add(1));
+        self.history_chart_tick.update(|n| *n = n.wrapping_add(1));
+
+        self.emit(UiAction::LanguageChanged(new_lang));
+    }
+
+    pub fn toggle_lang(&self) {
+        self.set_lang(self.current_lang().next());
+    }
+
+    pub fn emit(&self, action: UiAction) {
+        (self.dispatch)(action);
+    }
+
+    /// Advance the 60 FPS bandwidth graph by one interpolated frame.
+    pub fn tick_graph_frame(&self) {
+        self.ring.borrow_mut().advance_frame();
+        self.graph_tick.update(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Apply an incoming `ServerEvent` from the Named Pipe (or local fallback monitor).
+    pub fn apply_server_event(&self, event: ServerEvent) {
+        let lang = self.current_lang();
+        match event {
+            ServerEvent::InitialState {
+                service_mode,
+                alert_mode,
+                quarantine_unknown,
+                lockdown,
+                zero_leak_whitelist,
+                block_doh_bypass,
+                auto_block_threats,
+                managed_mode,
+                client_role,
+                storage_mode,
+                storage_dir,
+                threat_intel_count,
+                findings,
+                rules,
+                pending_alerts,
+                history_today,
+                hourly_today,
+            } => {
+                self.service_mode.set(service_mode);
+                self.service_status
+                    .set(service_mode_label(lang, service_mode).to_string());
+                self.is_wfp_active.set(service_mode.is_wfp_active());
+                self.alert_mode.set(alert_mode);
+                self.quarantine_unknown.set(quarantine_unknown);
+                self.lockdown_mode.set(lockdown);
+                self.zero_leak_whitelist.set(zero_leak_whitelist);
+                self.block_doh_bypass.set(block_doh_bypass);
+                self.auto_block_threats.set(auto_block_threats);
+                self.managed_mode.set(managed_mode);
+                self.client_role.set(client_role);
+                self.storage_mode.set(storage_mode);
+                self.storage_dir.set(storage_dir);
+                let restricted = managed_mode && !client_role.is_admin();
+                self.is_managed_restricted.set(restricted);
+                self.emit(UiAction::ManagedLockChanged(restricted));
+                self.last_ti_count.set(threat_intel_count);
+                self.threat_intel_count_text
+                    .set(format_threat_intel_count(lang, threat_intel_count));
+                *self.raw_findings.borrow_mut() = findings;
+                self.sync_findings_model();
+                if let Some(first_hi) = self
+                    .raw_findings
+                    .borrow()
+                    .iter()
+                    .find(|f| !f.auto_blocked)
+                    .cloned()
+                {
+                    *self.latest_threat_finding.borrow_mut() = Some(first_hi);
+                    self.sync_threat_warning_banner();
+                }
+                self.rules_model.set(ModelRc::new(VecModel::from(rules)));
+                *self.pending_alerts.borrow_mut() = pending_alerts;
+                self.sync_alert_banner();
+                self.update_history(HistoryWindow::Today, history_today, hourly_today);
+            }
+            ServerEvent::TelemetryTick {
+                total_rx_bps,
+                total_tx_bps,
+                active_apps,
+                connections,
+                ..
+            } => {
+                self.ring
+                    .borrow_mut()
+                    .set_target(total_rx_bps, total_tx_bps);
+                self.total_rx_text
+                    .set(format!("↓ {}", format_rate(total_rx_bps)));
+                self.total_tx_text
+                    .set(format!("↑ {}", format_rate(total_tx_bps)));
+                *self.raw_apps.borrow_mut() = active_apps;
+                *self.raw_connections.borrow_mut() = connections;
+                self.refresh_active_summary();
+                self.rebuild_filtered_views();
+            }
+            ServerEvent::RulesUpdated { rules } => {
+                self.rules_model.set(ModelRc::new(VecModel::from(rules)));
+            }
+            ServerEvent::AlertRaised { alert } => {
+                {
+                    let mut list = self.pending_alerts.borrow_mut();
+                    if !list.iter().any(|a| a.alert_id == alert.alert_id) {
+                        list.push(alert);
+                    }
+                }
+                self.sync_alert_banner();
+            }
+            ServerEvent::AlertResolved { alert_id } => {
+                self.pending_alerts
+                    .borrow_mut()
+                    .retain(|a| a.alert_id != alert_id);
+                self.sync_alert_banner();
+            }
+            ServerEvent::SettingsUpdated {
+                alert_mode,
+                quarantine_unknown,
+                lockdown,
+                zero_leak_whitelist,
+                block_doh_bypass,
+                auto_block_threats,
+                managed_mode,
+            } => {
+                self.alert_mode.set(alert_mode);
+                self.quarantine_unknown.set(quarantine_unknown);
+                self.lockdown_mode.set(lockdown);
+                self.zero_leak_whitelist.set(zero_leak_whitelist);
+                self.block_doh_bypass.set(block_doh_bypass);
+                self.auto_block_threats.set(auto_block_threats);
+                self.managed_mode.set(managed_mode);
+                let restricted = managed_mode && !self.client_role.get().is_admin();
+                self.is_managed_restricted.set(restricted);
+                self.emit(UiAction::ManagedLockChanged(restricted));
+            }
+            ServerEvent::SecurityFindingRaised { finding } => {
+                let toast_kind = if finding.severity == firewall_ipc::TrustLevel::HighRisk {
+                    ToastKind::Error
+                } else {
+                    ToastKind::Warning
+                };
+                let toast_msg = format_threat_toast(lang, &finding);
+                *self.latest_threat_finding.borrow_mut() = Some(finding.clone());
+                {
+                    let mut list = self.raw_findings.borrow_mut();
+                    list.insert(0, finding);
+                    if list.len() > 200 {
+                        list.truncate(200);
+                    }
+                }
+                self.sync_findings_model();
+                self.sync_threat_warning_banner();
+                self.emit(UiAction::ShowToast {
+                    message: toast_msg,
+                    kind: toast_kind,
+                });
+            }
+            ServerEvent::ThreatIntelUpdated { total_indicators } => {
+                self.last_ti_count.set(total_indicators);
+                self.threat_intel_count_text
+                    .set(format_threat_intel_count(lang, total_indicators));
+            }
+            ServerEvent::HistoryReport {
+                window,
+                apps,
+                buckets,
+            } => {
+                self.update_history(window, apps, buckets);
+            }
+            ServerEvent::ProcessTick { system, processes } => {
+                self.system_resources.set(system);
+                *self.raw_processes.borrow_mut() = processes;
+                self.rebuild_process_view();
+            }
+            ServerEvent::AutorunsReport { entries } => {
+                *self.raw_autoruns.borrow_mut() = entries;
+                self.autoruns_scanning.set(false);
+                self.rebuild_autoruns_view();
+            }
+            ServerEvent::OperationResult { ok, message } => {
+                let display_msg = crate::i18n::translate_backend_reason(lang, &message);
+                self.status_banner.set(display_msg.clone());
+                self.emit(UiAction::ShowToast {
+                    message: display_msg,
+                    kind: if ok {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Error
+                    },
+                });
+            }
+        }
+    }
+
+    fn refresh_active_summary(&self) {
+        let apps = self.raw_apps.borrow();
+        let conns = self.raw_connections.borrow();
+        let sending = apps.iter().filter(|a| a.rx_bps > 0 || a.tx_bps > 0).count();
+        let risky = apps
+            .iter()
+            .filter(|a| a.trust_level.is_risky_or_unsigned())
+            .count();
+        self.active_summary_text.set(format_active_summary(
+            self.current_lang(),
+            apps.len(),
+            sending,
+            risky,
+            conns.len(),
+        ));
+    }
+
+    pub fn set_sort(&self, col: AppSortCol) {
+        if *self.sort_col.get() == col {
+            self.sort_asc.update(|a| *a = !*a);
+        } else {
+            self.sort_col.set(col);
+            self.sort_asc.set(matches!(col, AppSortCol::Name));
+        }
+        self.rebuild_filtered_views();
+    }
+
+    pub fn select_app(&self, app_path: Option<String>, app_name: Option<String>) {
+        self.selected_app_path.set(app_path);
+        *self.selected_app_name.borrow_mut() = app_name.clone();
+        self.selected_app_label.set(format_selected_app_connections(
+            self.current_lang(),
+            app_name.as_deref(),
+        ));
+        self.rebuild_connections_view();
+    }
+
+    pub fn rebuild_filtered_views(&self) {
+        let lang = self.current_lang();
+        let q = self.search_query.get().trim().to_lowercase();
+        let active_only = *self.filter_active_only.get();
+        let risky_only = *self.filter_risky_only.get();
+        let col = *self.sort_col.get();
+        let asc = *self.sort_asc.get();
+
+        let mut rows: Vec<AppTrafficRow> = self
+            .raw_apps
+            .borrow()
+            .iter()
+            .filter(|r| {
+                if active_only && r.rx_bps == 0 && r.tx_bps == 0 {
+                    return false;
+                }
+                if risky_only && !r.trust_level.is_risky_or_unsigned() {
+                    return false;
+                }
+                if q.is_empty() {
+                    true
+                } else {
+                    r.app_name.to_lowercase().contains(&q)
+                        || r.app_path.to_lowercase().contains(&q)
+                        || r.primary_remote.to_lowercase().contains(&q)
+                        || r.publisher
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q)
+                        || r.trust_level.badge_label().to_lowercase().contains(&q)
+                        || trust_badge_label(lang, r.trust_level)
+                            .to_lowercase()
+                            .contains(&q)
+                }
+            })
+            .cloned()
+            .collect();
+
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                AppSortCol::Name => a.app_name.to_lowercase().cmp(&b.app_name.to_lowercase()),
+                AppSortCol::Risk => a
+                    .trust_level
+                    .severity_rank()
+                    .cmp(&b.trust_level.severity_rank())
+                    .then_with(|| a.risk_score.cmp(&b.risk_score))
+                    .then_with(|| (a.rx_bps + a.tx_bps).cmp(&(b.rx_bps + b.tx_bps))),
+                AppSortCol::Connections => a.active_connections.cmp(&b.active_connections),
+                AppSortCol::Download => a.rx_bps.cmp(&b.rx_bps),
+                AppSortCol::Upload => a.tx_bps.cmp(&b.tx_bps),
+                AppSortCol::SessionTotal => (a.session_rx_bytes + a.session_tx_bytes)
+                    .cmp(&(b.session_rx_bytes + b.session_tx_bytes)),
+                AppSortCol::Status => {
+                    let rank = |r: Option<RuleAction>| match r {
+                        Some(RuleAction::Block) => 2,
+                        Some(RuleAction::Allow) => 1,
+                        None => 0,
+                    };
+                    rank(a.rule_action).cmp(&rank(b.rule_action))
+                }
+            };
+            if asc {
+                ord
+            } else {
+                ord.reverse()
+            }
+        });
+
+        self.apps_model.set(ModelRc::new(VecModel::from(rows)));
+        self.rebuild_connections_view();
+    }
+
+    fn rebuild_connections_view(&self) {
+        let q = self.search_query.get().trim().to_lowercase();
+        let active_only = *self.filter_active_only.get();
+        let selected = self.selected_app_path.get().clone();
+        let filtered: Vec<ConnectionSnapshot> = self
+            .raw_connections
+            .borrow()
+            .iter()
+            .filter(|c| {
+                if active_only && c.rx_bytes_per_sec == 0 && c.tx_bytes_per_sec == 0 {
+                    return false;
+                }
+                if let Some(ref sel) = selected {
+                    if !c.app_path.eq_ignore_ascii_case(sel) {
+                        return false;
+                    }
+                }
+                if q.is_empty() {
+                    true
+                } else {
+                    c.app_name.to_lowercase().contains(&q)
+                        || c.remote_addr.to_lowercase().contains(&q)
+                        || c.remote_hostname
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&q)
+                }
+            })
+            .cloned()
+            .collect();
+        self.connections_model
+            .set(ModelRc::new(VecModel::from(filtered)));
+    }
+
+    pub fn send_protection_settings(&self) {
+        self.emit(UiAction::SendRequest(
+            ClientRequest::SetProtectionSettings {
+                alert_mode: *self.alert_mode.get(),
+                quarantine_unknown: *self.quarantine_unknown.get(),
+                lockdown: *self.lockdown_mode.get(),
+                zero_leak_whitelist: *self.zero_leak_whitelist.get(),
+                block_doh_bypass: *self.block_doh_bypass.get(),
+                auto_block_threats: *self.auto_block_threats.get(),
+            },
+        ));
+    }
+
+    pub fn set_proc_sort(&self, col: ProcSortCol) {
+        self.proc_sort.set(col);
+        self.rebuild_process_view();
+    }
+
+    /// Filter + sort the process inventory into `processes_model` (always descending,
+    /// except by name).
+    pub fn rebuild_process_view(&self) {
+        let q = self.proc_search.get().trim().to_lowercase();
+        let risky_only = *self.proc_risky_only.get();
+        let hogs_only = *self.proc_hogs_only.get();
+        let col = *self.proc_sort.get();
+        let all = self.raw_processes.borrow();
+        let risky = all
+            .iter()
+            .filter(|p| matches!(p.trust_level, TrustLevel::Suspicious | TrustLevel::HighRisk))
+            .count();
+        let hogs = all.iter().filter(|p| !p.hogs.is_empty()).count();
+        let mut rows: Vec<ProcessRow> = all
+            .iter()
+            .filter(|p| {
+                if risky_only
+                    && !matches!(p.trust_level, TrustLevel::Suspicious | TrustLevel::HighRisk)
+                {
+                    return false;
+                }
+                if hogs_only && p.hogs.is_empty() {
+                    return false;
+                }
+                q.is_empty()
+                    || p.name.to_lowercase().contains(&q)
+                    || p.path.to_lowercase().contains(&q)
+                    || p.pid.to_string() == q
+                    || p.publisher
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&q)
+            })
+            .cloned()
+            .collect();
+        drop(all);
+        rows.sort_by(|a, b| match col {
+            ProcSortCol::Cpu => b.cpu_percent.total_cmp(&a.cpu_percent),
+            ProcSortCol::Memory => b.private_bytes.cmp(&a.private_bytes),
+            ProcSortCol::DiskIo => {
+                (b.io_read_bps + b.io_write_bps).cmp(&(a.io_read_bps + a.io_write_bps))
+            }
+            ProcSortCol::Risk => b
+                .risk_score
+                .cmp(&a.risk_score)
+                .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent)),
+            ProcSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        });
+        let total = self.raw_processes.borrow().len();
+        self.process_summary_text.set(format_process_summary(
+            self.current_lang(),
+            total,
+            risky,
+            hogs,
+        ));
+        self.processes_model.set(ModelRc::new(VecModel::from(rows)));
+    }
+
+    pub fn request_autoruns_scan(&self) {
+        self.autoruns_scanning.set(true);
+        self.autoruns_summary_text
+            .set(tr(self.current_lang()).autoruns_scanning.to_string());
+        self.emit(UiAction::SendRequest(ClientRequest::ScanAutoruns));
+    }
+
+    pub fn rebuild_autoruns_view(&self) {
+        let hide_ms = *self.autoruns_hide_microsoft.get();
+        let all = self.raw_autoruns.borrow();
+        let high = all
+            .iter()
+            .filter(|e| e.trust_level == TrustLevel::HighRisk)
+            .count();
+        let suspicious = all
+            .iter()
+            .filter(|e| e.trust_level == TrustLevel::Suspicious)
+            .count();
+        let rows: Vec<AutorunEntry> = all
+            .iter()
+            .filter(|e| !(hide_ms && e.is_microsoft))
+            .cloned()
+            .collect();
+        if !*self.autoruns_scanning.get() {
+            self.autoruns_summary_text.set(format_autoruns_summary(
+                self.current_lang(),
+                all.len(),
+                high,
+                suspicious,
+            ));
+        }
+        drop(all);
+        self.autoruns_model.set(ModelRc::new(VecModel::from(rows)));
+    }
+
+    /// Ask the backend to end a process (protected processes are refused server-side).
+    pub fn terminate_process(&self, row: &ProcessRow) {
+        if *self.is_managed_restricted.get() {
+            self.notify_admin_required();
+            return;
+        }
+        self.emit(UiAction::SendRequest(ClientRequest::TerminateProcess {
+            pid: row.pid,
+            create_time: row.create_time,
+        }));
+    }
+
+    /// Block a process's network access with a one-way WFP app rule.
+    pub fn block_process_network(&self, row: &ProcessRow) {
+        self.emit(UiAction::SendRequest(ClientRequest::SetAppRule {
+            app_path: row.path.clone(),
+            app_name: row.name.clone(),
+            action: RuleAction::Block,
+            direction: RuleDirection::Both,
+        }));
+    }
+
+    pub fn notify_admin_required(&self) {
+        self.emit(UiAction::ShowToast {
+            message: tr(self.current_lang()).toast_admin_required.into(),
+            kind: ToastKind::Warning,
+        });
+    }
+
+    pub fn submit_threat_indicator(&self) {
+        let text = self.new_threat_indicator.get().trim().to_string();
+        if text.is_empty() {
+            self.emit(UiAction::ShowToast {
+                message: tr(self.current_lang()).toast_enter_ti_indicator.into(),
+                kind: ToastKind::Warning,
+            });
+            return;
+        }
+        self.emit(UiAction::SendRequest(ClientRequest::ImportThreatFeed {
+            indicators_text: text,
+        }));
+        self.new_threat_indicator.set(String::new());
+    }
+
+    /// Ask the backend to download the MalwareBazaar recent feed (optionally saving a new
+    /// Auth-Key first). The typed key is cleared immediately.
+    pub fn update_malware_feed(&self) {
+        let key = self.abusech_key_input.get().trim().to_string();
+        self.abusech_key_input.set(String::new());
+        self.emit(UiAction::ShowToast {
+            message: tr(self.current_lang()).toast_updating_feed.into(),
+            kind: ToastKind::Success,
+        });
+        self.emit(UiAction::SendRequest(ClientRequest::UpdateMalwareFeed {
+            auth_key: (!key.is_empty()).then_some(key),
+        }));
+    }
+
+    pub fn clear_findings(&self) {
+        self.raw_findings.borrow_mut().clear();
+        *self.latest_threat_finding.borrow_mut() = None;
+        self.sync_findings_model();
+        self.sync_threat_warning_banner();
+        self.emit(UiAction::SendRequest(ClientRequest::ClearSecurityFindings));
+    }
+
+    pub fn dismiss_threat_warning(&self) {
+        *self.latest_threat_finding.borrow_mut() = None;
+        self.sync_threat_warning_banner();
+    }
+
+    pub fn jump_to_security_tab(&self) {
+        self.active_tab.set(3);
+    }
+
+    /// Context-aware 1-click threat response:
+    /// - `InboundAttack` -> blocks the remote attacker's IP (never the local victim process).
+    /// - `ArpSpoofMitm` -> activates emergency WFP Lockdown.
+    /// - Process-level threat -> blocks the offending `.exe` path.
+    pub fn block_finding(&self, finding: &SecurityFinding) {
+        if finding.kind.is_inbound_ip_attack() {
+            let ip_candidate = finding.target.trim();
+            if ip_candidate.parse::<std::net::IpAddr>().is_ok() {
+                self.emit(UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
+                    target: RuleTarget::Ip {
+                        ip: ip_candidate.to_string(),
+                    },
+                    action: RuleAction::Block,
+                    direction: RuleDirection::Both,
+                    note: Some(format!("Blocked inbound attacker: {}", finding.detail)),
+                }));
+                return;
+            }
+        }
+        if finding.kind.is_l2_network_attack()
+            || finding.app_path.eq_ignore_ascii_case("System")
+            || finding.app_path.eq_ignore_ascii_case("LAN / ARP")
+        {
+            if *self.is_managed_restricted.get() {
+                self.notify_admin_required();
+            } else {
+                self.emit(UiAction::SendRequest(ClientRequest::SetLockdown {
+                    enabled: true,
+                }));
+            }
+            return;
+        }
+        self.emit(UiAction::SendRequest(ClientRequest::SetAppRule {
+            app_path: finding.app_path.clone(),
+            app_name: finding.app_name.clone(),
+            action: RuleAction::Block,
+            direction: RuleDirection::Both,
+        }));
+    }
+
+    pub fn block_active_threat_warning(&self) {
+        let maybe = self.latest_threat_finding.borrow().clone();
+        if let Some(finding) = maybe {
+            self.block_finding(&finding);
+            self.dismiss_threat_warning();
+        }
+    }
+
+    fn sync_threat_warning_banner(&self) {
+        let lang = self.current_lang();
+        let s = tr(lang);
+        let maybe = self.latest_threat_finding.borrow().clone();
+        if let Some(f) = maybe {
+            let total = self.raw_findings.borrow().len().max(1);
+            let (summary, detail) = format_threat_warning_banner(lang, &f, total);
+            let action_lbl = if f.kind.is_inbound_ip_attack() {
+                s.btn_block_threat_ip
+            } else if f.kind.is_l2_network_attack() {
+                s.sw_lockdown
+            } else {
+                s.btn_block_app_row
+            };
+            self.threat_warning_summary.set(summary);
+            self.threat_warning_detail.set(detail);
+            self.threat_warning_action_label.set(action_lbl.to_string());
+            self.has_threat_warning.set(true);
+        } else {
+            self.has_threat_warning.set(false);
+            self.threat_warning_summary.set(String::new());
+            self.threat_warning_detail.set(String::new());
+        }
+    }
+
+    fn sync_findings_model(&self) {
+        let items = self.raw_findings.borrow().clone();
+        let lang = self.current_lang();
+        self.findings_count_text
+            .set(format_findings_count(lang, items.len()));
+        self.security_tab_label
+            .set(format_security_tab_title(lang, items.len()));
+        self.findings_model.set(ModelRc::new(VecModel::from(items)));
+    }
+
+    pub fn submit_new_rule(&self, action: RuleAction) {
+        let target_raw = self.new_rule_target.get().trim().to_string();
+        if target_raw.is_empty() {
+            self.emit(UiAction::ShowToast {
+                message: tr(self.current_lang()).toast_enter_rule_target.into(),
+                kind: ToastKind::Warning,
+            });
+            return;
+        }
+        let kind = self.new_rule_kind.get().clone();
+        let dir = match self.new_rule_dir.get().as_str() {
+            "Outbound" | "Chiều đi" => RuleDirection::Outbound,
+            "Inbound" | "Chiều đến" => RuleDirection::Inbound,
+            _ => RuleDirection::Both,
+        };
+        let target = match kind.as_str() {
+            "IP / CIDR" => RuleTarget::Ip { ip: target_raw },
+            "App (.exe)" | "Ứng dụng (.exe)" => RuleTarget::App {
+                app_path: target_raw,
+            },
+            _ => RuleTarget::Domain { domain: target_raw },
+        };
+        self.emit(UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
+            target,
+            action,
+            direction: dir,
+            note: None,
+        }));
+        self.new_rule_target.set(String::new());
+    }
+
+    pub fn block_selected_connection_ip(&self) {
+        let idx = *self.selected_conn_row.get();
+        if idx < 0 {
+            return;
+        }
+        let model = self.connections_model.get();
+        if let Some(conn) = model.get(idx as usize) {
+            if conn.remote_addr == "0.0.0.0" || conn.remote_addr == "::" {
+                self.emit(UiAction::ShowToast {
+                    message: tr(self.current_lang())
+                        .toast_cannot_block_unspecified
+                        .into(),
+                    kind: ToastKind::Warning,
+                });
+                return;
+            }
+            self.emit(UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
+                target: RuleTarget::Ip {
+                    ip: conn.remote_addr.clone(),
+                },
+                action: RuleAction::Block,
+                direction: RuleDirection::Both,
+                note: conn.remote_hostname.clone(),
+            }));
+        }
+    }
+
+    fn sync_alert_banner(&self) {
+        let list = self.pending_alerts.borrow();
+        if let Some(first) = list.first() {
+            let (summary, detail) = format_alert_banner(self.current_lang(), first, list.len());
+            self.current_alert_id.set(first.alert_id);
+            self.current_alert_summary.set(summary);
+            self.current_alert_detail.set(detail);
+            self.has_pending_alert.set(true);
+        } else {
+            self.has_pending_alert.set(false);
+            self.current_alert_id.set(0);
+            self.current_alert_summary.set(String::new());
+            self.current_alert_detail.set(String::new());
+        }
+    }
+
+    fn update_history(
+        &self,
+        window: HistoryWindow,
+        apps: Vec<AppUsageSummary>,
+        buckets: Vec<HourlyBucketPoint>,
+    ) {
+        self.history_window.set(window);
+        let total_rx: u64 = apps.iter().map(|a| a.rx_bytes).sum();
+        let total_tx: u64 = apps.iter().map(|a| a.tx_bytes).sum();
+        let count = apps.len();
+        *self.last_history_meta.borrow_mut() = Some((window, total_rx, total_tx, count));
+        self.history_totals_text.set(format_history_totals(
+            self.current_lang(),
+            window,
+            total_rx,
+            total_tx,
+            count,
+        ));
+        self.history_apps_model
+            .set(ModelRc::new(VecModel::from(apps)));
+        *self.history_buckets.borrow_mut() = buckets;
+        self.history_chart_tick.update(|n| *n = n.wrapping_add(1));
+    }
+}

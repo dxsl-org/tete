@@ -1,0 +1,24 @@
+[package]
+name = "firewall-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tete"
+path = "src/main.rs"
+
+[dependencies]
+firewall-ipc.workspace = true
+firewall-service.workspace = true
+lipos.workspace = true
+lipos-winit.workspace = true
+lipos-designs.workspace = true
+lipos-fonts.workspace = true
+winit.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
