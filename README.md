@@ -53,6 +53,20 @@ workflow** (tags `v<version>` on the chosen commit) or push the tag yourself
 (`git tag v0.1.0 && git push origin v0.1.0`). The workflow runs clippy and tests, packages
 `dist/Tete/` and publishes `Tete-v<version>-windows-x64.zip` plus its `.sha256` as a GitHub release.
 
+### Code signing
+
+The release workflow Authenticode-signs both executables (SHA-256, RFC 3161 timestamp) when these
+repository secrets exist; without them it publishes an unsigned build and says so in the notes.
+
+| Secret | Value |
+|---|---|
+| `TETE_PFX_BASE64` | base64 of the code-signing `.pfx` (`[Convert]::ToBase64String([IO.File]::ReadAllBytes('tete.pfx'))`) |
+| `TETE_PFX_PASSWORD` | the PFX password |
+
+Locally: `cargo build --release`, then
+`$env:TETE_PFX_PASSWORD='…'; .\tools\sign_release.ps1 -PfxPath tete.pfx`, then
+`python -I tools/package_release.py --skip-build`.
+
 ## Run
 
 ```sh
