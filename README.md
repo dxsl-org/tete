@@ -46,6 +46,13 @@ python -I tools/package_release.py   # -> dist/Tete/
 examples find it. `dist/Tete/` contains both executables, `tete-rules.pack`,
 `THIRD_PARTY_NOTICES.txt` and `SHA256SUMS.txt`.
 
+## Release
+
+Bump `[workspace.package] version` in `Cargo.toml`, then either run **Actions › Release › Run
+workflow** (tags `v<version>` on the chosen commit) or push the tag yourself
+(`git tag v0.1.0 && git push origin v0.1.0`). The workflow runs clippy and tests, packages
+`dist/Tete/` and publishes `Tete-v<version>-windows-x64.zip` plus its `.sha256` as a GitHub release.
+
 ## Run
 
 ```sh
