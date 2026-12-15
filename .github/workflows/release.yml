@@ -1,17 +1,23 @@
 name: Release
 
 # Publish a GitHub release with dist/Tete zipped.
-# - Run manually (Actions > Release > Run workflow): tags v<workspace version> from Cargo.toml on
-#   the selected commit, then builds and publishes. Fails if that tag already exists.
-# - Or push a tag yourself (git tag v0.1.0 && git push origin v0.1.0); it must match Cargo.toml.
+# Run it from main (Actions > Release > Run workflow): it tags v<workspace version> from
+# Cargo.toml, builds, signs (when configured) and publishes. Fails if that tag already exists.
+#
+# Signing uses Azure Artifact Signing (formerly Trusted Signing) through OpenID Connect, so no
+# key or client secret is stored in GitHub. It is enabled when these are set (README, "Code
+# signing"):
+#   variables: AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_PROFILE
+#   secrets:   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+# Without them the release is published unsigned and says so. Releases only run from main,
+# which is also the only subject the Azure federated credential trusts.
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release
@@ -38,11 +44,11 @@ jobs:
         run: |
           version=$(python -I -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
           tag="v${version}"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "${tag}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::run the release from main (got ${GITHUB_REF})"
             exit 1
           fi
-          if [ "${GITHUB_REF_TYPE}" != "tag" ] && git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "::error::tag ${tag} already exists; bump [workspace.package] version in Cargo.toml"
             exit 1
           fi
@@ -64,21 +70,76 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --bins
 
-      # Signs only when the TETE_PFX_BASE64 / TETE_PFX_PASSWORD secrets exist; otherwise the
-      # release is published unsigned and says so in its notes.
-      - name: Sign
+      - name: Signing configuration
         id: sign
         env:
-          TETE_PFX_BASE64: ${{ secrets.TETE_PFX_BASE64 }}
-          TETE_PFX_PASSWORD: ${{ secrets.TETE_PFX_PASSWORD }}
+          ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
         run: |
-          if [ -z "${TETE_PFX_BASE64}" ]; then
-            echo "::warning::TETE_PFX_BASE64 secret not set; publishing unsigned executables"
+          missing=()
+          for name in ENDPOINT ACCOUNT PROFILE CLIENT_ID TENANT_ID SUBSCRIPTION_ID; do
+            [ -n "${!name}" ] || missing+=("${name}")
+          done
+          if [ "${#missing[@]}" -eq 6 ]; then
+            echo "::warning::Azure Artifact Signing is not configured; publishing unsigned executables"
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          elif [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Azure Artifact Signing is partly configured; missing: ${missing[*]}"
+            exit 1
+          else
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           fi
-          pwsh -NoProfile -File tools/sign_release.ps1
-          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Azure login (OIDC)
+        if: steps.sign.outputs.signed == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign executables
+        if: steps.sign.outputs.signed == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\target\release\tete.exe
+            ${{ github.workspace }}\target\release\tete-service.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Tete
+          description-url: ${{ github.server_url }}/${{ github.repository }}
+          # Authenticate only through the Azure CLI session from azure/login.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify signatures
+        if: steps.sign.outputs.signed == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in 'target\release\tete.exe', 'target\release\tete-service.exe') {
+            $sig = Get-AuthenticodeSignature -FilePath $f
+            if ($sig.Status -ne 'Valid') { throw "$f signature is $($sig.Status): $($sig.StatusMessage)" }
+            if (-not $sig.TimeStamperCertificate) { throw "$f has no timestamp" }
+            Write-Host "$f signed by $($sig.SignerCertificate.Subject)"
+          }
 
       - name: Package
         run: python -I tools/package_release.py --skip-build
@@ -92,7 +153,6 @@ jobs:
           echo "zip=dist/${zip}" >> "$GITHUB_OUTPUT"
 
       - name: Tag
-        if: github.ref_type != 'tag'
         run: |
           git tag "${{ steps.version.outputs.tag }}" "${GITHUB_SHA}"
           git push origin "${{ steps.version.outputs.tag }}"

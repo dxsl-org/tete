@@ -48,24 +48,44 @@ examples find it. `dist/Tete/` contains both executables, `tete-rules.pack`,
 
 ## Release
 
-Bump `[workspace.package] version` in `Cargo.toml`, then either run **Actions › Release › Run
-workflow** (tags `v<version>` on the chosen commit) or push the tag yourself
-(`git tag v0.1.0 && git push origin v0.1.0`). The workflow runs clippy and tests, packages
-`dist/Tete/` and publishes `Tete-v<version>-windows-x64.zip` plus its `.sha256` as a GitHub release.
+Bump `[workspace.package] version` in `Cargo.toml`, push to `main`, then run **Actions › Release ›
+Run workflow** on `main`. It tags `v<version>`, runs clippy and tests, signs the executables (when
+configured), packages `dist/Tete/` and publishes `Tete-v<version>-windows-x64.zip` plus its
+`.sha256` as a GitHub release. It refuses other branches and existing tags.
 
-### Code signing
+### Code signing (Azure Artifact Signing)
 
-The release workflow Authenticode-signs both executables (SHA-256, RFC 3161 timestamp) when these
-repository secrets exist; without them it publishes an unsigned build and says so in the notes.
+Signing uses [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/)
+(formerly Trusted Signing) with GitHub OpenID Connect: GitHub never holds a key or client secret.
+Until it is configured, releases are published unsigned and say so in their notes; a partial
+configuration fails the release instead of silently skipping the signature.
 
-| Secret | Value |
-|---|---|
-| `TETE_PFX_BASE64` | base64 of the code-signing `.pfx` (`[Convert]::ToBase64String([IO.File]::ReadAllBytes('tete.pfx'))`) |
-| `TETE_PFX_PASSWORD` | the PFX password |
+One-time setup in Azure:
 
-Locally: `cargo build --release`, then
-`$env:TETE_PFX_PASSWORD='…'; .\tools\sign_release.ps1 -PfxPath tete.pfx`, then
-`python -I tools/package_release.py --skip-build`.
+1. Create an **Artifact Signing account** (Basic SKU) and complete **identity validation**
+   (Public Trust; organization or individual, depending on eligibility).
+2. Create a **certificate profile** of type *Public Trust*.
+3. Create a **Microsoft Entra app registration** (no secret needed). Under *Certificates &
+   secrets › Federated credentials* add *GitHub Actions deploying Azure resources*:
+   organization `dxsl-org`, repository `tete`, entity *Branch*, branch `main`
+   (subject `repo:dxsl-org/tete:ref:refs/heads/main`).
+4. On the signing account, *Access control (IAM) › Add role assignment*:
+   **Artifact Signing Certificate Profile Signer** → the app from step 3.
+
+Then in GitHub, *Settings › Secrets and variables › Actions*:
+
+| Kind | Name | Value |
+|---|---|---|
+| Variable | `AZURE_SIGNING_ENDPOINT` | the account's region endpoint, e.g. `https://eus.codesigning.azure.net/` |
+| Variable | `AZURE_SIGNING_ACCOUNT` | signing account name |
+| Variable | `AZURE_SIGNING_PROFILE` | certificate profile name |
+| Secret | `AZURE_CLIENT_ID` | app registration *Application (client) ID* |
+| Secret | `AZURE_TENANT_ID` | *Directory (tenant) ID* |
+| Secret | `AZURE_SUBSCRIPTION_ID` | subscription holding the signing account |
+
+The next release signs `tete.exe` and `tete-service.exe` (SHA-256, RFC 3161 timestamp from
+`timestamp.acs.microsoft.com`) and checks that both signatures are valid before packaging, so
+`SHA256SUMS.txt` covers the signed files.
 
 ## Run
 
