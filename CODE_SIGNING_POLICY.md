@@ -23,8 +23,8 @@ The signing configuration is versioned in
 
 | Role | Members |
 |---|---|
-| Committers and reviewers | [@lungmat8](https://github.com/lungmat8), [@datgausaigon](https://github.com/datgausaigon) |
-| Approvers | [@lungmat8](https://github.com/lungmat8), [@datgausaigon](https://github.com/datgausaigon) |
+| Committers and reviewers | [@lungmat8](https://github.com/lungmat8) |
+| Approvers | [@lungmat8](https://github.com/lungmat8) |
 
 - **Committers** may change the source code on `main` without an additional review.
 - **Reviewers**: every change from someone who is not a committer arrives as a pull request
