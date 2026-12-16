@@ -53,39 +53,65 @@ Run workflow** on `main`. It tags `v<version>`, runs clippy and tests, signs the
 configured), packages `dist/Tete/` and publishes `Tete-v<version>-windows-x64.zip` plus its
 `.sha256` as a GitHub release. It refuses other branches and existing tags.
 
-### Code signing (Azure Artifact Signing)
+Releases: <https://github.com/dxsl-org/tete/releases>. Each zip has a `.sha256` file and its
+`SHA256SUMS.txt` covers every file inside.
 
-Signing uses [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/)
-(formerly Trusted Signing) with GitHub OpenID Connect: GitHub never holds a key or client secret.
-Until it is configured, releases are published unsigned and say so in their notes; a partial
-configuration fails the release instead of silently skipping the signature.
+## Code signing policy
 
-One-time setup in Azure:
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
 
-1. Create an **Artifact Signing account** (Basic SKU) and complete **identity validation**
-   (Public Trust; organization or individual, depending on eligibility).
-2. Create a **certificate profile** of type *Public Trust*.
-3. Create a **Microsoft Entra app registration** (no secret needed). Under *Certificates &
-   secrets › Federated credentials* add *GitHub Actions deploying Azure resources*:
-   organization `dxsl-org`, repository `tete`, entity *Branch*, branch `main`
-   (subject `repo:dxsl-org/tete:ref:refs/heads/main`).
-4. On the signing account, *Access control (IAM) › Add role assignment*:
-   **Artifact Signing Certificate Profile Signer** → the app from step 3.
+- Only `tete.exe` and `tete-service.exe` built by the [Release workflow](.github/workflows/release.yml)
+  from this repository's `main` branch, on GitHub-hosted runners, are signed. Nothing built
+  elsewhere or from third-party code is signed with this certificate.
+- Every signing request is approved by hand in SignPath before it is signed.
+- Signed binaries carry the product name `Tete` and the release version in their version resource.
 
-Then in GitHub, *Settings › Secrets and variables › Actions*:
+Team roles:
+
+| Role | Members |
+|---|---|
+| Committers and reviewers | [dxsl-org members](https://github.com/orgs/dxsl-org/people) |
+| Approvers | [dxsl-org owners](https://github.com/orgs/dxsl-org/people?query=role%3Aowner) |
+
+Changes from people outside the team come in as pull requests and are reviewed by a committer
+before they are merged. All team members use multi-factor authentication on GitHub and SignPath.
+
+### Privacy policy
+
+This program will not transfer any information to other networked systems unless specifically
+requested by the user or the person installing or operating it.
+
+In detail:
+
+- **No telemetry.** Tete has no analytics, crash reporting or update checks; all data
+  (rules, traffic history, alerts) stays in its local SQLite database.
+- **Reverse DNS.** To show host names in the live monitor, Tete asks the DNS resolver
+  configured in Windows for the names of addresses your apps already connect to (as Windows
+  itself would).
+- **MalwareBazaar feed (opt-in).** Only when you enter an abuse.ch Auth-Key and press *Update*,
+  Tete downloads the recent-malware hash list from `mb-api.abuse.ch`; the key is sent to abuse.ch
+  in that request and is stored locally, encrypted with Windows DPAPI. abuse.ch privacy policy:
+  <https://abuse.ch/privacy-policy/>.
+
+### Release signing setup
+
+The Release workflow signs through SignPath when these are set in *Settings › Secrets and
+variables › Actions*; otherwise it publishes an unsigned build and says so in the release notes.
+A partial configuration fails the release instead of silently skipping the signature.
 
 | Kind | Name | Value |
 |---|---|---|
-| Variable | `AZURE_SIGNING_ENDPOINT` | the account's region endpoint, e.g. `https://eus.codesigning.azure.net/` |
-| Variable | `AZURE_SIGNING_ACCOUNT` | signing account name |
-| Variable | `AZURE_SIGNING_PROFILE` | certificate profile name |
-| Secret | `AZURE_CLIENT_ID` | app registration *Application (client) ID* |
-| Secret | `AZURE_TENANT_ID` | *Directory (tenant) ID* |
-| Secret | `AZURE_SUBSCRIPTION_ID` | subscription holding the signing account |
+| Variable | `SIGNPATH_ORGANIZATION_ID` | SignPath organization ID |
+| Variable | `SIGNPATH_PROJECT_SLUG` | project slug (e.g. `tete`) |
+| Variable | `SIGNPATH_SIGNING_POLICY_SLUG` | signing policy slug (e.g. `release-signing`) |
+| Secret | `SIGNPATH_API_TOKEN` | API token of a SignPath CI user with *submitter* permission |
 
-The next release signs `tete.exe` and `tete-service.exe` (SHA-256, RFC 3161 timestamp from
-`timestamp.acs.microsoft.com`) and checks that both signatures are valid before packaging, so
-`SHA256SUMS.txt` covers the signed files.
+In SignPath: link the project to the predefined *GitHub.com* trusted build system, restrict the
+signing policy to branch `main`, and paste
+[`.signpath/artifact-configuration.xml`](.signpath/artifact-configuration.xml) as the default
+artifact configuration. The workflow uploads both exes as a GitHub artifact, waits up to 3 hours
+for approval, checks the signatures, then packages the signed files.
 
 ## Run
 
@@ -97,6 +123,10 @@ tete-service.exe --install-managed        # managed install to C:\Program Files\
 tete-service.exe --uninstall-managed
 tete-service.exe --teardown               # remove every Tete WFP filter
 ```
+
+Tete changes the system's network filtering (WFP filters, and a Windows service when
+installed). To remove it completely: `tete-service.exe --uninstall-managed` (managed install) or
+`--uninstall-service`, then `--teardown`, then delete the folder.
 
 Portable mode: data is stored in `<exe dir>\data\`, or `%LOCALAPPDATA%\Tete\` when that folder
 is not writable.
@@ -113,8 +143,12 @@ Engine coverage of a rule set can be checked with:
 cargo run --release -p firewall-service --example yara_compat -- <rules dir>
 ```
 
-## Third-party data
+## License
 
-The YARA rules come from Florian Roth's signature-base under the Detection Rule License 1.1;
-see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Rule authors are named in every Tete
-match message.
+Tete is licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option. Unless you state otherwise, contributions are dual-licensed the same way.
+
+Third-party components and data (Lipos UI toolkit, fonts, YARA rules from Florian Roth's
+signature-base under the Detection Rule License 1.1) are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Rule authors are named in every Tete match
+message.

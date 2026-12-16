@@ -23,7 +23,15 @@ ROOT = Path(__file__).resolve().parent.parent
 EXECUTABLES = ("tete-service.exe", "tete.exe")
 PACK_SOURCE = ROOT / "crates" / "firewall-service" / "data" / "yara_pack.bin"
 PACK_NAME = "tete-rules.pack"
-NOTICE = """Tete — third-party data
+NOTICE = """Tete — third-party notices
+
+Tete is licensed under MIT OR Apache-2.0. Source: https://github.com/dxsl-org/tete
+
+The executables include the Lipos UI toolkit (https://github.com/dxsl-org/lipos):
+lipos-raster and lipos-text are MPL-2.0 (source at that repository), and the bundled
+Inter 4.1 and JetBrains Mono 2.304 fonts are SIL Open Font License 1.1. Other Rust
+crates are MIT, Apache-2.0, BSL-1.0, Zlib or Unicode-3.0; see THIRD_PARTY_NOTICES.md
+in the source repository.
 
 tete-rules.pack contains detection rules from Florian Roth's signature-base
 (https://github.com/Neo23x0/signature-base), licensed under the Detection Rule License

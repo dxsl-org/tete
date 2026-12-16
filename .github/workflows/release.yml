@@ -4,20 +4,20 @@ name: Release
 # Run it from main (Actions > Release > Run workflow): it tags v<workspace version> from
 # Cargo.toml, builds, signs (when configured) and publishes. Fails if that tag already exists.
 #
-# Signing uses Azure Artifact Signing (formerly Trusted Signing) through OpenID Connect, so no
-# key or client secret is stored in GitHub. It is enabled when these are set (README, "Code
-# signing"):
-#   variables: AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_PROFILE
-#   secrets:   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
-# Without them the release is published unsigned and says so. Releases only run from main,
-# which is also the only subject the Azure federated credential trusts.
+# Signing: free open-source code signing by SignPath Foundation (README, "Code signing
+# policy"). Enabled when these are set in Settings > Secrets and variables > Actions:
+#   variables: SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG
+#   secret:    SIGNPATH_API_TOKEN (a SignPath CI user with submitter permission)
+# Each signing request waits for manual approval in SignPath. Without the settings the
+# release is published unsigned and says so. Every job runs on GitHub-hosted runners, which
+# SignPath requires for open-source projects.
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: write
-  id-token: write
+  actions: read
 
 concurrency:
   group: release
@@ -30,7 +30,7 @@ env:
 jobs:
   release:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash
@@ -73,72 +73,66 @@ jobs:
       - name: Signing configuration
         id: sign
         env:
-          ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
-          CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
         run: |
           missing=()
-          for name in ENDPOINT ACCOUNT PROFILE CLIENT_ID TENANT_ID SUBSCRIPTION_ID; do
+          for name in ORGANIZATION_ID PROJECT_SLUG SIGNING_POLICY_SLUG API_TOKEN; do
             [ -n "${!name}" ] || missing+=("${name}")
           done
-          if [ "${#missing[@]}" -eq 6 ]; then
-            echo "::warning::Azure Artifact Signing is not configured; publishing unsigned executables"
+          if [ "${#missing[@]}" -eq 4 ]; then
+            echo "::warning::SignPath is not configured; publishing unsigned executables"
             echo "signed=false" >> "$GITHUB_OUTPUT"
           elif [ "${#missing[@]}" -gt 0 ]; then
-            echo "::error::Azure Artifact Signing is partly configured; missing: ${missing[*]}"
+            echo "::error::SignPath is partly configured; missing: ${missing[*]}"
             exit 1
           else
             echo "signed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Azure login (OIDC)
+      # The artifact zip holds tete.exe and tete-service.exe at its root, matching
+      # .signpath/artifact-configuration.xml.
+      - name: Upload unsigned executables
+        id: unsigned
         if: steps.sign.outputs.signed == 'true'
-        uses: azure/login@v3
+        uses: actions/upload-artifact@v7
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          name: tete-unsigned-${{ steps.version.outputs.tag }}
+          path: |
+            target/release/tete.exe
+            target/release/tete-service.exe
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Sign executables
+      - name: Sign with SignPath (waits for approval)
         if: steps.sign.outputs.signed == 'true'
-        uses: azure/artifact-signing-action@v2
+        uses: signpath/github-action-submit-signing-request@v3
         with:
-          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
-          files: |
-            ${{ github.workspace }}\target\release\tete.exe
-            ${{ github.workspace }}\target\release\tete-service.exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-          description: Tete
-          description-url: ${{ github.server_url }}/${{ github.repository }}
-          # Authenticate only through the Azure CLI session from azure/login.
-          exclude-environment-credential: true
-          exclude-workload-identity-credential: true
-          exclude-managed-identity-credential: true
-          exclude-shared-token-cache-credential: true
-          exclude-visual-studio-credential: true
-          exclude-visual-studio-code-credential: true
-          exclude-azure-cli-credential: false
-          exclude-azure-powershell-credential: true
-          exclude-azure-developer-cli-credential: true
-          exclude-interactive-browser-credential: true
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          # Approval is manual; allow up to 3 hours (the job limit is 4).
+          wait-for-completion-timeout-in-seconds: 10800
+          output-artifact-directory: target/signed
 
       - name: Verify signatures
         if: steps.sign.outputs.signed == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($f in 'target\release\tete.exe', 'target\release\tete-service.exe') {
+          foreach ($name in 'tete.exe', 'tete-service.exe') {
+            $f = Join-Path 'target\signed' $name
             $sig = Get-AuthenticodeSignature -FilePath $f
             if ($sig.Status -ne 'Valid') { throw "$f signature is $($sig.Status): $($sig.StatusMessage)" }
             if (-not $sig.TimeStamperCertificate) { throw "$f has no timestamp" }
-            Write-Host "$f signed by $($sig.SignerCertificate.Subject)"
+            if ((Get-Item $f).VersionInfo.ProductName -ne 'Tete') { throw "$f ProductName is not Tete" }
+            Copy-Item -Force $f (Join-Path 'target\release' $name)
+            Write-Host "$name signed by $($sig.SignerCertificate.Subject)"
           }
 
       - name: Package
@@ -163,9 +157,9 @@ jobs:
           SIGNED: ${{ steps.sign.outputs.signed }}
         run: |
           if [ "${SIGNED}" = "true" ]; then
-            notes="Executables are Authenticode-signed."
+            notes="Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). See the [code signing policy](${{ github.server_url }}/${{ github.repository }}#code-signing-policy)."
           else
-            notes="**Unsigned build**: Windows SmartScreen or antivirus may warn. Verify the zip with its .sha256 file."
+            notes="**Unsigned build**: Windows SmartScreen or antivirus may warn. Verify the zip with its .sha256 file. See the [code signing policy](${{ github.server_url }}/${{ github.repository }}#code-signing-policy)."
           fi
           gh release create "${{ steps.version.outputs.tag }}" \
             "${{ steps.zip.outputs.zip }}" "${{ steps.zip.outputs.zip }}.sha256" \
