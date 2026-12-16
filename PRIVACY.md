@@ -18,6 +18,11 @@ requested by the user or the person installing or operating it.
   `mb-api.abuse.ch`. That request sends your Auth-Key to abuse.ch; nothing about your computer
   or files is sent. The key is stored locally, encrypted with Windows DPAPI. abuse.ch privacy
   policy: <https://abuse.ch/privacy-policy/>.
+- **YARA rule pack (opt-in).** Only when you press *Download / Update YARA Rules*, Tete
+  downloads `tete-rules.pack` from the GitHub releases of
+  [dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules) (`github.com`, redirected to
+  GitHub's download servers). It is a plain file download: nothing about your computer or files
+  is sent beyond what any HTTPS request reveals (IP address, the `Tete` user agent).
 - **Local only.** The service and the user interface talk over a local named pipe
   (`\\.\pipe\TeteV1`) that is not reachable from the network.
 

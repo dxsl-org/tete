@@ -1,5 +1,7 @@
-//! On-demand download of the MalwareBazaar "recent additions" SHA-256 feed (abuse.ch).
+//! On-demand downloads: the MalwareBazaar "recent additions" SHA-256 feed (abuse.ch) and
+//! Tete's YARA rule pack (GitHub releases of `dxsl-org/tete-rules`).
 //!
+//! MalwareBazaar:
 //! - Endpoint: `https://mb-api.abuse.ch/v2/files/exports/{AUTH-KEY}/recent.csv` (last 48 h,
 //!   regenerated every 5 min). abuse.ch requires a free Auth-Key since the 2025 change, so the
 //!   key is stored DPAPI-encrypted (machine scope) in `threat_feeds/abusech.key`.
@@ -26,7 +28,8 @@ use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB,
 };
 
-use crate::filescan::{parse_hash_line, FileScanner};
+use crate::filescan::{decode_rule_pack, downloaded_rule_pack_path, parse_hash_line, FileScanner};
+use crate::yara::RuleSet;
 
 const HOST: &str = "mb-api.abuse.ch";
 const RECENT_PATH_PREFIX: &str = "/v2/files/exports/";
@@ -39,6 +42,33 @@ const KEY_FILE: &str = "abusech.key";
 const FEED_FILE: &str = "malwarebazaar_recent.csv";
 
 static LAST_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Rule pack location: the latest release asset of `dxsl-org/tete-rules` (redirects to
+/// GitHub's asset CDN over HTTPS, which WinHTTP follows).
+const RULES_HOST: &str = "github.com";
+const RULES_PATH: &str = "/dxsl-org/tete-rules/releases/latest/download/tete-rules.pack";
+/// Local guard against hammering GitHub with repeated clicks.
+pub const RULES_MIN_INTERVAL: Duration = Duration::from_secs(60);
+/// A download compiling to fewer rules is not a real pack (error page, truncated file).
+const MIN_PACK_RULES: usize = 100;
+
+static LAST_RULES_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Claim a fetch slot: `Err` with the remaining wait when the last fetch was too recent.
+fn rate_limit(last: &Mutex<Option<Instant>>, interval: Duration, what: &str) -> Result<(), String> {
+    let mut last = last.lock().map_err(|_| format!("{what} lock poisoned"))?;
+    if let Some(at) = *last {
+        let left = interval.saturating_sub(at.elapsed());
+        if !left.is_zero() {
+            return Err(format!(
+                "{what} was fetched recently; try again in {} s",
+                left.as_secs() + 1
+            ));
+        }
+    }
+    *last = Some(Instant::now());
+    Ok(())
+}
 
 /// `true` for a plausible abuse.ch Auth-Key (it is placed in the URL path, so only a strict
 /// alphanumeric charset is accepted).
@@ -285,21 +315,7 @@ pub fn update_malwarebazaar(
         return Err("Invalid abuse.ch Auth-Key format (expected 16-128 letters/digits)".into());
     }
 
-    {
-        let mut last = LAST_FETCH
-            .lock()
-            .map_err(|_| "feed lock poisoned".to_string())?;
-        if let Some(at) = *last {
-            let left = MIN_FETCH_INTERVAL.saturating_sub(at.elapsed());
-            if !left.is_zero() {
-                return Err(format!(
-                    "MalwareBazaar feed was fetched recently; try again in {} s",
-                    left.as_secs() + 1
-                ));
-            }
-        }
-        *last = Some(Instant::now());
-    }
+    rate_limit(&LAST_FETCH, MIN_FETCH_INTERVAL, "MalwareBazaar feed")?;
 
     let path = format!("{RECENT_PATH_PREFIX}{key}/{RECENT_FILE}");
     let (status, body) = https_get(HOST, &path)?;
@@ -323,9 +339,106 @@ pub fn update_malwarebazaar(
     ))
 }
 
+/// Check that `masked` is a usable rule pack; returns how many rules it compiles to.
+///
+/// Rules this engine version cannot compile are tolerated (a newer pack may use features an
+/// older Tete lacks: those rules are simply skipped).
+///
+/// # Errors
+/// Not a Tete rule pack, or fewer than [`MIN_PACK_RULES`] usable rules.
+pub fn validate_rule_pack(masked: &[u8]) -> Result<usize, String> {
+    let sources = decode_rule_pack(masked);
+    if sources.is_empty() {
+        return Err("Downloaded file is not a Tete rule pack".into());
+    }
+    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let (set, _skipped) = RuleSet::compile(&refs);
+    let count = set.rule_count();
+    if count < MIN_PACK_RULES {
+        return Err(format!(
+            "Downloaded rule pack only has {count} usable rules; keeping the current rules"
+        ));
+    }
+    Ok(count)
+}
+
+/// Download the latest YARA rule pack into `<data_dir>/threat_feeds/` and reload `scanner`.
+///
+/// The pack is validated before it replaces the current one, and written through a temporary
+/// file, so a failed or bogus download never removes working rules. Blocking: run on a
+/// worker thread.
+///
+/// # Errors
+/// Rate-limit guard, network or HTTP failure, invalid pack, file-system failure.
+pub fn update_rule_pack(scanner: &FileScanner, data_dir: &Path) -> Result<String, String> {
+    rate_limit(&LAST_RULES_FETCH, RULES_MIN_INTERVAL, "YARA rule pack")?;
+    let (status, body) = https_get(RULES_HOST, RULES_PATH)?;
+    match status {
+        200 => {}
+        404 => return Err("No YARA rule pack is published yet (dxsl-org/tete-rules)".into()),
+        other => return Err(format!("YARA rule pack download failed (HTTP {other})")),
+    }
+    let count = validate_rule_pack(&body)?;
+
+    let target = downloaded_rule_pack_path(data_dir);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create {parent:?}: {e}"))?;
+    }
+    let tmp = target.with_extension("pack.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| format!("Cannot write {tmp:?}: {e}"))?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Cannot replace {target:?}: {e}")
+    })?;
+
+    let active = scanner.reload_rules();
+    Ok(format!(
+        "Updated YARA rule pack: {count} rules ({} KiB); {active} rules active",
+        body.len() / 1024
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bogus_rule_packs_are_rejected() {
+        use crate::filescan::{pack_cipher, RULE_PACK_SEP};
+        assert!(validate_rule_pack(b"<html>Not Found</html>").is_err());
+        // A real pack format, but far too few rules.
+        let small = format!("{RULE_PACK_SEP}a.yar\nrule A {{ condition: true }}\n");
+        let err = validate_rule_pack(&pack_cipher(small.as_bytes())).unwrap_err();
+        assert!(err.contains("only has 1 usable rules"), "{err}");
+        // Enough rules (unsupported ones are skipped, not fatal).
+        let mut many = String::new();
+        for i in 0..MIN_PACK_RULES {
+            many.push_str(&format!(
+                "{RULE_PACK_SEP}r{i}.yar\nrule R{i} {{ condition: filesize > {i} }}\n"
+            ));
+        }
+        many.push_str(&format!(
+            "{RULE_PACK_SEP}bad.yar\nrule Bad {{ strings: $a = /x+/ condition: $a }}\n"
+        ));
+        assert_eq!(
+            validate_rule_pack(&pack_cipher(many.as_bytes())),
+            Ok(MIN_PACK_RULES)
+        );
+    }
+
+    /// Live download from GitHub: `cargo test -p firewall-service -- --ignored rule_pack_download`.
+    #[test]
+    #[ignore = "network"]
+    fn rule_pack_download_live() {
+        let dir = std::env::temp_dir().join(format!("tete-rulepack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scanner = FileScanner::load(&dir);
+        let msg = update_rule_pack(&scanner, &dir).expect("download");
+        assert!(downloaded_rule_pack_path(&dir).is_file());
+        assert!(scanner.indicator_count() > 1000, "{msg}");
+        eprintln!("{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn key_validation_and_feed_parsing() {

@@ -171,6 +171,7 @@ pub fn authorize_client_request(
         | ClientRequest::QueryHistory { .. }
         | ClientRequest::ImportThreatFeed { .. }
         | ClientRequest::UpdateMalwareFeed { .. }
+        | ClientRequest::UpdateRulePack
         | ClientRequest::ScanAutoruns => Ok(()),
 
         ClientRequest::SetAppRule {
@@ -454,14 +455,11 @@ pub fn install_managed_pc(prompt_uac_if_needed: bool) -> Result<(), String> {
             .map_err(|e| format!("Failed to copy UI binary to {}: {e}", target_ui.display()))?;
     }
 
-    // YARA rule pack (data file beside the service; optional — missing only disables it).
-    if let Some(source_pack) = crate::filescan::rule_pack_path() {
-        let target_pack = install_dir.join(crate::filescan::RULE_PACK_FILE);
-        if !paths_same_ignore_case(&source_pack, &target_pack) {
-            std::fs::copy(&source_pack, &target_pack).map_err(|e| {
-                format!("Failed to copy rule pack to {}: {e}", target_pack.display())
-            })?;
-        }
+    // YARA rule packs are no longer shipped beside the exe (DRL-licensed, downloaded into the
+    // data directory on demand); a pack still sitting next to an older install is removed.
+    let stale_pack = install_dir.join(crate::filescan::RULE_PACK_FILE);
+    if stale_pack.exists() {
+        let _ = std::fs::remove_file(&stale_pack);
     }
 
     harden_directory_dacl(&install_dir, true)?;

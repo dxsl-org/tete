@@ -250,6 +250,8 @@ pub struct Strings {
     pub abusech_key_placeholder: &'static str,
     pub btn_update_malware_feed: &'static str,
     pub toast_updating_feed: &'static str,
+    pub btn_update_rule_pack: &'static str,
+    pub toast_updating_rules: &'static str,
     pub toast_launching_elevated: &'static str,
     pub toast_admin_required: &'static str,
     pub toast_launching_admin_console: &'static str,
@@ -403,6 +405,8 @@ pub const EN: Strings = Strings {
     abusech_key_placeholder: "abuse.ch Auth-Key (free at auth.abuse.ch) — leave empty to use the saved key",
     btn_update_malware_feed: "Update MalwareBazaar Feed",
     toast_updating_feed: "Downloading the MalwareBazaar feed (last 48 h)...",
+    btn_update_rule_pack: "Download / Update YARA Rules",
+    toast_updating_rules: "Downloading the YARA rule pack from github.com/dxsl-org/tete-rules...",
     toast_launching_elevated: "Launching elevated WFP Firewall Service...",
     toast_admin_required:
         "Managed Mode: Administrator privilege required — click 'Unlock Admin (UAC)'",
@@ -557,6 +561,8 @@ pub const VI: Strings = Strings {
     abusech_key_placeholder: "Auth-Key của abuse.ch (miễn phí tại auth.abuse.ch) — để trống nếu đã lưu",
     btn_update_malware_feed: "Cập nhật feed MalwareBazaar",
     toast_updating_feed: "Đang tải feed MalwareBazaar (48 giờ gần nhất)...",
+    btn_update_rule_pack: "Tải / cập nhật luật YARA",
+    toast_updating_rules: "Đang tải gói luật YARA từ github.com/dxsl-org/tete-rules...",
     toast_launching_elevated: "Đang khởi chạy dịch vụ tường lửa WFP với quyền Quản trị...",
     toast_admin_required:
         "Chế độ Quản lý: Cần quyền Quản trị (Admin) — bấm 'Mở khóa Quản trị (Admin)'",

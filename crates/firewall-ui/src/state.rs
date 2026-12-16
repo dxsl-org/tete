@@ -892,6 +892,15 @@ impl UiState {
         }));
     }
 
+    /// Ask the backend to download the latest YARA rule pack (dxsl-org/tete-rules releases).
+    pub fn update_rule_pack(&self) {
+        self.emit(UiAction::ShowToast {
+            message: tr(self.current_lang()).toast_updating_rules.into(),
+            kind: ToastKind::Success,
+        });
+        self.emit(UiAction::SendRequest(ClientRequest::UpdateRulePack));
+    }
+
     pub fn clear_findings(&self) {
         self.raw_findings.borrow_mut().clear();
         *self.latest_threat_finding.borrow_mut() = None;

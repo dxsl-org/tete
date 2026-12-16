@@ -457,6 +457,9 @@ pub enum ClientRequest {
         #[serde(default)]
         auth_key: Option<String>,
     },
+    /// Download the latest YARA rule pack from the `dxsl-org/tete-rules` GitHub releases
+    /// (the rules are DRL-licensed, so they are not shipped with Tete).
+    UpdateRulePack,
 }
 
 /// Machine-wide resource gauges, sampled on every process tick.
@@ -762,6 +765,7 @@ mod tests {
             ClientRequest::UpdateMalwareFeed {
                 auth_key: Some("k".repeat(32)),
             },
+            ClientRequest::UpdateRulePack,
             ClientRequest::TerminateProcess {
                 pid: 4242,
                 create_time: 133_000_000_000_000_000,

@@ -6,3 +6,6 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+# DRL-licensed YARA rule pack: published in dxsl-org/tete-rules, not in this repo
+/crates/firewall-service/data/yara_pack.bin
+/crates/firewall-service/data/yara_pack.txt

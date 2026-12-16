@@ -11,10 +11,11 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
   before it signs; local builds, forks, pull requests and other branches are never signed.
 - Both files carry the product name `Tete` and the release version (from `Cargo.toml`) in their
   Windows version resource.
-- Nothing else in the release zip is signed with this certificate: `tete-rules.pack` is a data
-  file (YARA detection rules from Florian Roth's signature-base under the Detection Rule License
-  1.1, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), and no third-party binaries are
-  shipped.
+- The release zip holds only these two executables plus text files (notices, checksums); no
+  third-party binaries or detection rules are shipped. The optional YARA rule pack
+  (signature-base, Detection Rule License 1.1) is published unsigned in the separate repository
+  [dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules) and downloaded at the user's
+  request.
 
 The signing configuration is versioned in
 [`.signpath/artifact-configuration.xml`](.signpath/artifact-configuration.xml).

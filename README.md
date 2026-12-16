@@ -15,7 +15,8 @@ Visual firewall and behaviour monitor for Windows, written in Rust. It runs full
 - **Startup & persistence**: Run keys, services, drivers, scheduled tasks, Winlogon, IFEO… with
   Authenticode checks.
 - **File IOCs**: SHA-256 hash lists (optional MalwareBazaar feed) and a built-in, dependency-light
-  YARA-lite engine scanning only running images and autostart files.
+  YARA-lite engine scanning only running images and autostart files. The signature-base rule pack
+  is optional and downloaded on request from [dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules).
 
 Tete is a firewall with behaviour detection, not an antivirus: it does not scan drives,
 on-access file writes or process memory.
@@ -33,7 +34,7 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | `crates/firewall-service` | `tete-service.exe`: privileged service (WFP, ETW, detection, scanners, SQLite) |
 | `crates/firewall-ui` | `tete.exe`: native UI ([Lipos](https://github.com/dxsl-org/lipos)) + tray; falls back to an unprivileged monitor when the service is not running |
 | `crates/firewall-ipc` | Named-pipe protocol shared by both (`\\.\pipe\TeteV1`, NDJSON) |
-| `crates/firewall-service/data` | `yara_pack.bin` (rule pack), `seed_hashes.bin` (embedded hash seed) and their sources/reports |
+| `crates/firewall-service/data` | `seed_hashes.bin` (embedded hash seed) and its source list; a local `yara_pack.bin` for development (git-ignored) |
 | `tools/` | `package_release.py`, `build_seed_hashes.py` |
 
 ## Build
@@ -46,9 +47,13 @@ cargo test --workspace
 python -I tools/package_release.py   # -> dist/Tete/
 ```
 
-`build.rs` copies the rule pack to `target/<profile>/tete-rules.pack` so `cargo run`, tests and
-examples find it. `dist/Tete/` contains both executables, `tete-rules.pack`,
-`THIRD_PARTY_NOTICES.txt` and `SHA256SUMS.txt`.
+`dist/Tete/` contains both executables, `THIRD_PARTY_NOTICES.txt` and `SHA256SUMS.txt`. The
+YARA rule pack is not part of the source or the release; to run its tests locally, download it
+once:
+
+```sh
+gh release download -R dxsl-org/tete-rules -p tete-rules.pack -O crates/firewall-service/data/yara_pack.bin
+```
 
 ## Release
 
@@ -73,7 +78,7 @@ and removal instructions: **[CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)**.
 
 This program will not transfer any information to other networked systems unless specifically
 requested by the user or the person installing or operating it. Details (reverse DNS, the
-opt-in MalwareBazaar feed): **[PRIVACY.md](PRIVACY.md)**.
+opt-in MalwareBazaar feed and YARA rule download): **[PRIVACY.md](PRIVACY.md)**.
 
 ### Release signing setup
 
@@ -133,11 +138,17 @@ is not writable.
 
 ## YARA rule pack
 
-`tete-rules.pack` is rebuilt from [signature-base](https://github.com/Neo23x0/signature-base) with
-`examples/yara_pack.rs`, which keeps PE-relevant rules under the DRL, then drops every rule that
-fires on, or is too slow for, a clean Windows corpus. The last run is recorded in
-[`crates/firewall-service/data/yara_pack.txt`](crates/firewall-service/data/yara_pack.txt).
-Engine coverage of a rule set can be checked with:
+The rules come from [signature-base](https://github.com/Neo23x0/signature-base) under the
+Detection Rule License 1.1, which is not an OSI license, so they live in a separate repository,
+[dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules), and are never part of Tete's
+source or release zip. In Tete, *Security › Download / Update YARA Rules* fetches the latest
+`tete-rules.pack` from that repository's releases, checks that it compiles and stores it in the
+data directory (`threat_feeds\tete-rules.pack`). Without it Tete still uses its few built-in
+rules and hash lists.
+
+The pack is rebuilt with `examples/yara_pack.rs`, which keeps PE-relevant rules under the DRL,
+then drops every rule that fires on, or is too slow for, a clean Windows corpus; the report of
+each build is `REPORT.txt` in tete-rules. Engine coverage of a rule set can be checked with:
 
 ```sh
 cargo run --release -p firewall-service --example yara_compat -- <rules dir>

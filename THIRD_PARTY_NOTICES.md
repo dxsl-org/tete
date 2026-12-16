@@ -15,20 +15,15 @@ executables:
 
 `cargo tree -e normal --format "{p} {l}"` lists every crate with its license.
 
-## signature-base (YARA rules)
+## signature-base (YARA rules) — not included
 
-`crates/firewall-service/data/yara_pack.bin` (shipped as `tete-rules.pack`) contains detection
-rules from **signature-base** by Florian Roth and contributors:
-<https://github.com/Neo23x0/signature-base>
-
-Licensed under the **Detection Rule License (DRL) 1.1**:
-<https://github.com/Neo23x0/signature-base/blob/master/LICENSE>
-
-Attribution as required by the DRL: each rule keeps its `author` meta, and Tete names the rule
-and its author in every match ("YARA rule match: <rule> (by <author>)"). Rules carrying a
-different `license` meta are excluded when the pack is built. The pack is a filtered subset
-(false-positive and performance filtering); the selection is recorded in
-`crates/firewall-service/data/yara_pack.txt`.
+Tete's source and releases contain no third-party detection rules. The optional rule pack
+`tete-rules.pack` is published separately in <https://github.com/dxsl-org/tete-rules> and
+downloaded only when the user asks for it. It holds rules from **signature-base** by Florian
+Roth and contributors (<https://github.com/Neo23x0/signature-base>), licensed under the
+**Detection Rule License (DRL) 1.1**; see that repository for the license and the selection
+report. Tete names the rule and its author in every match ("YARA rule match: <rule> (by
+<author>)"), as the DRL requires.
 
 ## Seed hash list
 

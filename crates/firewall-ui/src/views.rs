@@ -1351,6 +1351,13 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
             let s = state.clone();
             move || s.update_malware_feed()
         });
+    let update_rules_btn = Button::new(t(state, |s| s.btn_update_rule_pack))
+        .font_size(12.0)
+        .font_weight(FontWeight::SemiBold)
+        .on_clicked({
+            let s = state.clone();
+            move || s.update_rule_pack()
+        });
 
     let threat_intel_card = Decoration::new(
         FlexBox::column()
@@ -1387,7 +1394,8 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                     .align_items(AlignItems::Center)
                     .gap(8.0)
                     .flex_child(abusech_key, 1.0)
-                    .child(update_feed_btn),
+                    .child(update_feed_btn)
+                    .child(update_rules_btn),
             ),
     )
     .padding(10.0)

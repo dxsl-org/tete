@@ -1481,6 +1481,28 @@ pub async fn run_engine(
                             }
                         });
                     }
+                    ClientRequest::UpdateRulePack => {
+                        let scanner = file_scanner.clone();
+                        let dir = db_dir.clone();
+                        let net_count = threat_intel.total_count();
+                        let reply = incoming.reply_tx;
+                        let events = event_tx.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking({
+                                let scanner = scanner.clone();
+                                move || crate::feeds::update_rule_pack(&scanner, &dir)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Rule pack worker failed: {e}")));
+                            let _ = events.send(ServerEvent::ThreatIntelUpdated {
+                                total_indicators: net_count + scanner.indicator_count(),
+                            });
+                            match res {
+                                Ok(msg) => send_reply(reply, true, msg),
+                                Err(msg) => send_reply(reply, false, msg),
+                            }
+                        });
+                    }
                     ClientRequest::TerminateProcess { pid, create_time } => {
                         let res = tokio::task::spawn_blocking(move || {
                             terminate_process(pid, create_time)

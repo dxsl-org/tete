@@ -33,6 +33,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Fetch YARA rule pack (tests only; not packaged)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download -R dxsl-org/tete-rules -p tete-rules.pack -O crates/firewall-service/data/yara_pack.bin
+
       - name: Test
         run: cargo test --workspace
 

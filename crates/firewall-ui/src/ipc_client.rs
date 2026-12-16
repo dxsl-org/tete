@@ -651,6 +651,23 @@ fn handle_local_fallback_request(
             on_event(ServerEvent::OperationResult { ok, message });
             return;
         }
+        ClientRequest::UpdateRulePack => {
+            let res = match scanner.feed_dir() {
+                Some(dir) => tokio::task::block_in_place(|| {
+                    firewall_service::feeds::update_rule_pack(scanner, dir)
+                }),
+                None => Err("No local data directory for threat feeds".to_string()),
+            };
+            on_event(ServerEvent::ThreatIntelUpdated {
+                total_indicators: scanner.indicator_count(),
+            });
+            let (ok, message) = match res {
+                Ok(m) => (true, m),
+                Err(m) => (false, m),
+            };
+            on_event(ServerEvent::OperationResult { ok, message });
+            return;
+        }
         ClientRequest::TerminateProcess { pid, create_time } => {
             let (ok, message) = match terminate_process(pid, create_time) {
                 Ok(m) => (true, m),

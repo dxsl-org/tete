@@ -106,10 +106,14 @@ fn hex_prefix(d: &[u8; 32]) -> String {
 const SEED_HASHES_MASKED: &[u8] = include_bytes!("../data/seed_hashes.bin");
 const SEED_MASK: u8 = 0xA5;
 
-/// File name of the YARA-lite rule pack shipped next to `tete-service.exe` (signature-base
-/// subset filtered for false positives by `examples/yara_pack.rs`, encrypted with
-/// [`pack_cipher`]). It is a separate data file on purpose: a 6 MB blob of malware
-/// signatures embedded in the executable gets Tete itself flagged by ML-based AV engines.
+/// File name of the YARA-lite rule pack (signature-base subset filtered for false positives by
+/// `examples/yara_pack.rs`, encrypted with [`pack_cipher`]).
+///
+/// It is not part of Tete's source or release zip: the rules are under the Detection Rule
+/// License, not an OSI license, so they live in the separate `dxsl-org/tete-rules` repository
+/// and are downloaded on demand into `<data dir>/threat_feeds/` (see
+/// [`crate::feeds::update_rule_pack`]). It is never embedded in the exe either: a 6 MB blob of
+/// malware signatures gets Tete itself flagged by ML-based AV engines.
 pub const RULE_PACK_FILE: &str = "tete-rules.pack";
 /// Section separator inside the decrypted rule pack.
 pub const RULE_PACK_SEP: &str = "\n//@@tete-source ";
@@ -129,35 +133,58 @@ pub fn pack_cipher(data: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Where the rule pack is looked up: next to the running executable, then (development
-/// builds and tests) the crate's `data/yara_pack.bin`.
+/// Where a downloaded rule pack is stored for the data directory `data_dir`.
+pub fn downloaded_rule_pack_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("threat_feeds").join(RULE_PACK_FILE)
+}
+
+/// Rule pack without a data directory: next to the running executable, then (development
+/// builds and tests) the crate's `data/yara_pack.bin`, which is git-ignored and fetched from
+/// `dxsl-org/tete-rules` or rebuilt with `examples/yara_pack.rs`.
 pub fn rule_pack_path() -> Option<PathBuf> {
+    find_rule_pack(None)
+}
+
+/// First existing rule pack: the downloaded one in `data_dir`, then [`rule_pack_path`]'s.
+fn find_rule_pack(data_dir: Option<&Path>) -> Option<PathBuf> {
+    let downloaded = data_dir.map(downloaded_rule_pack_path);
     let beside_exe = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join(RULE_PACK_FILE)));
     let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("data")
         .join("yara_pack.bin");
-    beside_exe.into_iter().chain([dev]).find(|p| p.is_file())
+    downloaded
+        .into_iter()
+        .chain(beside_exe)
+        .chain([dev])
+        .find(|p| p.is_file())
 }
 
-/// Decrypted rule pack split into its sources (empty when the pack is missing).
-fn rule_pack_sources() -> Vec<String> {
-    let Some(path) = rule_pack_path() else {
-        tracing::warn!("YARA rule pack {RULE_PACK_FILE} not found; using built-in rules only");
-        return Vec::new();
-    };
-    let Ok(masked) = std::fs::read(&path) else {
-        tracing::warn!(path = %path.display(), "Cannot read YARA rule pack");
-        return Vec::new();
-    };
-    let plain = pack_cipher(&masked);
+/// Decrypt a rule pack and split it into its sources.
+pub fn decode_rule_pack(masked: &[u8]) -> Vec<String> {
+    let plain = pack_cipher(masked);
     let text = String::from_utf8_lossy(&plain);
     text.split(RULE_PACK_SEP)
         .skip(1)
         .map(|s| s.split_once('\n').map_or("", |(_, body)| body).to_string())
         .filter(|s| !s.trim().is_empty())
         .collect()
+}
+
+/// Decrypted rule pack split into its sources (empty when no pack is present).
+fn rule_pack_sources(data_dir: Option<&Path>) -> Vec<String> {
+    let Some(path) = find_rule_pack(data_dir) else {
+        tracing::info!("YARA rule pack {RULE_PACK_FILE} not installed; using built-in rules only");
+        return Vec::new();
+    };
+    match std::fs::read(&path) {
+        Ok(masked) => decode_rule_pack(&masked),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "Cannot read YARA rule pack");
+            Vec::new()
+        }
+    }
 }
 
 fn seed_hashes_text() -> String {
@@ -206,6 +233,8 @@ pub struct IocDatabase {
     yara_sources: Vec<String>,
     rules: RuleSet,
     generation: u64,
+    /// Data directory whose `threat_feeds/` may hold a downloaded rule pack.
+    data_dir: Option<PathBuf>,
 }
 
 impl IocDatabase {
@@ -223,7 +252,11 @@ impl IocDatabase {
     /// Built-in rules plus every feed under `<dir>/threat_feeds`: `hash_iocs.txt`,
     /// `hashes/*.txt|*.csv` and `yara/*.yar|*.yara`.
     pub fn load(dir: &Path) -> Self {
-        let mut db = Self::builtin();
+        let mut db = Self::default();
+        for (d, tag) in seed_hashes_text().lines().filter_map(parse_hash_line) {
+            db.insert_hash(d, tag);
+        }
+        db.data_dir = Some(dir.to_path_buf());
         let feeds = dir.join("threat_feeds");
         let mut hash_files = vec![feeds.join("hash_iocs.txt")];
         hash_files.extend(list_files(&feeds.join("hashes"), &["txt", "csv"]));
@@ -264,7 +297,7 @@ impl IocDatabase {
     }
 
     fn recompile(&mut self) -> Vec<String> {
-        let pack = rule_pack_sources();
+        let pack = rule_pack_sources(self.data_dir.as_deref());
         let refs: Vec<&str> = std::iter::once(BUILTIN_RULES)
             .chain(pack.iter().map(String::as_str))
             .chain(self.yara_sources.iter().map(String::as_str))
@@ -702,6 +735,22 @@ impl FileScanner {
             .unwrap_or_default()
     }
 
+    /// Recompile the rules after the rule pack changed on disk (e.g. a fresh download).
+    /// Bumps the generation so cached verdicts are re-evaluated; returns the rule count.
+    pub fn reload_rules(&self) -> usize {
+        let Ok(mut guard) = self.shared.db.write() else {
+            return 0;
+        };
+        let mut next = (**guard).clone();
+        for e in next.recompile() {
+            tracing::warn!(error = %e, "Skipped YARA-lite rule");
+        }
+        next.generation += 1;
+        let count = next.rule_count();
+        *guard = Arc::new(next);
+        count
+    }
+
     /// Merge hash IOCs (e.g. a downloaded feed) without touching the feed files.
     /// Returns how many were new. Stops at [`MAX_HASHES`].
     pub fn add_hashes(&self, items: impl IntoIterator<Item = ([u8; 32], String)>) -> usize {
@@ -894,7 +943,13 @@ mod tests {
 
     #[test]
     fn rule_pack_compiles_cleanly_and_is_masked() {
-        let sources = rule_pack_sources();
+        // The pack is not in the source tree (DRL-licensed, published in dxsl-org/tete-rules);
+        // CI downloads it first. Without it there is nothing to check.
+        if rule_pack_path().is_none() {
+            eprintln!("skipped: no rule pack (get it from dxsl-org/tete-rules)");
+            return;
+        }
+        let sources = rule_pack_sources(None);
         assert!(sources.len() > 100, "rule pack looks empty");
         let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
         let (set, errors) = RuleSet::compile(&refs);
