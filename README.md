@@ -113,20 +113,39 @@ signing policy to branch `main`, and paste
 artifact configuration. The workflow uploads both exes as a GitHub artifact, waits up to 3 hours
 for approval, checks the signatures, then packages the signed files.
 
-## Run
+## Install
+
+1. Download `Tete-v<version>-windows-x64.zip` from
+   [Releases](https://github.com/dxsl-org/tete/releases) and extract it anywhere.
+2. Run `tete.exe`. On first start it asks:
+   - **Install (recommended)**: one UAC prompt, then Tete is copied to `C:\Program Files\Tete`
+     (standard users can only read it), keeps its data in `C:\ProgramData\Tete` and runs as
+     the auto-start `TeteService`. Protection survives closing the window, signing out and
+     restarting. The extracted folder can be deleted afterwards.
+   - **Run temporarily**: Tete runs from the extracted folder until you close it, sign out or
+     restart; a banner says so and offers *Install* later.
+3. To update, extract the new zip and run `tete-service.exe --install-managed` (or *Install*
+   in the UI); rules and history in `C:\ProgramData\Tete` are kept.
+4. To remove: *Settings › Apps › Tete (Managed) › Uninstall* (asks for an administrator). It
+   stops the service, removes every Tete WFP filter and deletes `C:\Program Files\Tete`;
+   delete `C:\ProgramData\Tete` too if you do not want to keep the rules.
+
+## Command line
 
 ```sh
-tete.exe                                  # UI; offers 1-click elevation to start the service
-tete-service.exe --daemon                 # service in the foreground (Administrator)
-tete-service.exe --install-service        # Windows service (auto start)
-tete-service.exe --install-managed        # managed install to C:\Program Files\Tete (standard users cannot weaken rules)
-tete-service.exe --uninstall-managed
+tete.exe                                  # UI; first run offers Install / Run temporarily
+tete-service.exe --install-managed        # install to C:\Program Files\Tete + auto-start service
+tete-service.exe --uninstall-managed      # full removal (also in Settings › Apps)
+tete-service.exe --daemon                 # service in the foreground (Administrator), portable
+tete-service.exe --install-service        # register the service in place (Program Files only)
+tete-service.exe --uninstall-service
 tete-service.exe --teardown               # remove every Tete WFP filter
 ```
 
-Tete changes the system's network filtering (WFP filters, and a Windows service when
-installed). To remove it completely: `tete-service.exe --uninstall-managed` (managed install) or
-`--uninstall-service`, then `--teardown`, then delete the folder.
+`TeteService` runs as LocalSystem, so `--install-service` refuses binaries outside
+`Program Files`: from a user-writable folder (Downloads, Desktop, `C:\Windows\Temp`), any
+program could replace the exe and gain SYSTEM rights. Use `--install-managed`, which copies the
+files into `C:\Program Files\Tete` first.
 
 Portable mode: data is stored in `<exe dir>\data\`, or `%LOCALAPPDATA%\Tete\` when that folder
 is not writable.

@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use firewall_ipc::{StorageMode, DEFAULT_PIPE_NAME};
@@ -179,14 +179,103 @@ pub fn run_windows_service() -> Result<(), String> {
 }
 
 /// Register `TeteService` as an auto-start Windows Service depending on `BFE`.
+///
+/// # Errors
+/// Refuses when this executable is not inside a protected install root; see
+/// [`protected_service_binary`].
 pub fn install_windows_service() -> Result<(), String> {
     let exe_path = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     install_windows_service_with_path(&exe_path)
 }
 
+/// Resolve `exe_path` (links and junctions included) and require it to live under
+/// `Program Files`.
+///
+/// `TeteService` runs as `LocalSystem`. Registering a binary from a folder the user can write
+/// to (a zip extracted to `Downloads`, the desktop, a USB stick, `C:\Windows\Temp`) would let
+/// any process of that user replace it and run as SYSTEM at the next start, so such paths are
+/// refused; `--install-managed` copies the binaries into `C:\Program Files\Tete` first and
+/// locks that folder's DACL.
+///
+/// # Errors
+/// The path cannot be resolved, or it is outside every `Program Files` root.
+pub fn protected_service_binary(exe_path: &Path) -> Result<PathBuf, String> {
+    let resolved = std::fs::canonicalize(exe_path)
+        .map_err(|e| format!("cannot resolve {}: {e}", exe_path.display()))?;
+    let resolved = strip_verbatim_prefix(&resolved);
+    if is_under_program_files(&resolved, &program_files_roots()) {
+        Ok(resolved)
+    } else {
+        Err(format!(
+            "Refusing to register {} as a SYSTEM service: only binaries under Program Files \
+             are accepted, because any program could replace one in a user-writable folder. \
+             Run `tete-service --install-managed`, which installs Tete into \
+             C:\\Program Files\\Tete.",
+            resolved.display()
+        ))
+    }
+}
+
+/// True when `path` is inside `Program Files` (no resolution; for UI hints, not for security
+/// decisions, which go through [`protected_service_binary`]).
+pub fn in_program_files(path: &Path) -> bool {
+    is_under_program_files(path, &program_files_roots())
+}
+
+/// Lower-cased `Program Files` roots of this machine, without a trailing backslash.
+fn program_files_roots() -> Vec<String> {
+    let mut roots = vec![
+        r"c:\program files".to_string(),
+        r"c:\program files (x86)".to_string(),
+    ];
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Ok(val) = std::env::var(var) {
+            let v = normalize_dir(&val);
+            if !v.is_empty() && !roots.contains(&v) {
+                roots.push(v);
+            }
+        }
+    }
+    roots
+}
+
+fn normalize_dir(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// True when `path` is strictly inside one of `roots` (a file in a subfolder or the root).
+fn is_under_program_files(path: &Path, roots: &[String]) -> bool {
+    let norm = normalize_dir(&path.to_string_lossy());
+    if norm.split('\\').any(|part| part == "..") {
+        return false;
+    }
+    roots
+        .iter()
+        .any(|root| norm.starts_with(&format!("{root}\\")))
+}
+
+/// `\\?\C:\x` -> `C:\x`; `\\?\UNC\srv\share` -> `\\srv\share`. Other paths unchanged.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Register and harden `TeteService` pointing to a specific executable path
 /// (e.g. `C:\Program Files\Tete\tete-service.exe`).
+///
+/// # Errors
+/// `exe_path` is outside a protected install root ([`protected_service_binary`]), or the
+/// Service Control Manager refuses the registration.
 pub fn install_windows_service_with_path(exe_path: &Path) -> Result<(), String> {
+    let exe_path = protected_service_binary(exe_path)?;
     let bin_cmd = format!("\"{}\" --service", exe_path.display());
 
     let name_w = to_wide(SERVICE_NAME);
@@ -312,5 +401,55 @@ pub fn uninstall_windows_service() -> Result<(), String> {
             Ok(())
         }
         Err(e) => Err(format!("Service removed, WFP purge note: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_binary_outside_program_files_is_refused() {
+        let exe = std::env::current_exe().expect("test exe path");
+        // Test binaries live under target/, which is never a protected root.
+        let err = protected_service_binary(&exe).expect_err("target/ must be refused");
+        assert!(err.contains("--install-managed"), "{err}");
+    }
+
+    #[test]
+    fn system32_binary_is_refused() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let exe = Path::new(&root).join("System32").join("svchost.exe");
+        assert!(protected_service_binary(&exe).is_err());
+    }
+
+    #[test]
+    fn only_paths_inside_program_files_match() {
+        let roots = vec![r"c:\program files".to_string()];
+        let ok = |p: &str| is_under_program_files(Path::new(p), &roots);
+        assert!(ok(r"C:\Program Files\Tete\tete-service.exe"));
+        assert!(ok(r"c:/program files/tete/tete-service.exe"));
+        assert!(!ok(r"C:\Program Files"));
+        assert!(!ok(r"C:\Program Files Evil\tete-service.exe"));
+        assert!(!ok(r"C:\Program Files\..\Users\x\tete-service.exe"));
+        assert!(!ok(r"C:\Windows\Temp\tete-service.exe"));
+        assert!(!ok(r"D:\Downloads\Tete\tete-service.exe"));
+    }
+
+    #[test]
+    fn missing_binary_is_refused() {
+        assert!(protected_service_binary(Path::new(r"C:\Program Files\Tete\nope.exe")).is_err());
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_stripped() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Program Files\Tete\a.exe")),
+            PathBuf::from(r"C:\Program Files\Tete\a.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\a.exe")),
+            PathBuf::from(r"\\srv\share\a.exe")
+        );
     }
 }

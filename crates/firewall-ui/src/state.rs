@@ -14,7 +14,7 @@ use crate::i18n::{
     format_active_summary, format_alert_banner, format_autoruns_summary, format_findings_count,
     format_history_totals, format_process_summary, format_security_tab_title,
     format_selected_app_connections, format_threat_intel_count, format_threat_toast,
-    format_threat_warning_banner, service_mode_label, tr, trust_badge_label, Lang,
+    format_threat_warning_banner, service_mode_label, tr, trust_badge_label, Lang, SetupChoice,
 };
 
 /// Sort column of the Processes tab.
@@ -44,9 +44,15 @@ pub enum UiAction {
     ElevateService,
     UnlockAdminConsole,
     InstallManagedProtection,
+    /// First-run screen answered: `Install` runs the managed installer, `Temporary` is saved
+    /// to prefs and starts the elevated service.
+    SetupChosen(SetupChoice),
     ManagedLockChanged(bool),
     LanguageChanged(Lang),
-    ShowToast { message: String, kind: ToastKind },
+    ShowToast {
+        message: String,
+        kind: ToastKind,
+    },
     QuitApp,
 }
 
@@ -80,6 +86,14 @@ pub struct UiState {
     pub is_managed_restricted: Signal<bool>,
     pub storage_mode: Signal<StorageMode>,
     pub storage_dir: Signal<String>,
+    /// This copy runs from Program Files (installed) or the service reports managed storage.
+    pub is_installed: Signal<bool>,
+    /// First-run choice of a portable copy (`None` = not answered yet).
+    pub setup_choice: Signal<Option<SetupChoice>>,
+    /// Show the first-run "Install / Run temporarily" card.
+    pub show_setup_prompt: Computed<bool>,
+    /// Show the "running temporarily" banner.
+    pub show_temporary_banner: Computed<bool>,
 
     pub last_ti_count: Rc<Cell<usize>>,
     pub threat_intel_count_text: Signal<String>,
@@ -163,6 +177,10 @@ impl UiState {
         let lang = Signal::new(initial_lang);
         let lang_dropdown = Signal::new(initial_lang.display_name().to_string());
         let lang_sub_slot = Rc::new(RefCell::new(None));
+        // Tests and the admin console never show the first-run card; `main` calls
+        // `set_setup_context` for the real window.
+        let is_installed = Signal::new(true);
+        let setup_choice: Signal<Option<SetupChoice>> = Signal::new(None);
 
         let state = Self {
             lang: lang.clone(),
@@ -191,6 +209,14 @@ impl UiState {
             is_managed_restricted: Signal::new(false),
             storage_mode: Signal::new(StorageMode::PortableExeDir),
             storage_dir: Signal::new(String::new()),
+            is_installed: is_installed.clone(),
+            setup_choice: setup_choice.clone(),
+            show_setup_prompt: is_installed
+                .zip(&setup_choice)
+                .map(|(installed, choice)| !*installed && choice.is_none()),
+            show_temporary_banner: is_installed
+                .zip(&setup_choice)
+                .map(|(installed, choice)| !*installed && *choice == Some(SetupChoice::Temporary)),
 
             last_ti_count: Rc::new(Cell::new(0)),
             threat_intel_count_text: Signal::new(format_threat_intel_count(initial_lang, 0)),
@@ -350,6 +376,18 @@ impl UiState {
         self.set_lang(self.current_lang().next());
     }
 
+    /// Set whether this copy is installed and what the user picked on first run.
+    pub fn set_setup_context(&self, installed: bool, choice: Option<SetupChoice>) {
+        self.is_installed.set(installed);
+        self.setup_choice.set(choice);
+    }
+
+    /// Record the first-run answer and hand it to the app shell.
+    pub fn choose_setup(&self, choice: SetupChoice) {
+        self.setup_choice.set(Some(choice));
+        self.emit(UiAction::SetupChosen(choice));
+    }
+
     pub fn emit(&self, action: UiAction) {
         (self.dispatch)(action);
     }
@@ -397,6 +435,9 @@ impl UiState {
                 self.client_role.set(client_role);
                 self.storage_mode.set(storage_mode);
                 self.storage_dir.set(storage_dir);
+                if storage_mode == StorageMode::ManagedProgramData {
+                    self.is_installed.set(true);
+                }
                 let restricted = managed_mode && !client_role.is_admin();
                 self.is_managed_restricted.set(restricted);
                 self.emit(UiAction::ManagedLockChanged(restricted));

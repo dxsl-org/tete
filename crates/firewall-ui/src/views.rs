@@ -9,7 +9,7 @@ use crate::graph::{build_history_bar_chart, build_realtime_bandwidth_graph};
 use crate::i18n::{
     autorun_location_label, finding_badge_label, format_footer_tagline, hog_badge_label,
     rule_action_badge, rule_dir_badge, rule_kind_badge, tr, translate_backend_reason,
-    translate_primary_remote, trust_badge_label, Lang,
+    translate_primary_remote, trust_badge_label, Lang, SetupChoice,
 };
 use crate::state::{AppSortCol, ProcSortCol, UiAction, UiState};
 use crate::theme::palette;
@@ -21,6 +21,8 @@ fn t(state: &UiState, pick: fn(&'static crate::i18n::Strings) -> &'static str) -
 /// Build the complete Lipos declarative widget tree for Tete.
 pub fn build_root_ui(state: &UiState) -> impl IntoNode {
     let top_bar = build_top_bar(state);
+    let setup_card = build_setup_prompt(state);
+    let temporary_banner = build_temporary_run_banner(state);
     let threat_banner = build_threat_warning_banner(state);
     let alert_banner = build_alert_banner(state);
 
@@ -71,6 +73,8 @@ pub fn build_root_ui(state: &UiState) -> impl IntoNode {
             .height(Length::Fill)
             .gap(0.0)
             .child(top_bar)
+            .child(setup_card)
+            .child(temporary_banner)
             .child(threat_banner)
             .child(alert_banner)
             .flex_child(tabs, 1.0)
@@ -265,6 +269,87 @@ fn build_top_bar(state: &UiState) -> impl IntoNode {
     .background(palette::BG_SURFACE)
     .border_width(1.0)
     .border_color(palette::BORDER_SUBTLE)
+}
+
+/// First-run card of a portable copy: install as a service, or run until closed.
+fn build_setup_prompt(state: &UiState) -> impl IntoNode {
+    let install_btn = Button::new(t(state, |s| s.btn_setup_install))
+        .font_size(13.0)
+        .font_weight(FontWeight::SemiBold)
+        .on_clicked({
+            let s = state.clone();
+            move || s.choose_setup(SetupChoice::Install)
+        });
+    let temporary_btn = Button::new(t(state, |s| s.btn_setup_temporary))
+        .font_size(13.0)
+        .on_clicked({
+            let s = state.clone();
+            move || s.choose_setup(SetupChoice::Temporary)
+        });
+
+    When::new(
+        state.show_setup_prompt.clone(),
+        Decoration::new(
+            FlexBox::column()
+                .width(Length::Fill)
+                .gap(8.0)
+                .child(
+                    Text::new(t(state, |s| s.setup_title))
+                        .font_size(15.0)
+                        .font_weight(FontWeight::SemiBold)
+                        .color(palette::TEXT_PRIMARY),
+                )
+                .child(
+                    Text::new(t(state, |s| s.setup_body))
+                        .font_size(12.0)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(
+                    FlexBox::row()
+                        .hug()
+                        .gap(10.0)
+                        .child(install_btn)
+                        .child(temporary_btn),
+                ),
+        )
+        .padding(14.0)
+        .background(palette::BG_ELEVATED)
+        .border_width(1.0)
+        .border_color(palette::CYAN_RX),
+    )
+}
+
+/// Reminder that a temporary (portable) run stops protecting when Tete closes.
+fn build_temporary_run_banner(state: &UiState) -> impl IntoNode {
+    let install_btn = Button::new(t(state, |s| s.btn_install_now))
+        .font_size(12.0)
+        .font_weight(FontWeight::SemiBold)
+        .on_clicked({
+            let s = state.clone();
+            move || s.choose_setup(SetupChoice::Install)
+        });
+
+    When::new(
+        state.show_temporary_banner.clone(),
+        Decoration::new(
+            FlexBox::row()
+                .width(Length::Fill)
+                .align_items(AlignItems::Center)
+                .justify(Justify::SpaceBetween)
+                .gap(12.0)
+                .flex_child(
+                    Text::new(t(state, |s| s.temporary_run_banner))
+                        .font_size(12.0)
+                        .color(palette::AMBER_ALERT),
+                    1.0,
+                )
+                .child(install_btn),
+        )
+        .padding(8.0)
+        .background(palette::AMBER_BG)
+        .border_width(1.0)
+        .border_color(palette::AMBER_ALERT),
+    )
 }
 
 fn build_threat_warning_banner(state: &UiState) -> impl IntoNode {

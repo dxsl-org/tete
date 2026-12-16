@@ -69,9 +69,22 @@ impl Lang {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// What the user picked on the first-run screen of a portable (not installed) copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SetupChoice {
+    /// Install into Program Files as an auto-start service (`--install-managed`).
+    Install,
+    /// Run from the extracted folder; protection stops when Tete closes.
+    Temporary,
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct UiPrefs {
-    lang: Lang,
+    #[serde(default)]
+    lang: Option<Lang>,
+    #[serde(default)]
+    setup_choice: Option<SetupChoice>,
 }
 
 fn prefs_path() -> PathBuf {
@@ -93,28 +106,47 @@ pub fn detect_system_lang() -> Lang {
     }
 }
 
-/// Load persisted language from `<exe_dir>\data\ui_prefs.json` (Portable) or
-/// `%LOCALAPPDATA%\Tete\ui_prefs.json` (Read-Only Fallback),
-/// falling back to the OS UI language on first launch.
-pub fn load_preferred_lang() -> Lang {
-    let path = prefs_path();
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(prefs) = serde_json::from_str::<UiPrefs>(&raw) {
-            return prefs.lang;
-        }
-    }
-    detect_system_lang()
+fn load_prefs() -> UiPrefs {
+    std::fs::read_to_string(prefs_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
-/// Persist user language preference 100% offline.
-pub fn save_preferred_lang(lang: Lang) {
+fn save_prefs(prefs: &UiPrefs) {
     let path = prefs_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(&UiPrefs { lang }) {
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
         let _ = std::fs::write(path, json);
     }
+}
+
+/// Load persisted language from `<exe_dir>\data\ui_prefs.json` (Portable) or
+/// `%LOCALAPPDATA%\Tete\ui_prefs.json` (Read-Only Fallback),
+/// falling back to the OS UI language on first launch.
+pub fn load_preferred_lang() -> Lang {
+    load_prefs().lang.unwrap_or_else(detect_system_lang)
+}
+
+/// Persist user language preference 100% offline.
+pub fn save_preferred_lang(lang: Lang) {
+    let mut prefs = load_prefs();
+    prefs.lang = Some(lang);
+    save_prefs(&prefs);
+}
+
+/// First-run choice saved for this copy of Tete, if any.
+pub fn load_setup_choice() -> Option<SetupChoice> {
+    load_prefs().setup_choice
+}
+
+/// Remember the first-run choice so the screen is not shown again.
+pub fn save_setup_choice(choice: SetupChoice) {
+    let mut prefs = load_prefs();
+    prefs.setup_choice = Some(choice);
+    save_prefs(&prefs);
 }
 
 /// Strongly-typed translation table. Every static UI label must exist in every `Lang`.
@@ -222,6 +254,12 @@ pub struct Strings {
     pub toast_admin_required: &'static str,
     pub toast_launching_admin_console: &'static str,
     pub toast_installing_managed: &'static str,
+    pub setup_title: &'static str,
+    pub setup_body: &'static str,
+    pub btn_setup_install: &'static str,
+    pub btn_setup_temporary: &'static str,
+    pub temporary_run_banner: &'static str,
+    pub btn_install_now: &'static str,
 
     pub tray_tip: &'static str,
     pub tray_minimized_title: &'static str,
@@ -370,6 +408,12 @@ pub const EN: Strings = Strings {
         "Managed Mode: Administrator privilege required — click 'Unlock Admin (UAC)'",
     toast_launching_admin_console: "Opening elevated Administrator Firewall Console...",
     toast_installing_managed: "Installing Managed PC Protection into Program Files...",
+    setup_title: "Install Tete to keep this PC protected?",
+    setup_body: "Installed: Tete runs as a Windows service from Program Files, starts with Windows and keeps your rules even when this window is closed. Run temporarily: protection stops when Tete closes, you sign out or restart.",
+    btn_setup_install: "Install (recommended)",
+    btn_setup_temporary: "Run temporarily",
+    temporary_run_banner: "Running temporarily: protection stops when Tete closes or Windows restarts.",
+    btn_install_now: "Install",
 
     tray_tip: "Tete — User-Mode WFP",
     tray_minimized_title: "Tete",
@@ -518,6 +562,12 @@ pub const VI: Strings = Strings {
         "Chế độ Quản lý: Cần quyền Quản trị (Admin) — bấm 'Mở khóa Quản trị (Admin)'",
     toast_launching_admin_console: "Đang mở Bảng điều khiển Quản trị (Admin)...",
     toast_installing_managed: "Đang cài đặt Bảo vệ Máy cố định vào Program Files...",
+    setup_title: "Cài đặt Tete để luôn bảo vệ máy?",
+    setup_body: "Cài đặt: Tete chạy như dịch vụ Windows từ Program Files, tự khởi động cùng Windows và giữ luật kể cả khi đóng cửa sổ này. Chạy tạm: bảo vệ dừng khi đóng Tete, đăng xuất hoặc khởi động lại máy.",
+    btn_setup_install: "Cài đặt (khuyên dùng)",
+    btn_setup_temporary: "Chạy tạm",
+    temporary_run_banner: "Đang chạy tạm: bảo vệ sẽ dừng khi đóng Tete hoặc khởi động lại Windows.",
+    btn_install_now: "Cài đặt",
 
     tray_tip: "Tete — Tường lửa User-Mode WFP",
     tray_minimized_title: "Tete",

@@ -648,4 +648,59 @@ mod tests {
         );
         let _ = harness.frame();
     }
+
+    #[test]
+    fn first_run_setup_prompt_and_temporary_banner() {
+        use crate::i18n::{Lang, SetupChoice};
+
+        let dispatched: Rc<RefCell<Vec<UiAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&dispatched);
+        let state = UiState::new_with_lang(Lang::Vi, move |act| sink.borrow_mut().push(act));
+        // Default (tests, admin console): treated as installed, nothing shown.
+        assert!(!*state.show_setup_prompt.get());
+        assert!(!*state.show_temporary_banner.get());
+
+        let root = build_root_ui(&state);
+        let mut harness = Harness::new(root, (1240, 800));
+        configure_app_theme(harness.app());
+
+        // Portable copy, first launch: the card is shown.
+        state.set_setup_context(false, None);
+        assert!(*state.show_setup_prompt.get());
+        assert!(!harness.frame().is_empty());
+
+        // "Run temporarily": card hides, banner appears, the shell is told.
+        state.choose_setup(SetupChoice::Temporary);
+        assert!(!*state.show_setup_prompt.get());
+        assert!(*state.show_temporary_banner.get());
+        assert!(!harness.frame().is_empty());
+        assert!(dispatched
+            .borrow()
+            .iter()
+            .any(|a| matches!(a, UiAction::SetupChosen(SetupChoice::Temporary))));
+
+        // The service reports managed storage: installed, banner gone.
+        state.apply_server_event(ServerEvent::InitialState {
+            service_mode: ServiceMode::ElevatedWfpEtw,
+            alert_mode: false,
+            quarantine_unknown: true,
+            lockdown: false,
+            zero_leak_whitelist: false,
+            block_doh_bypass: false,
+            auto_block_threats: true,
+            managed_mode: true,
+            client_role: ClientRole::Admin,
+            storage_mode: StorageMode::ManagedProgramData,
+            storage_dir: r"C:\ProgramData\Tete".into(),
+            threat_intel_count: 0,
+            findings: vec![],
+            rules: vec![],
+            pending_alerts: vec![],
+            history_today: vec![],
+            hourly_today: vec![],
+        });
+        assert!(*state.is_installed.get());
+        assert!(!*state.show_temporary_banner.get());
+        assert!(!harness.frame().is_empty());
+    }
 }

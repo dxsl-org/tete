@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use firewall_ipc::{ClientRequest, ServerEvent};
 use firewall_ui::i18n::{
-    finding_badge_label, load_preferred_lang, save_preferred_lang, tr, translate_backend_reason,
-    trust_badge_label, Lang,
+    finding_badge_label, load_preferred_lang, load_setup_choice, save_preferred_lang,
+    save_setup_choice, tr, translate_backend_reason, trust_badge_label, Lang, SetupChoice,
 };
 use firewall_ui::ipc_client::{
     launch_admin_ui_console, launch_elevated_service, launch_managed_installer,
@@ -93,6 +93,12 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
         let state = UiState::new_with_lang(self.initial_lang, move |action| {
             let _ = proxy_dispatch.send_event(UiUserEvent::UiAction(action));
         });
+        if !self.is_admin_console {
+            let installed = std::env::current_exe()
+                .map(|exe| firewall_service::service_scm::in_program_files(&exe))
+                .unwrap_or(false);
+            state.set_setup_context(installed, load_setup_choice());
+        }
         let state_for_build = state.clone();
 
         let proxy_wake = self.proxy.clone();
@@ -295,6 +301,10 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                         }
                     }
                     Err(err) => {
+                        // UAC cancelled: bring back the previous first-run state.
+                        if let Some(state) = self.state.as_ref() {
+                            state.setup_choice.set(load_setup_choice());
+                        }
                         if let Some(emb) = self.embedded.as_mut() {
                             emb.app_mut().show_toast(ToastConfig {
                                 message: err,
@@ -305,6 +315,18 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                         }
                     }
                 },
+                UiAction::SetupChosen(choice) => {
+                    let next = match choice {
+                        // Not saved: whether Tete is installed is read from where it runs and
+                        // from the service, so a cancelled UAC prompt asks again next time.
+                        SetupChoice::Install => UiAction::InstallManagedProtection,
+                        SetupChoice::Temporary => {
+                            save_setup_choice(choice);
+                            UiAction::ElevateService
+                        }
+                    };
+                    let _ = self.proxy.send_event(UiUserEvent::UiAction(next));
+                }
                 UiAction::LanguageChanged(new_lang) => {
                     set_tray_lang(new_lang);
                     save_preferred_lang(new_lang);
