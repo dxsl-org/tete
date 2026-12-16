@@ -29,6 +29,9 @@ The signing configuration is versioned in
 - **Committers** may change the source code on `main` without an additional review.
 - **Reviewers**: every change from someone who is not a committer arrives as a pull request
   and is reviewed by a committer before it is merged ([CONTRIBUTING.md](CONTRIBUTING.md)).
+  Branch protection on `main` enforces this: a pull request needs a passing CI `check`, an
+  approving review after its last push and resolved conversations; force pushes and branch
+  deletion are blocked.
 - **Approvers**: every signing request is approved by hand in SignPath by an approver, who
   checks that it comes from the expected release commit on `main`.
 
