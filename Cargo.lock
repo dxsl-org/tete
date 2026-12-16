@@ -513,7 +513,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "firewall-ipc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "firewall-service"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aho-corasick",
  "firewall-ipc",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "firewall-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "firewall-ipc",
  "firewall-service",
