@@ -355,7 +355,7 @@ pub fn register_hklm_uninstall_entry(service_exe: &Path, ui_exe: &Path) -> Resul
         let sz_values = [
             ("DisplayName", "Tete (Managed)"),
             ("Publisher", "Tete"),
-            ("DisplayVersion", "0.1.0"),
+            ("DisplayVersion", env!("CARGO_PKG_VERSION")),
             ("InstallLocation", install_loc.as_str()),
             ("DisplayIcon", ui_icon.as_str()),
             ("UninstallString", uninstall_cmd.as_str()),
