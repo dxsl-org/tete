@@ -157,11 +157,11 @@ jobs:
           SIGNED: ${{ steps.sign.outputs.signed }}
         run: |
           if [ "${SIGNED}" = "true" ]; then
-            notes="Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). See the [code signing policy](${{ github.server_url }}/${{ github.repository }}#code-signing-policy)."
+            notes="Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). See the [code signing policy](${{ github.server_url }}/${{ github.repository }}/blob/main/CODE_SIGNING_POLICY.md)."
           else
-            notes="**Unsigned build**: Windows SmartScreen or antivirus may warn. Verify the zip with its .sha256 file. See the [code signing policy](${{ github.server_url }}/${{ github.repository }}#code-signing-policy)."
+            notes="**Unsigned build**: Windows SmartScreen or antivirus may warn. Verify the zip with its .sha256 file. See the [code signing policy](${{ github.server_url }}/${{ github.repository }}/blob/main/CODE_SIGNING_POLICY.md)."
           fi
-          install='**Install:** extract the zip, run `tete.exe` and choose *Install (recommended)*: Tete moves to `C:\Program Files\Tete` and runs as an auto-start service. *Run temporarily* protects only until Tete closes. Uninstall from *Settings › Apps › Tete (Managed)*.'
+          install='**Install:** extract the zip, run `tete.exe` and choose *Install (recommended)*: Tete moves to `C:\Program Files\Tete` and runs as an auto-start service. *Run temporarily* protects only until Tete closes. Uninstall from *Settings › Apps › Tete (Managed)*. [Privacy policy](https://github.com/dxsl-org/tete/blob/main/PRIVACY.md).'
           notes="$(printf '%s\n\n%s' "${notes}" "${install}")"
           gh release create "${{ steps.version.outputs.tag }}" \
             "${{ steps.zip.outputs.zip }}" "${{ steps.zip.outputs.zip }}.sha256" \

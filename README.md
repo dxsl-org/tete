@@ -20,6 +20,10 @@ Visual firewall and behaviour monitor for Windows, written in Rust. It runs full
 Tete is a firewall with behaviour detection, not an antivirus: it does not scan drives,
 on-access file writes or process memory.
 
+Download: [GitHub Releases](https://github.com/dxsl-org/tete/releases) ·
+[Code signing policy](CODE_SIGNING_POLICY.md) · [Privacy policy](PRIVACY.md) ·
+[Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
 Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Layout
@@ -61,38 +65,15 @@ Releases: <https://github.com/dxsl-org/tete/releases>. Each zip has a `.sha256` 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
 [SignPath Foundation](https://signpath.org).
 
-- Only `tete.exe` and `tete-service.exe` built by the [Release workflow](.github/workflows/release.yml)
-  from this repository's `main` branch, on GitHub-hosted runners, are signed. Nothing built
-  elsewhere or from third-party code is signed with this certificate.
-- Every signing request is approved by hand in SignPath before it is signed.
-- Signed binaries carry the product name `Tete` and the release version in their version resource.
-
-Team roles:
-
-| Role | Members |
-|---|---|
-| Committers and reviewers | [dxsl-org members](https://github.com/orgs/dxsl-org/people) |
-| Approvers | [dxsl-org owners](https://github.com/orgs/dxsl-org/people?query=role%3Aowner) |
-
-Changes from people outside the team come in as pull requests and are reviewed by a committer
-before they are merged. All team members use multi-factor authentication on GitHub and SignPath.
+Only `tete.exe` and `tete-service.exe` built by the Release workflow from `main` on
+GitHub-hosted runners are signed, each after manual approval. Team roles, the release process
+and removal instructions: **[CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)**.
 
 ### Privacy policy
 
 This program will not transfer any information to other networked systems unless specifically
-requested by the user or the person installing or operating it.
-
-In detail:
-
-- **No telemetry.** Tete has no analytics, crash reporting or update checks; all data
-  (rules, traffic history, alerts) stays in its local SQLite database.
-- **Reverse DNS.** To show host names in the live monitor, Tete asks the DNS resolver
-  configured in Windows for the names of addresses your apps already connect to (as Windows
-  itself would).
-- **MalwareBazaar feed (opt-in).** Only when you enter an abuse.ch Auth-Key and press *Update*,
-  Tete downloads the recent-malware hash list from `mb-api.abuse.ch`; the key is sent to abuse.ch
-  in that request and is stored locally, encrypted with Windows DPAPI. abuse.ch privacy policy:
-  <https://abuse.ch/privacy-policy/>.
+requested by the user or the person installing or operating it. Details (reverse DNS, the
+opt-in MalwareBazaar feed): **[PRIVACY.md](PRIVACY.md)**.
 
 ### Release signing setup
 
