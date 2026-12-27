@@ -23,10 +23,10 @@ aho-corasick = "1"
 md-5 = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-lipos = { git = "https://github.com/dxsl-org/lipos", rev = "934a0295c45acb99a74ccdcd618de202bfc7953c", features = ["std", "color-glyphs"] }
-lipos-winit = { git = "https://github.com/dxsl-org/lipos", rev = "934a0295c45acb99a74ccdcd618de202bfc7953c" }
-lipos-designs = { git = "https://github.com/dxsl-org/lipos", rev = "934a0295c45acb99a74ccdcd618de202bfc7953c", features = ["lipos", "fluent", "native"] }
-lipos-fonts = { git = "https://github.com/dxsl-org/lipos", rev = "934a0295c45acb99a74ccdcd618de202bfc7953c" }
+lipos = { version = "0.5.1", features = ["std", "color-glyphs"] }
+lipos-winit = "0.5.1"
+lipos-designs = { version = "0.5.1", default-features = false, features = ["cellos", "fluent", "native"] }
+lipos-fonts = "0.5.1"
 winit = "0.30"
 winresource = { version = "0.1.34", default-features = false }
 

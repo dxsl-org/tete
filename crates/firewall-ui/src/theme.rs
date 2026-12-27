@@ -30,7 +30,7 @@ pub mod palette {
 
 /// Apply our dark Lipos design system and register Inter + JetBrains Mono fonts.
 pub fn configure_app_theme(app: &mut App) {
-    app.set_design(&lipos_designs::LIPOS);
+    app.set_design(&lipos_designs::CELLOS);
     app.follow_palette(Value::constant(SystemPalette::Dark));
     app.set_font(lipos_fonts::INTER_REGULAR, 14.0);
     app.register_font("mono", lipos_fonts::JETBRAINS_MONO_REGULAR);
