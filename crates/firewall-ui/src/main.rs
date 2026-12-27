@@ -265,21 +265,21 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                             .map(|s| s.current_lang())
                             .unwrap_or(self.initial_lang);
                         if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(ToastConfig {
-                                message: tr(lang).toast_launching_admin_console.into(),
-                                kind: ToastKind::Info,
-                                duration_ms: 3500,
-                            });
+                            emb.app_mut().show_toast(
+                                ToastConfig::new(
+                                    tr(lang).toast_launching_admin_console,
+                                    ToastKind::Info,
+                                )
+                                .duration_ms(3500),
+                            );
                             emb.wake();
                         }
                     }
                     Err(err) => {
                         if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(ToastConfig {
-                                message: err,
-                                kind: ToastKind::Warning,
-                                duration_ms: 4500,
-                            });
+                            emb.app_mut().show_toast(
+                                ToastConfig::new(err, ToastKind::Warning).duration_ms(4500),
+                            );
                             emb.wake();
                         }
                     }
@@ -292,11 +292,13 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                             .map(|s| s.current_lang())
                             .unwrap_or(self.initial_lang);
                         if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(ToastConfig {
-                                message: tr(lang).toast_installing_managed.into(),
-                                kind: ToastKind::Info,
-                                duration_ms: 4000,
-                            });
+                            emb.app_mut().show_toast(
+                                ToastConfig::new(
+                                    tr(lang).toast_installing_managed,
+                                    ToastKind::Info,
+                                )
+                                .duration_ms(4000),
+                            );
                             emb.wake();
                         }
                     }
@@ -306,11 +308,9 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                             state.setup_choice.set(load_setup_choice());
                         }
                         if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(ToastConfig {
-                                message: err,
-                                kind: ToastKind::Warning,
-                                duration_ms: 4500,
-                            });
+                            emb.app_mut().show_toast(
+                                ToastConfig::new(err, ToastKind::Warning).duration_ms(4500),
+                            );
                             emb.wake();
                         }
                     }
@@ -343,32 +343,29 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                             .map(|s| s.current_lang())
                             .unwrap_or(self.initial_lang);
                         if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(ToastConfig {
-                                message: tr(lang).toast_launching_elevated.into(),
-                                kind: ToastKind::Info,
-                                duration_ms: 3500,
-                            });
+                            emb.app_mut().show_toast(
+                                ToastConfig::new(
+                                    tr(lang).toast_launching_elevated,
+                                    ToastKind::Info,
+                                )
+                                .duration_ms(3500),
+                            );
                             emb.wake();
                         }
                     }
                     Err(err) => {
                         if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(ToastConfig {
-                                message: err,
-                                kind: ToastKind::Warning,
-                                duration_ms: 4500,
-                            });
+                            emb.app_mut().show_toast(
+                                ToastConfig::new(err, ToastKind::Warning).duration_ms(4500),
+                            );
                             emb.wake();
                         }
                     }
                 },
                 UiAction::ShowToast { message, kind } => {
                     if let Some(emb) = self.embedded.as_mut() {
-                        emb.app_mut().show_toast(ToastConfig {
-                            message,
-                            kind,
-                            duration_ms: 3500,
-                        });
+                        emb.app_mut()
+                            .show_toast(ToastConfig::new(message, kind).duration_ms(3500));
                         emb.wake();
                     }
                 }
