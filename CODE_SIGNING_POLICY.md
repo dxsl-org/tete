@@ -9,7 +9,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
 - Only builds produced by the [Release workflow](.github/workflows/release.yml), started by hand
   from the `main` branch and run entirely on GitHub-hosted runners. SignPath checks this origin
   before it signs; local builds, forks, pull requests and other branches are never signed.
-- Both files carry the product name `Tete` and the release version (from `Cargo.toml`) in their
+- Both files carry the product name `Tete Security` and the release version (from `Cargo.toml`) in their
   Windows version resource.
 - The release zip holds only these two executables plus text files (notices, checksums); no
   third-party binaries or detection rules are shipped. The optional YARA rule pack
@@ -51,11 +51,11 @@ All team members use multi-factor authentication for GitHub and SignPath.
 
 ## System changes and removal
 
-Tete is a firewall: it adds Windows Filtering Platform filters and, when installed, a Windows
+Tete Security is a firewall: it adds Windows Filtering Platform filters and, when installed, a Windows
 service. Nothing is changed without the user asking for it: the first-run screen explains
 *Install* (Program Files + auto-start service, one UAC prompt) and *Run temporarily*. Removal:
-*Settings › Apps › Tete (Managed) › Uninstall*, or `tete-service.exe --uninstall-managed`,
-which stops the service, removes every Tete WFP filter and deletes the program folder
+*Settings › Apps › Tete Security (Managed) › Uninstall*, or `tete-service.exe --uninstall-managed`,
+which stops the service, removes every Tete Security WFP filter and deletes the program folder
 ([README › Install](README.md#install)).
 
 ## Privacy
@@ -64,6 +64,6 @@ See [PRIVACY.md](PRIVACY.md).
 
 ## Reporting a problem with a signed file
 
-If you find a signed Tete file that was not built by this process, or one that behaves
+If you find a signed Tete Security file that was not built by this process, or one that behaves
 maliciously, report it as described in [SECURITY.md](SECURITY.md) and to
 [SignPath Foundation](https://signpath.org).

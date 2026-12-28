@@ -14,7 +14,7 @@
 //! Rules are evaluated by the in-house YARA-lite engine in [`crate::yara`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Read;
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::trust::SignatureStatus;
-use crate::yara::{FileSource, RuleHit, RuleSet, Source};
+use crate::yara::{BorrowedFileSource, RuleHit, RuleSet};
 
 /// Files above this size are only hashed, never rule-scanned.
 pub const YARA_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -138,27 +138,95 @@ pub fn downloaded_rule_pack_path(data_dir: &Path) -> PathBuf {
     data_dir.join("threat_feeds").join(RULE_PACK_FILE)
 }
 
-/// Rule pack without a data directory: next to the running executable, then (development
-/// builds and tests) the crate's `data/yara_pack.bin`, which is git-ignored and fetched from
-/// `dxsl-org/tete-rules` or rebuilt with `examples/yara_pack.rs`.
+/// Rule pack without a data directory: in debug/test builds, falls back to the crate's
+/// `data/yara_pack.bin` (git-ignored development fixture). Release builds never auto-load
+/// an unverified pack sitting beside the executable.
 pub fn rule_pack_path() -> Option<PathBuf> {
     find_rule_pack(None)
 }
 
-/// First existing rule pack: the downloaded one in `data_dir`, then [`rule_pack_path`]'s.
+/// First existing rule pack: `<data_dir>/threat_feeds/tete-rules.pack`, plus the git-ignored
+/// `data/yara_pack.bin` in test/debug builds.
 fn find_rule_pack(data_dir: Option<&Path>) -> Option<PathBuf> {
     let downloaded = data_dir.map(downloaded_rule_pack_path);
-    let beside_exe = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(RULE_PACK_FILE)));
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("data")
-        .join("yara_pack.bin");
-    downloaded
-        .into_iter()
-        .chain(beside_exe)
-        .chain([dev])
-        .find(|p| p.is_file())
+    #[cfg(any(test, debug_assertions))]
+    let dev = Some(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data")
+            .join("yara_pack.bin"),
+    );
+    #[cfg(not(any(test, debug_assertions)))]
+    let dev: Option<PathBuf> = None;
+
+    downloaded.into_iter().chain(dev).find(|p| p.is_file())
+}
+
+/// Synthetic minimal clean PE buffer used by [`verify_rule_pack_canary`] to detect poisoned or
+/// overly broad catch-all rule packs (e.g., `condition: true` or `$mz = "This program"`).
+fn synthetic_clean_pe_canary() -> Vec<u8> {
+    let mut buf = vec![0u8; 4096];
+    buf[0] = b'M';
+    buf[1] = b'Z';
+    let msg = b"This program cannot be run in DOS mode.\r\r\n$";
+    buf[0x4E..0x4E + msg.len()].copy_from_slice(msg);
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+    // Machine = AMD64 (0x8664), NumberOfSections = 1, SizeOfOptionalHeader = 0xF0, Characteristics = 0x0022
+    buf[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    buf[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    buf[0x94..0x96].copy_from_slice(&0x00F0u16.to_le_bytes());
+    buf[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+    // Optional header magic = PE32+ (0x20B)
+    buf[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+    buf
+}
+
+/// Verify that a compiled YARA [`RuleSet`] does not false-match on a clean synthetic PE,
+/// Tete's own executable, or `ntdll.dll`. Prevents poisoned catch-all rule packs from
+/// triggering mass auto-quarantine.
+pub fn verify_rule_pack_canary(set: &RuleSet) -> Result<(), String> {
+    let canary = synthetic_clean_pe_canary();
+    let hits = set.scan_bytes(&canary, Some(Path::new("canary.exe")));
+    if let Some(first) = hits.first() {
+        return Err(format!(
+            "Rule pack failed clean-PE canary check (fired '{}')",
+            first.name
+        ));
+    }
+
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let ntdll = PathBuf::from(format!(r"{sys_root}\System32\ntdll.dll"));
+    if ntdll.is_file() {
+        if let Ok(file) = std::fs::File::open(&ntdll) {
+            if let Ok(md) = file.metadata() {
+                let size = md.len();
+                if size <= YARA_MAX_BYTES {
+                    let src = BorrowedFileSource::new(&file, size);
+                    let mut scan = set.begin();
+                    let mut buf = vec![0u8; CHUNK];
+                    let mut off = 0u64;
+                    while off < size {
+                        let Ok(n) = file.seek_read(&mut buf, off) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        scan.feed(&buf[..n], &src);
+                        off += n as u64;
+                    }
+                    let ntdll_hits = scan.finish(&src, Some(&ntdll));
+                    if let Some(first) = ntdll_hits.first() {
+                        return Err(format!(
+                            "Rule pack failed ntdll.dll canary check (fired '{}')",
+                            first.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decrypt a rule pack and split it into its sources.
@@ -298,8 +366,23 @@ impl IocDatabase {
 
     fn recompile(&mut self) -> Vec<String> {
         let pack = rule_pack_sources(self.data_dir.as_deref());
+        let mut pack_valid = false;
+        if !pack.is_empty() {
+            let pack_refs: Vec<&str> = pack.iter().map(String::as_str).collect();
+            let (pack_set, _) = RuleSet::compile(&pack_refs);
+            match verify_rule_pack_canary(&pack_set) {
+                Ok(()) => pack_valid = true,
+                Err(e) => {
+                    tracing::error!(error = %e, "Rejecting on-disk YARA rule pack; falling back to built-in rules");
+                }
+            }
+        }
         let refs: Vec<&str> = std::iter::once(BUILTIN_RULES)
-            .chain(pack.iter().map(String::as_str))
+            .chain(
+                if pack_valid { pack.as_slice() } else { &[] }
+                    .iter()
+                    .map(String::as_str),
+            )
             .chain(self.yara_sources.iter().map(String::as_str))
             .collect();
         let (rules, errors) = RuleSet::compile(&refs);
@@ -387,23 +470,35 @@ fn depth_for(sig: &SignatureStatus) -> Option<Result<ScanDepth, ()>> {
     }
 }
 
-/// Hash and (optionally) rule-scan one file in a single read pass.
+/// Hash and (optionally) rule-scan one file in a single read pass over a single opened handle
+/// (eliminating triple-open TOCTOU between metadata, streaming read, and YARA verification).
 ///
 /// # Errors
 /// Returns the I/O error when the file cannot be opened or read.
 pub fn scan_file(path: &Path, db: &IocDatabase, depth: ScanDepth) -> std::io::Result<FileVerdict> {
-    let src = FileSource::open(path)?;
-    let mut file = std::fs::File::open(path)?;
-    let size = src.size();
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    scan_opened_file(path, &file, size, db, depth)
+}
+
+fn scan_opened_file(
+    path: &Path,
+    file: &std::fs::File,
+    size: u64,
+    db: &IocDatabase,
+    depth: ScanDepth,
+) -> std::io::Result<FileVerdict> {
     let run_rules = depth == ScanDepth::Full && !db.rules.is_empty() && size <= YARA_MAX_BYTES;
     if size > HASH_MAX_BYTES || (db.hashes.is_empty() && !run_rules) {
         return Ok(FileVerdict::Clean);
     }
+    let src = BorrowedFileSource::new(file, size);
     let mut hasher = Sha256::new();
     let mut scan = run_rules.then(|| db.rules.begin());
     let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = file.read(&mut buf)?;
+    let mut off = 0u64;
+    while off < size {
+        let n = file.seek_read(&mut buf, off)?;
         if n == 0 {
             break;
         }
@@ -411,6 +506,7 @@ pub fn scan_file(path: &Path, db: &IocDatabase, depth: ScanDepth) -> std::io::Re
         if let Some(s) = scan.as_mut() {
             s.feed(&buf[..n], &src);
         }
+        off += n as u64;
     }
     let digest: [u8; 32] = hasher.finalize().into();
     let mut reasons = Vec::new();
@@ -551,17 +647,6 @@ impl Drop for QueueCloser {
 pub struct FileScanner {
     shared: Arc<Shared>,
     _closer: Arc<QueueCloser>,
-}
-
-fn file_stamp(path: &Path) -> Option<(u64, u64)> {
-    let md = std::fs::metadata(path).ok()?;
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    Some((md.len(), mtime))
 }
 
 impl FileScanner {
@@ -736,30 +821,26 @@ impl FileScanner {
     }
 
     /// Recompile the rules after the rule pack changed on disk (e.g. a fresh download).
-    /// Bumps the generation so cached verdicts are re-evaluated; returns the rule count.
+    /// Builds the new `IocDatabase` outside the write lock so readers (`ProcessMonitor`) never stall.
     pub fn reload_rules(&self) -> usize {
-        let Ok(mut guard) = self.shared.db.write() else {
-            return 0;
-        };
-        let mut next = (**guard).clone();
+        let mut next = (*self.db()).clone();
         for e in next.recompile() {
             tracing::warn!(error = %e, "Skipped YARA-lite rule");
         }
-        next.generation += 1;
         let count = next.rule_count();
-        *guard = Arc::new(next);
+        if let Ok(mut guard) = self.shared.db.write() {
+            next.generation = guard.generation + 1;
+            *guard = Arc::new(next);
+        }
         count
     }
 
-    /// Merge hash IOCs (e.g. a downloaded feed) without touching the feed files.
-    /// Returns how many were new. Stops at [`MAX_HASHES`].
+    /// Merge hash IOCs (e.g. a downloaded feed) without holding the write lock during hashing/cloning.
     pub fn add_hashes(&self, items: impl IntoIterator<Item = ([u8; 32], String)>) -> usize {
-        let Ok(mut guard) = self.shared.db.write() else {
-            return 0;
-        };
-        let mut next = (**guard).clone();
+        let collected: Vec<([u8; 32], String)> = items.into_iter().collect();
+        let mut next = (*self.db()).clone();
         let mut added = 0usize;
-        for (d, tag) in items {
+        for (d, tag) in collected {
             if next.hashes.len() >= MAX_HASHES {
                 break;
             }
@@ -768,31 +849,33 @@ impl FileScanner {
             }
         }
         if added > 0 {
-            next.generation += 1;
-            *guard = Arc::new(next);
+            if let Ok(mut guard) = self.shared.db.write() {
+                next.generation = guard.generation + 1;
+                *guard = Arc::new(next);
+            }
         }
         added
     }
 
-    /// Import pasted indicators: YARA source (compiled and appended to `yara/custom.yar`) or
-    /// SHA-256 lines (appended to `hash_iocs.txt`). Bumps the generation so every cached
-    /// verdict is re-evaluated.
+    /// Import pasted indicators: YARA source (compiled outside the write lock and appended to
+    /// `yara/custom.yar`) or SHA-256 lines (appended to `hash_iocs.txt`).
     pub fn import_text(&self, text: &str, persist: bool) -> ImportSummary {
         let mut summary = ImportSummary {
             was_yara: looks_like_yara(text),
             ..Default::default()
         };
-        let Ok(mut guard) = self.shared.db.write() else {
-            summary.errors.push("IOC database lock poisoned".into());
-            return summary;
-        };
-        let mut next = (**guard).clone();
+        let mut next = (*self.db()).clone();
         let mut persisted = Vec::new();
         if summary.was_yara {
             let (rules, errors) = RuleSet::compile(&[text]);
             summary.errors = errors;
             summary.rules_added = rules.rule_count();
             if summary.rules_added > 0 {
+                if let Err(e) = verify_rule_pack_canary(&rules) {
+                    summary.errors.push(e);
+                    summary.rules_added = 0;
+                    return summary;
+                }
                 next.yara_sources.push(text.to_string());
                 summary.errors.extend(next.recompile());
                 persisted.push(text.to_string());
@@ -810,9 +893,13 @@ impl FileScanner {
         if summary.hashes_added + summary.rules_added == 0 {
             return summary;
         }
-        next.generation += 1;
-        *guard = Arc::new(next);
-        drop(guard);
+        if let Ok(mut guard) = self.shared.db.write() {
+            next.generation = guard.generation + 1;
+            *guard = Arc::new(next);
+        } else {
+            summary.errors.push("IOC database lock poisoned".into());
+            return summary;
+        }
 
         if let (true, Some(dir)) = (persist, self.shared.feed_dir.as_ref()) {
             let feeds = dir.join("threat_feeds");
@@ -862,9 +949,19 @@ fn scan_new_image_now(shared: &Shared, path: &str, key: &str) {
 
 fn scan_and_cache(shared: &Shared, path: &str, key: &str, depth: ScanDepth) -> FileVerdict {
     let db = shared.db.read().map(|g| Arc::clone(&g)).unwrap_or_default();
-    let Some((size, mtime)) = file_stamp(Path::new(path)) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return FileVerdict::Clean;
     };
+    let Ok(md) = file.metadata() else {
+        return FileVerdict::Clean;
+    };
+    let size = md.len();
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
     if let Ok(mut cache) = shared.cache.lock() {
         if let Some(e) = cache.get_mut(key) {
             if e.size == size
@@ -877,7 +974,7 @@ fn scan_and_cache(shared: &Shared, path: &str, key: &str, depth: ScanDepth) -> F
             }
         }
     }
-    let verdict = match scan_file(Path::new(path), &db, depth) {
+    let verdict = match scan_opened_file(Path::new(path), &file, size, &db, depth) {
         Ok(v) => v,
         Err(e) => {
             tracing::debug!(path, error = %e, "File IOC scan skipped");

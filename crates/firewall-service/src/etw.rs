@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -84,92 +84,125 @@ fn build_properties(name_wide: &[u16]) -> Vec<u8> {
 }
 
 unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
-    if record.is_null() {
-        return;
-    }
-    let rec = &*record;
-    let provider = rec.EventHeader.ProviderId;
-    let event_id = rec.EventHeader.EventDescriptor.Id;
-    let user_len = rec.UserDataLength as usize;
-    if rec.UserData.is_null() || user_len < 8 {
-        return;
-    }
-    let data = std::slice::from_raw_parts(rec.UserData as *const u8, user_len);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if record.is_null() {
+            return;
+        }
+        let rec = &*record;
+        let provider = rec.EventHeader.ProviderId;
+        let event_id = rec.EventHeader.EventDescriptor.Id;
+        let user_len = rec.UserDataLength as usize;
+        if rec.UserData.is_null() || user_len < 8 {
+            return;
+        }
+        let data = std::slice::from_raw_parts(rec.UserData as *const u8, user_len);
 
-    if provider == DNS_CLIENT_PROVIDER {
-        // Event IDs 3006 (Query initiated), 3008/3020 (Query completed): leading null-terminated UTF-16 QueryName + u16 QueryType + optional QueryResults.
-        if matches!(event_id, 3006 | 3008 | 3020) {
-            if let Some((domain, query_type, resolved_ips)) = parse_dns_etw_payload(data) {
-                if let Ok(mut q) = global_counters().dns_events.lock() {
-                    if q.len() >= 1024 {
+        if provider == DNS_CLIENT_PROVIDER {
+            // Only handle Event ID 3008 (Query completed in the querying client process).
+            // Event 3020 is emitted by Dnscache (svchost.exe) rather than the client app,
+            // and Event 3006 contains DNS Server List rather than resolved target IPs.
+            if event_id == 3008 {
+                if let Some((domain, query_type, resolved_ips)) = parse_dns_etw_payload(data) {
+                    if let Ok(mut q) = global_counters().dns_events.lock() {
+                        if q.len() >= 1024 {
+                            q.pop_front();
+                        }
+                        q.push_back(DnsQueryEvent {
+                            pid: rec.EventHeader.ProcessId,
+                            domain,
+                            query_type,
+                            resolved_ips,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        if provider == KERNEL_PROCESS_PROVIDER {
+            // ProcessStart: the new PID is the first payload field in every event version.
+            if event_id == 1 {
+                let pid = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                if let Ok(mut q) = global_counters().started_pids.lock() {
+                    if q.len() >= 4096 {
                         q.pop_front();
                     }
-                    q.push_back(DnsQueryEvent {
-                        pid: rec.EventHeader.ProcessId,
-                        domain,
-                        query_type,
-                        resolved_ips,
-                    });
+                    q.push_back(pid);
                 }
             }
+            return;
         }
-        return;
-    }
 
-    if provider == KERNEL_PROCESS_PROVIDER {
-        // ProcessStart: the new PID is the first payload field in every event version.
-        if event_id == 1 {
-            let pid = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
-            if let Ok(mut q) = global_counters().started_pids.lock() {
-                if q.len() >= 4096 {
-                    q.pop_front();
-                }
-                q.push_back(pid);
+        if provider != KERNEL_NETWORK_PROVIDER {
+            return;
+        }
+        let pid = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+        let size = u32::from_ne_bytes([data[4], data[5], data[6], data[7]]) as u64;
+        if size == 0 {
+            return;
+        }
+
+        // Microsoft-Windows-Kernel-Network Event IDs:
+        // Send: 10 (TCPv4), 26 (TCPv6), 42 (UDPv4), 58 (UDPv6)
+        // Recv: 11 (TCPv4), 27 (TCPv6), 43 (UDPv4), 59 (UDPv6)
+        let is_v4 = matches!(event_id, 10 | 11 | 42 | 43);
+        let is_v6 = matches!(event_id, 26 | 27 | 58 | 59);
+        let is_send = matches!(event_id, 10 | 26 | 42 | 58);
+        let is_recv = matches!(event_id, 11 | 27 | 43 | 59);
+        if !is_send && !is_recv {
+            return;
+        }
+
+        // Exclude loopback traffic so localhost IPC doesn't inflate network bandwidth or exfil stats.
+        if is_v4 && data.len() >= 16 {
+            let daddr = Ipv4Addr::new(data[8], data[9], data[10], data[11]);
+            let saddr = Ipv4Addr::new(data[12], data[13], data[14], data[15]);
+            if daddr.is_loopback() || saddr.is_loopback() {
+                return;
+            }
+        } else if is_v6 && data.len() >= 40 {
+            let mut d = [0u8; 16];
+            let mut s = [0u8; 16];
+            d.copy_from_slice(&data[8..24]);
+            s.copy_from_slice(&data[24..40]);
+            let daddr = Ipv6Addr::from(d);
+            let saddr = Ipv6Addr::from(s);
+            let is_lo = |a: Ipv6Addr| {
+                a.is_loopback() || a.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            };
+            if is_lo(daddr) || is_lo(saddr) {
+                return;
             }
         }
-        return;
-    }
 
-    if provider != KERNEL_NETWORK_PROVIDER {
-        return;
-    }
-    let pid = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
-    let size = u32::from_ne_bytes([data[4], data[5], data[6], data[7]]) as u64;
-    if size == 0 {
-        return;
-    }
-
-    // Microsoft-Windows-Kernel-Network Event IDs:
-    // Send: 10 (TCPv4), 26 (TCPv6), 42 (UDPv4), 58 (UDPv6)
-    // Recv: 11 (TCPv4), 27 (TCPv6), 43 (UDPv4), 59 (UDPv6)
-    let is_send = matches!(event_id, 10 | 26 | 42 | 58);
-    let is_recv = matches!(event_id, 11 | 27 | 43 | 59);
-    if !is_send && !is_recv {
-        return;
-    }
-
-    if let Ok(mut map) = global_counters().by_pid.lock() {
-        let entry = map.entry(pid).or_default();
-        if is_send {
-            entry.tx_bytes = entry.tx_bytes.saturating_add(size);
-        } else {
-            entry.rx_bytes = entry.rx_bytes.saturating_add(size);
+        if let Ok(mut map) = global_counters().by_pid.lock() {
+            if !map.contains_key(&pid) && map.len() >= 8192 {
+                return;
+            }
+            let entry = map.entry(pid).or_default();
+            if is_send {
+                entry.tx_bytes = entry.tx_bytes.saturating_add(size);
+            } else {
+                entry.rx_bytes = entry.rx_bytes.saturating_add(size);
+            }
         }
-    }
+    }));
 }
 
 fn parse_dns_etw_payload(data: &[u8]) -> Option<(String, u16, Vec<IpAddr>)> {
     let mut chars = Vec::with_capacity(64);
     let mut offset = 0usize;
+    let mut saw_nul = false;
     while offset + 2 <= data.len() && chars.len() < 256 {
         let unit = u16::from_le_bytes([data[offset], data[offset + 1]]);
         offset += 2;
         if unit == 0 {
+            saw_nul = true;
             break;
         }
         chars.push(unit);
     }
-    if chars.len() < 4 || chars.len() > 253 {
+    if !saw_nul || chars.len() < 4 || chars.len() > 253 {
         return None;
     }
     let domain = String::from_utf16(&chars)
@@ -189,22 +222,31 @@ fn parse_dns_etw_payload(data: &[u8]) -> Option<(String, u16, Vec<IpAddr>)> {
         1
     };
 
-    // Extract any resolved IPv4/IPv6 literals from QueryResults UTF-16 runs (Event 3008 / 3020).
+    // Event 3008 layout after QueryName\0: QueryType (u32) + QueryOptions (u64) + QueryStatus (u32) = 16 bytes,
+    // followed by null-terminated UTF-16 QueryResults.
     let mut resolved_ips = Vec::new();
-    let mut scan = offset.saturating_add(4);
-    let mut ascii_run = String::new();
-    while scan + 2 <= data.len() && resolved_ips.len() < 16 {
-        let unit = u16::from_le_bytes([data[scan], data[scan + 1]]);
-        scan += 2;
-        if (0x20..=0x7E).contains(&unit) {
-            ascii_run.push(unit as u8 as char);
-        } else if !ascii_run.is_empty() {
-            extract_ips_from_dns_results(&ascii_run, &mut resolved_ips);
-            ascii_run.clear();
+    if offset + 16 <= data.len() {
+        let status = u32::from_le_bytes([
+            data[offset + 12],
+            data[offset + 13],
+            data[offset + 14],
+            data[offset + 15],
+        ]);
+        if status == 0 {
+            let mut scan = offset + 16;
+            let mut res_chars = Vec::with_capacity(128);
+            while scan + 2 <= data.len() && res_chars.len() < 1024 {
+                let unit = u16::from_le_bytes([data[scan], data[scan + 1]]);
+                scan += 2;
+                if unit == 0 {
+                    break;
+                }
+                res_chars.push(unit);
+            }
+            if let Ok(results_str) = String::from_utf16(&res_chars) {
+                extract_ips_from_dns_results(&results_str, &mut resolved_ips);
+            }
         }
-    }
-    if !ascii_run.is_empty() && resolved_ips.len() < 16 {
-        extract_ips_from_dns_results(&ascii_run, &mut resolved_ips);
     }
 
     Some((domain, qtype, resolved_ips))
@@ -354,15 +396,21 @@ impl EtwNetworkCollector {
             return Err("OpenTraceW returned INVALID_PROCESSTRACE_HANDLE".to_string());
         }
 
-        // Clear any leftover counters.
+        // Clear any leftover counters and queues.
         if let Ok(mut map) = global_counters().by_pid.lock() {
             map.clear();
+        }
+        if let Ok(mut q) = global_counters().dns_events.lock() {
+            q.clear();
+        }
+        if let Ok(mut q) = global_counters().started_pids.lock() {
+            q.clear();
         }
 
         let running = Arc::new(AtomicBool::new(true));
         let running_clone = Arc::clone(&running);
         let handle_val = trace_handle.Value;
-        let worker = std::thread::Builder::new()
+        let worker = match std::thread::Builder::new()
             .name("tete-etw-consumer".into())
             .spawn(move || {
                 let handles = [PROCESSTRACE_HANDLE { Value: handle_val }];
@@ -371,8 +419,22 @@ impl EtwNetworkCollector {
                 if rc != ERROR_SUCCESS {
                     tracing::debug!(code = rc.0, "ETW ProcessTrace exited");
                 }
-            })
-            .map_err(|e| format!("Failed to spawn ETW thread: {e}"))?;
+            }) {
+            Ok(w) => w,
+            Err(e) => {
+                let mut cleanup = build_properties(&name_wide);
+                unsafe {
+                    let _ = ControlTraceW(
+                        session_handle,
+                        PCWSTR(name_wide.as_ptr()),
+                        cleanup.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                    let _ = CloseTrace(trace_handle);
+                }
+                return Err(format!("Failed to spawn ETW thread: {e}"));
+            }
+        };
 
         Ok(Self {
             session_handle,
@@ -380,6 +442,20 @@ impl EtwNetworkCollector {
             running,
             worker: Some(worker),
         })
+    }
+
+    /// Best-effort stop of any orphaned `TeteNetTrace` kernel ETW session (for `--teardown` / uninstall).
+    pub fn stop_orphaned_session() {
+        let name_wide = to_wide(SESSION_NAME);
+        let mut stop_buf = build_properties(&name_wide);
+        unsafe {
+            let _ = ControlTraceW(
+                CONTROLTRACE_HANDLE::default(),
+                PCWSTR(name_wide.as_ptr()),
+                stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -462,5 +538,12 @@ mod tests {
         assert!(ips.contains(&IpAddr::V6(
             "2606:4700::6810:85e5".parse::<Ipv6Addr>().unwrap()
         )));
+
+        // Unterminated UTF-16 QueryName must be rejected.
+        let mut bad = Vec::new();
+        for u in "unterminated.example".encode_utf16() {
+            bad.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(parse_dns_etw_payload(&bad).is_none());
     }
 }

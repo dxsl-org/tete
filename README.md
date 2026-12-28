@@ -1,4 +1,4 @@
-# Tete
+# Tete Security
 
 Visual firewall and behaviour monitor for Windows, written in Rust. It runs fully in user mode
 (no kernel driver) and fully offline.
@@ -18,7 +18,7 @@ Visual firewall and behaviour monitor for Windows, written in Rust. It runs full
   YARA-lite engine scanning only running images and autostart files. The signature-base rule pack
   is optional and downloaded on request from [dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules).
 
-Tete is a firewall with behaviour detection, not an antivirus: it does not scan drives,
+Tete Security is a firewall with behaviour detection, not an antivirus: it does not scan drives,
 on-access file writes or process memory.
 
 Download: [GitHub Releases](https://github.com/dxsl-org/tete/releases) ·
@@ -104,16 +104,16 @@ for approval, checks the signatures, then packages the signed files.
 1. Download `Tete-v<version>-windows-x64.zip` from
    [Releases](https://github.com/dxsl-org/tete/releases) and extract it anywhere.
 2. Run `tete.exe`. On first start it asks:
-   - **Install (recommended)**: one UAC prompt, then Tete is copied to `C:\Program Files\Tete`
+   - **Install (recommended)**: one UAC prompt, then Tete Security is copied to `C:\Program Files\Tete`
      (standard users can only read it), keeps its data in `C:\ProgramData\Tete` and runs as
      the auto-start `TeteService`. Protection survives closing the window, signing out and
      restarting. The extracted folder can be deleted afterwards.
-   - **Run temporarily**: Tete runs from the extracted folder until you close it, sign out or
+   - **Run temporarily**: Tete Security runs from the extracted folder until you close it, sign out or
      restart; a banner says so and offers *Install* later.
 3. To update, extract the new zip and run `tete-service.exe --install-managed` (or *Install*
    in the UI); rules and history in `C:\ProgramData\Tete` are kept.
-4. To remove: *Settings › Apps › Tete (Managed) › Uninstall* (asks for an administrator). It
-   stops the service, removes every Tete WFP filter and deletes `C:\Program Files\Tete`;
+4. To remove: *Settings › Apps › Tete Security (Managed) › Uninstall* (asks for an administrator). It
+   stops the service, removes every Tete Security WFP filter and deletes `C:\Program Files\Tete`;
    delete `C:\ProgramData\Tete` too if you do not want to keep the rules.
 
 ## Command line
@@ -125,7 +125,7 @@ tete-service.exe --uninstall-managed      # full removal (also in Settings › A
 tete-service.exe --daemon                 # service in the foreground (Administrator), portable
 tete-service.exe --install-service        # register the service in place (Program Files only)
 tete-service.exe --uninstall-service
-tete-service.exe --teardown               # remove every Tete WFP filter
+tete-service.exe --teardown               # remove every Tete Security WFP filter
 ```
 
 `TeteService` runs as LocalSystem, so `--install-service` refuses binaries outside
@@ -140,10 +140,10 @@ is not writable.
 
 The rules come from [signature-base](https://github.com/Neo23x0/signature-base) under the
 Detection Rule License 1.1, which is not an OSI license, so they live in a separate repository,
-[dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules), and are never part of Tete's
-source or release zip. In Tete, *Security › Download / Update YARA Rules* fetches the latest
+[dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules), and are never part of Tete Security's
+source or release zip. In Tete Security, *Security › Download / Update YARA Rules* fetches the latest
 `tete-rules.pack` from that repository's releases, checks that it compiles and stores it in the
-data directory (`threat_feeds\tete-rules.pack`). Without it Tete still uses its few built-in
+data directory (`threat_feeds\tete-rules.pack`). Without it Tete Security still uses its few built-in
 rules and hash lists.
 
 The pack is rebuilt with `examples/yara_pack.rs`, which keeps PE-relevant rules under the DRL,
@@ -156,10 +156,10 @@ cargo run --release -p firewall-service --example yara_compat -- <rules dir>
 
 ## License
 
-Tete is licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+Tete Security is licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
 option. Unless you state otherwise, contributions are dual-licensed the same way.
 
 Third-party components and data (Lipos UI toolkit, fonts, YARA rules from Florian Roth's
 signature-base under the Detection Rule License 1.1) are listed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Rule authors are named in every Tete match
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Rule authors are named in every Tete Security match
 message.

@@ -145,6 +145,9 @@ fn is_safe_cdn_domain(domain: &str) -> bool {
 }
 
 fn registrable_base(domain: &str) -> String {
+    if let Some((reg, _)) = crate::intrusion::extract_registrable_and_sld(domain) {
+        return reg;
+    }
     let parts: Vec<&str> = domain.split('.').filter(|p| !p.is_empty()).collect();
     if parts.len() >= 2 {
         format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
@@ -207,9 +210,8 @@ impl DnsBehaviorAnalyzer {
         if qtype == 16 || qtype == 10 {
             entry.txt_null_queries += 1;
         }
-        if labels.len() >= 3 {
-            let sub = labels[..labels.len() - 2].join(".");
-            if sub.len() >= 20 && entry.unique_long_subs.insert(sub.clone()) {
+        if let Some(sub) = dom.strip_suffix(&format!(".{base}")) {
+            if sub.len() >= 20 && entry.unique_long_subs.insert(sub.to_string()) {
                 entry.encoded_bytes += sub.len();
             }
         }
@@ -232,7 +234,10 @@ impl DnsBehaviorAnalyzer {
         }
 
         // 2. DGA (Domain Generation Algorithm) check on SLD or leftmost label
-        let sld = labels[labels.len() - 2];
+        let sld_owned = crate::intrusion::extract_registrable_and_sld(&dom)
+            .map(|(_, s)| s)
+            .unwrap_or_else(|| labels[labels.len() - 2].to_string());
+        let sld = sld_owned.as_str();
         let leftmost = labels[0];
         let candidate = if sld.len() >= 10 { sld } else { leftmost };
         if candidate.len() >= 10 {
@@ -259,6 +264,20 @@ impl DnsBehaviorAnalyzer {
         }
 
         None
+    }
+
+    /// Prune expired sliding windows and cooldown entries for multi-day stability.
+    pub fn prune(&mut self, now_unix: i64) {
+        self.windows
+            .retain(|_, w| now_unix.saturating_sub(w.window_start) <= 180);
+        if self.windows.len() > 4096 {
+            self.windows.clear();
+        }
+        self.dga_cooldown
+            .retain(|_, ts| now_unix.saturating_sub(*ts) <= 300);
+        if self.dga_cooldown.len() > 4096 {
+            self.dga_cooldown.clear();
+        }
     }
 }
 
@@ -370,6 +389,15 @@ impl BeaconAnalyzer {
 
         None
     }
+
+    /// Prune idle beacon series for multi-day stability.
+    pub fn prune(&mut self, now_secs: f64) {
+        self.series
+            .retain(|_, s| (now_secs - s.last_burst_ts) <= 1800.0);
+        if self.series.len() > 4096 {
+            self.series.clear();
+        }
+    }
 }
 
 fn quartiles(sorted: &[f64]) -> (f64, f64, f64) {
@@ -395,6 +423,7 @@ struct AppBaseline {
     total_tx: u64,
     samples: u32,
     last_exfil_alert: i64,
+    last_seen: i64,
 }
 
 #[derive(Default)]
@@ -439,6 +468,7 @@ impl TrafficAnomalyAnalyzer {
     ) -> Option<String> {
         let key = app_path.to_lowercase();
         let b = self.baselines.entry(key).or_default();
+        b.last_seen = now_unix;
         b.total_rx = b.total_rx.saturating_add(rx_delta);
         b.total_tx = b.total_tx.saturating_add(tx_delta);
         b.samples = b.samples.saturating_add(1);
@@ -542,6 +572,20 @@ impl TrafficAnomalyAnalyzer {
             ));
         }
         None
+    }
+
+    /// Prune idle traffic baselines and LAN scan windows for multi-day stability.
+    pub fn prune(&mut self, now_unix: i64) {
+        self.baselines
+            .retain(|_, b| now_unix.saturating_sub(b.last_seen) <= 3600);
+        if self.baselines.len() > 2048 {
+            self.baselines.clear();
+        }
+        self.lan_scans
+            .retain(|_, w| now_unix.saturating_sub(w.window_start) <= 120);
+        if self.lan_scans.len() > 2048 {
+            self.lan_scans.clear();
+        }
     }
 }
 

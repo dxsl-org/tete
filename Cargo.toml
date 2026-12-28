@@ -51,8 +51,10 @@ features = [
     "Win32_System_Time",
     "Win32_System_Rpc",
     "Win32_System_LibraryLoader",
+    "Win32_System_Environment",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_Globalization",
     "Win32_Storage_FileSystem",
     "Win32_Networking_WinSock",
     "Win32_Networking_WinHttp",
@@ -63,3 +65,9 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
 ]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

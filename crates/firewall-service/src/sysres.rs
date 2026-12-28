@@ -835,8 +835,10 @@ impl ProcessMonitor {
             system.io_write_bps = system.io_write_bps.saturating_add(io_write_bps);
 
             // Parent counts only while alive and older than the child (defeats PID reuse).
+            // `*pct == 0` is only trusted for PID <= 4 (System/Idle), not access-denied PPL processes.
             let parent_name = identity.get(&entry.ppid).and_then(|(pname, pct)| {
-                let older = *pct == 0 || counters.create_time == 0 || *pct <= counters.create_time;
+                let older = (*pct == 0 && entry.ppid <= 4)
+                    || (*pct > 0 && (counters.create_time == 0 || *pct <= counters.create_time));
                 (entry.ppid != entry.pid && older).then(|| pname.clone())
             });
 

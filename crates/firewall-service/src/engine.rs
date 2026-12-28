@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use firewall_ipc::{
     AlertPrompt, ClientRequest, HistoryWindow, RuleAction, RuleDirection, RuleTarget,
     SecurityFinding, SecurityFindingKind, ServerEvent, ServiceMode, StorageMode, TrustLevel,
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
 use crate::autoruns::{is_alert_worthy, scan_autoruns_with};
 use crate::behavior::{BeaconAnalyzer, DnsBehaviorAnalyzer, TrafficAnomalyAnalyzer};
@@ -16,12 +18,18 @@ use crate::etw::EtwNetworkCollector;
 use crate::filescan::{is_ioc_reason, looks_like_yara, FileScanner};
 use crate::forensics::{check_binary_mutation, MutationCheck};
 use crate::intrusion::{
-    ArpSpoofDetector, C2EvasionAndMinerAnalyzer, HomographAnalyzer, InboundAttackDetector,
-    ListenerExposureAnalyzer,
+    collect_protected_infrastructure_ips, ArpSpoofDetector, C2EvasionAndMinerAnalyzer,
+    HomographAnalyzer, InboundAttackDetector, ListenerExposureAnalyzer,
 };
 use crate::ipc_server::{run_pipe_server, IncomingClientCommand};
-use crate::managed::{authorize_client_request, ensure_user_session_ui_running};
+#[cfg(not(test))]
+use crate::managed::is_current_process_elevated_admin;
+use crate::managed::{
+    authorize_client_request, ensure_user_session_ui_running, is_protected_critical_binary,
+    normalize_rule_path,
+};
 use crate::monitor::{resolve_domain_ips, NetworkMonitor};
+#[cfg(not(test))]
 use crate::service_scm::harden_current_process_dacl;
 use crate::sysres::{spawn_process_sampler, terminate_process};
 use crate::threat_intel::ThreatIntelStore;
@@ -68,8 +76,12 @@ pub async fn run_engine(
     mut shutdown_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
-    // Self-defense: harden process DACL against non-Admin termination/injection.
-    harden_current_process_dacl();
+    // Self-defense: harden process DACL only when elevated (never lock out an unprivileged user's
+    // own `--daemon` process or the cargo test runner).
+    #[cfg(not(test))]
+    if is_current_process_elevated_admin() {
+        harden_current_process_dacl();
+    }
 
     let mut db = FirewallDb::open(&config.db_path)
         .map_err(|e| format!("Failed to open SQLite DB at {:?}: {e}", config.db_path))?;
@@ -117,17 +129,22 @@ pub async fn run_engine(
         None
     };
 
-    let service_mode = match (&wfp, &etw) {
+    let mut service_mode = match (&wfp, &etw) {
         (Some(_), Some(_)) => ServiceMode::ElevatedWfpEtw,
         (Some(_), None) => ServiceMode::ElevatedWfpIpHelper,
         (None, _) => ServiceMode::UnprivilegedFallback,
     };
 
-    let mut resolved_domains: HashMap<String, Vec<IpAddr>> = HashMap::new();
-    refresh_domain_resolutions(&rules, &mut resolved_domains).await;
+    let mut domain_ip_cache = DomainIpCache::default();
+    let initial_now = now_unix();
+    let initial_resolutions = resolve_domains_concurrently(&rules).await;
+    for (dom, ips) in initial_resolutions {
+        domain_ip_cache.record_ips(&dom, &ips, initial_now);
+    }
 
     let mut quarantine_apps: HashSet<String> = HashSet::new();
-    let mut auto_blocked_ips: HashSet<IpAddr> = HashSet::new();
+    let mut auto_blocked_ips: HashMap<IpAddr, i64> = HashMap::new();
+    let mut protected_ips: HashSet<IpAddr> = collect_protected_infrastructure_ips();
     let mut pending_alerts: Vec<AlertPrompt> = Vec::new();
     let mut findings: VecDeque<SecurityFinding> = VecDeque::with_capacity(200);
     let mut emitted_finding_keys: HashSet<(String, SecurityFindingKind, String)> = HashSet::new();
@@ -136,13 +153,14 @@ pub async fn run_engine(
 
     if let Some(ref mut engine) = wfp {
         let opts = make_wfp_opts(settings, &auto_blocked_ips);
-        if let Err(e) = engine.sync_rules(&rules, &quarantine_apps, &opts, &resolved_domains) {
+        let snap = domain_ip_cache.snapshot_active(initial_now);
+        if let Err(e) = engine.sync_rules(&rules, &quarantine_apps, &opts, &snap) {
             tracing::error!(error = %e, "Initial WFP rule sync failed");
         }
     }
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<IncomingClientCommand>();
-    let (event_tx, _) = broadcast::channel::<ServerEvent>(128);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<IncomingClientCommand>(256);
+    let (event_tx, _) = broadcast::channel::<ServerEvent>(512);
 
     let pipe_shutdown = shutdown_rx.clone();
     let pipe_event_tx = event_tx.clone();
@@ -163,13 +181,15 @@ pub async fn run_engine(
     let mut listener_analyzer = ListenerExposureAnalyzer::default();
     let mut homograph_analyzer = HomographAnalyzer::default();
     let mut evasion_miner_analyzer = C2EvasionAndMinerAnalyzer::default();
-    for ips in resolved_domains.values() {
-        evasion_miner_analyzer.record_dns_resolution(now_unix(), ips);
+    let initial_ips = domain_ip_cache.all_ips();
+    if !initial_ips.is_empty() {
+        evasion_miner_analyzer.record_dns_resolution(initial_now, &initial_ips);
     }
 
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(250));
     let mut flush_tick = tokio::time::interval(Duration::from_secs(5));
     let mut dns_refresh_tick = tokio::time::interval(Duration::from_secs(60));
+    let mut housekeeping_tick = tokio::time::interval(Duration::from_secs(60));
     let mut watchdog_tick = tokio::time::interval(Duration::from_secs(3));
     let mut process_rx = spawn_process_sampler(Duration::from_secs(2), file_scanner.clone());
     // Background persistence sweep: first run after 60 s, then every 30 min.
@@ -177,11 +197,14 @@ pub async fn run_engine(
         tokio::time::Instant::now() + Duration::from_secs(60),
         Duration::from_secs(1800),
     );
-    let (autoruns_tx, mut autoruns_rx) = mpsc::unbounded_channel::<(
-        Vec<firewall_ipc::AutorunEntry>,
-        Option<mpsc::UnboundedSender<ServerEvent>>,
-    )>();
+    let (autoruns_tx, mut autoruns_rx) =
+        mpsc::unbounded_channel::<Vec<firewall_ipc::AutorunEntry>>();
     let mut autoruns_inflight = false;
+    let mut autoruns_waiters: Vec<mpsc::Sender<ServerEvent>> = Vec::new();
+    let (dns_res_tx, mut dns_res_rx) = mpsc::channel::<Vec<(String, Vec<IpAddr>)>>(4);
+    let mut dns_refresh_inflight = false;
+    let watchdog_inflight = Arc::new(AtomicBool::new(false));
+    let mut last_db_prune = initial_now;
     // Images already reported as known malware at process start (lower-case paths).
     let mut launch_ioc_paths: HashSet<String> = HashSet::new();
 
@@ -211,6 +234,7 @@ pub async fn run_engine(
                 }
 
                 let mut wfp_dirty = false;
+                let mut wfp_full_dirty = false;
                 let mut new_findings: Vec<SecurityFinding> = Vec::new();
 
                 // ── Package 3: Zero-Leak Whitelist first-packet WFP drop events ──
@@ -261,12 +285,55 @@ pub async fn run_engine(
                     }
                 }
 
+                // Build per-PID & per-path lookup from current forensics snapshot so DNS / listener
+                // detectors know verified Authenticode signature state before auto-quarantining.
+                let mut app_by_pid: HashMap<u32, (String, String, TrustLevel)> =
+                    HashMap::with_capacity(sample.app_forensics.len());
+                let mut trust_by_path: HashMap<String, (TrustLevel, bool)> =
+                    HashMap::with_capacity(sample.app_forensics.len());
+                for meta in &sample.app_forensics {
+                    trust_by_path.insert(
+                        normalize_rule_path(&meta.app_path).to_lowercase(),
+                        (meta.trust_level, meta.signature_is_signed),
+                    );
+                    for &pid in &meta.all_pids {
+                        app_by_pid.insert(
+                            pid,
+                            (
+                                meta.app_path.clone(),
+                                meta.app_name.clone(),
+                                meta.trust_level,
+                            ),
+                        );
+                    }
+                }
+
                 // ── Package 2 & 4: Real-Time DNS-Client ETW DGA, Tunneling, Homograph, Miner & Threat Intel ──
                 for dns_ev in dns_events {
                     if !dns_ev.resolved_ips.is_empty() {
                         evasion_miner_analyzer.record_dns_resolution(now, &dns_ev.resolved_ips);
+                        // Harvest live ETW DNS 3008 answers matching any enabled Domain rule
+                        // so CDN/rotating IPs are immediately enforced in WFP.
+                        let qdom = dns_ev.domain.trim().trim_end_matches('.').to_lowercase();
+                        for rule in rules.iter().filter(|r| r.enabled) {
+                            if let RuleTarget::Domain { ref domain } = rule.target {
+                                let rdom = domain.trim().trim_end_matches('.').to_lowercase();
+                                if (qdom == rdom || qdom.ends_with(&format!(".{rdom}")))
+                                    && domain_ip_cache.record_ips(&rdom, &dns_ev.resolved_ips, now)
+                                {
+                                    wfp_full_dirty = true;
+                                }
+                            }
+                        }
                     }
                     let (app_path, app_name) = monitor.resolve_process(dns_ev.pid);
+                    let norm_dns_path = normalize_rule_path(&app_path).to_lowercase();
+                    // If signature is not yet verified in `sample.app_forensics`, default `is_signed = true`
+                    // so behavioral DNS heuristics never prematurely quarantine an unverified signed app.
+                    let (dns_trust, dns_signed) = trust_by_path
+                        .get(&norm_dns_path)
+                        .copied()
+                        .unwrap_or((TrustLevel::Unsigned, true));
                     if let Some(tag) = threat_intel.check_domain(&dns_ev.domain) {
                         let key = (
                             app_path.to_lowercase(),
@@ -274,9 +341,17 @@ pub async fn run_engine(
                             dns_ev.domain.clone(),
                         );
                         if emitted_finding_keys.insert(key) {
-                            let auto_blocked = settings.auto_block_threats && wfp.is_some();
+                            let auto_blocked = settings.auto_block_threats
+                                && wfp.is_some()
+                                && try_auto_quarantine_app(
+                                    &app_path,
+                                    dns_trust,
+                                    dns_signed,
+                                    false,
+                                    &rules,
+                                    &mut quarantine_apps,
+                                );
                             if auto_blocked {
-                                quarantine_apps.insert(app_path.clone());
                                 wfp_dirty = true;
                             }
                             new_findings.push(SecurityFinding {
@@ -316,9 +391,15 @@ pub async fn run_engine(
                     {
                         let auto_blocked = settings.auto_block_threats
                             && wfp.is_some()
-                            && can_auto_quarantine_app(&app_path, TrustLevel::Suspicious);
+                            && try_auto_quarantine_app(
+                                &app_path,
+                                dns_trust,
+                                dns_signed,
+                                false,
+                                &rules,
+                                &mut quarantine_apps,
+                            );
                         if auto_blocked {
-                            quarantine_apps.insert(app_path.clone());
                             wfp_dirty = true;
                         }
                         new_findings.push(SecurityFinding {
@@ -343,9 +424,16 @@ pub async fn run_engine(
                     ) {
                         let auto_blocked = matches!(kind, SecurityFindingKind::DnsTunneling)
                             && settings.auto_block_threats
-                            && wfp.is_some();
+                            && wfp.is_some()
+                            && try_auto_quarantine_app(
+                                &app_path,
+                                dns_trust,
+                                dns_signed,
+                                false,
+                                &rules,
+                                &mut quarantine_apps,
+                            );
                         if auto_blocked {
-                            quarantine_apps.insert(app_path.clone());
                             wfp_dirty = true;
                         }
                         new_findings.push(SecurityFinding {
@@ -387,10 +475,18 @@ pub async fn run_engine(
 
                 for alert in inbound_detector.inspect_sockets(now, &sample.raw_sockets) {
                     let (victim_path, victim_name) = monitor.resolve_process(alert.victim_pid);
-                    // On inbound attacks, auto-block the ATTACKER IP only — never quarantine the local victim process!
-                    let auto_blocked = settings.auto_block_threats && wfp.is_some();
+                    // On inbound attacks, auto-block the ATTACKER IP only (never quarantine the local victim process,
+                    // and never auto-block unconfirmed SYN-only spoofable floods or protected infrastructure IPs!).
+                    let auto_blocked = !alert.syn_only
+                        && settings.auto_block_threats
+                        && wfp.is_some()
+                        && try_auto_block_ip(
+                            alert.attacker_ip,
+                            now,
+                            &mut auto_blocked_ips,
+                            &protected_ips,
+                        );
                     if auto_blocked {
-                        auto_blocked_ips.insert(alert.attacker_ip);
                         wfp_dirty = true;
                     }
                     new_findings.push(SecurityFinding {
@@ -408,26 +504,25 @@ pub async fn run_engine(
                     next_finding_id += 1;
                 }
 
-                let mut app_by_pid: HashMap<u32, (String, String, TrustLevel)> =
-                    HashMap::with_capacity(sample.app_forensics.len());
-                for meta in &sample.app_forensics {
-                    app_by_pid.insert(
-                        meta.primary_pid,
-                        (
-                            meta.app_path.clone(),
-                            meta.app_name.clone(),
-                            meta.trust_level,
-                        ),
-                    );
-                }
                 for l_alert in
                     listener_analyzer.inspect_wildcard_listeners(now, &sample.raw_sockets, &app_by_pid)
                 {
+                    let norm_l = normalize_rule_path(&l_alert.app_path).to_lowercase();
+                    let (l_trust, l_signed) = trust_by_path
+                        .get(&norm_l)
+                        .copied()
+                        .unwrap_or((l_alert.severity, true));
                     let auto_blocked = settings.auto_block_threats
                         && wfp.is_some()
-                        && can_auto_quarantine_app(&l_alert.app_path, l_alert.severity);
+                        && try_auto_quarantine_app(
+                            &l_alert.app_path,
+                            l_trust,
+                            l_signed,
+                            false,
+                            &rules,
+                            &mut quarantine_apps,
+                        );
                     if auto_blocked {
-                        quarantine_apps.insert(l_alert.app_path.clone());
                         wfp_dirty = true;
                     }
                     new_findings.push(SecurityFinding {
@@ -448,76 +543,105 @@ pub async fn run_engine(
                 // ── Packages 1 & 2: Forensics, Binary Mutation Guard, Threat Intel IPs, Beaconing, Exfil, LAN Scan ──
                 for meta in &sample.app_forensics {
                     // 1. Binary Mutation Guard (SHA-256 + Cert Thumbprint)
-                    if let Some(ref current_sha) = meta.sha256 {
-                        let thumbprint = match &meta.signature {
-                            SignatureStatus::Signed { thumbprint, .. } => thumbprint.as_deref(),
-                            _ => None,
-                        };
-                        if let Ok(Some(identity)) = db.get_known_app_identity(&meta.app_path) {
-                            match check_binary_mutation(&identity, current_sha, &meta.signature) {
-                                MutationCheck::Unchanged => {
-                                    if identity.sha256.is_none() {
+                    // Never baseline or tamper-judge while async WinVerifyTrust is still Pending.
+                    if !matches!(meta.signature, SignatureStatus::Pending) {
+                        if let Some(ref current_sha) = meta.sha256 {
+                            let thumbprint = match &meta.signature {
+                                SignatureStatus::Signed { thumbprint, .. } => thumbprint.as_deref(),
+                                _ => None,
+                            };
+                            if let Ok(Some(identity)) = db.get_known_app_identity(&meta.app_path) {
+                                match check_binary_mutation(&identity, current_sha, &meta.signature) {
+                                    MutationCheck::Unchanged => {
+                                        if identity.sha256.is_none()
+                                            || (identity.signer_thumbprint.is_none()
+                                                && thumbprint.is_some())
+                                        {
+                                            let _ = db.update_known_app_identity(
+                                                &meta.app_path,
+                                                &meta.app_name,
+                                                &identity.decision,
+                                                Some(current_sha),
+                                                thumbprint,
+                                            );
+                                        }
+                                    }
+                                    MutationCheck::TrustedVendorUpdate => {
                                         let _ = db.update_known_app_identity(
                                             &meta.app_path,
                                             &meta.app_name,
-                                            &identity.decision,
+                                            "allow",
                                             Some(current_sha),
                                             thumbprint,
                                         );
                                     }
-                                }
-                                MutationCheck::TrustedVendorUpdate => {
-                                    let _ = db.update_known_app_identity(
-                                        &meta.app_path,
-                                        &meta.app_name,
-                                        "allow",
-                                        Some(current_sha),
-                                        thumbprint,
-                                    );
-                                }
-                                MutationCheck::Tampered { old_hash, new_hash } => {
-                                    let key = (
-                                        meta.app_path.to_lowercase(),
-                                        SecurityFindingKind::BinaryTampered,
-                                        new_hash.clone(),
-                                    );
-                                    if emitted_finding_keys.insert(key) {
-                                        let _ = db.upsert_app_rule(
-                                            &meta.app_path,
-                                            &meta.app_name,
-                                            RuleAction::Block,
-                                            RuleDirection::Both,
+                                    MutationCheck::Tampered { old_hash, new_hash } => {
+                                        let key = (
+                                            meta.app_path.to_lowercase(),
+                                            SecurityFindingKind::BinaryTampered,
+                                            new_hash.clone(),
                                         );
-                                        let _ = db.update_known_app_identity(
-                                            &meta.app_path,
-                                            &meta.app_name,
-                                            "block",
-                                            Some(current_sha),
-                                            thumbprint,
-                                        );
-                                        rules = db.list_rules().unwrap_or_default();
-                                        let _ = event_tx.send(ServerEvent::RulesUpdated {
-                                            rules: rules.clone(),
-                                        });
-                                        quarantine_apps.insert(meta.app_path.clone());
-                                        wfp_dirty = true;
-                                        new_findings.push(SecurityFinding {
-                                            id: next_finding_id,
-                                            timestamp_unix: now,
-                                            kind: SecurityFindingKind::BinaryTampered,
-                                            severity: TrustLevel::HighRisk,
-                                            app_path: meta.app_path.clone(),
-                                            app_name: meta.app_name.clone(),
-                                            pid: meta.primary_pid,
-                                            target: meta.app_name.clone(),
-                                            detail: format!(
-                                                "Allowed binary mutated without matching vendor cert ({} -> {}); Allow revoked & blocked",
-                                                &old_hash[..old_hash.len().min(12)],
-                                                &new_hash[..new_hash.len().min(12)]
-                                            ),
-                                            auto_blocked: true,
-                                        });
-                                        next_finding_id += 1;
+                                        if emitted_finding_keys.insert(key) {
+                                            let auto_blocked = settings.auto_block_threats
+                                                && wfp.is_some()
+                                                && try_auto_quarantine_app(
+                                                    &meta.app_path,
+                                                    TrustLevel::HighRisk,
+                                                    false,
+                                                    true,
+                                                    &rules,
+                                                    &mut quarantine_apps,
+                                                );
+                                            if auto_blocked {
+                                                // Pass is_admin=false so Admin-locked Allow rules are never overwritten.
+                                                if db
+                                                    .upsert_app_rule_with_lock(
+                                                        &normalize_rule_path(&meta.app_path),
+                                                        &meta.app_name,
+                                                        RuleAction::Block,
+                                                        RuleDirection::Both,
+                                                        false,
+                                                    )
+                                                    .is_ok()
+                                                {
+                                                    let _ = db.update_known_app_identity(
+                                                        &meta.app_path,
+                                                        &meta.app_name,
+                                                        "block",
+                                                        Some(current_sha),
+                                                        thumbprint,
+                                                    );
+                                                    rules = db.list_rules().unwrap_or_default();
+                                                    let _ = event_tx.send(ServerEvent::RulesUpdated {
+                                                        rules: rules.clone(),
+                                                    });
+                                                    wfp_full_dirty = true;
+                                                }
+                                                wfp_dirty = true;
+                                            }
+                                            new_findings.push(SecurityFinding {
+                                                id: next_finding_id,
+                                                timestamp_unix: now,
+                                                kind: SecurityFindingKind::BinaryTampered,
+                                                severity: TrustLevel::HighRisk,
+                                                app_path: meta.app_path.clone(),
+                                                app_name: meta.app_name.clone(),
+                                                pid: meta.primary_pid,
+                                                target: meta.app_name.clone(),
+                                                detail: format!(
+                                                    "Allowed binary mutated without matching vendor cert ({} -> {}){}",
+                                                    &old_hash[..old_hash.len().min(12)],
+                                                    &new_hash[..new_hash.len().min(12)],
+                                                    if auto_blocked {
+                                                        "; Allow revoked & blocked"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                ),
+                                                auto_blocked,
+                                            });
+                                            next_finding_id += 1;
+                                        }
                                     }
                                 }
                             }
@@ -536,15 +660,21 @@ pub async fn run_engine(
                             if emitted_finding_keys.insert(key) {
                                 let auto_blocked = settings.auto_block_threats
                                     && wfp.is_some()
-                                    && can_auto_quarantine_app(&meta.app_path, meta.trust_level)
                                     && matches!(
                                         kind,
                                         SecurityFindingKind::DllSideLoading
                                             | SecurityFindingKind::UnbackedRwxMemory
                                             | SecurityFindingKind::SuspiciousCommandLine
+                                    )
+                                    && try_auto_quarantine_app(
+                                        &meta.app_path,
+                                        meta.trust_level,
+                                        meta.signature_is_signed,
+                                        false,
+                                        &rules,
+                                        &mut quarantine_apps,
                                     );
                                 if auto_blocked {
-                                    quarantine_apps.insert(meta.app_path.clone());
                                     wfp_dirty = true;
                                 }
                                 new_findings.push(SecurityFinding {
@@ -565,6 +695,7 @@ pub async fn run_engine(
                     }
 
                     // 3. Offline Threat Intel IP matching & RITA C2 Beaconing
+                    let single_endpoint = meta.remote_endpoints.len() == 1;
                     for &(ip, port) in &meta.remote_endpoints {
                         if let Some(tag) = threat_intel.check_ip(ip) {
                             let key = (
@@ -573,9 +704,15 @@ pub async fn run_engine(
                                 ip.to_string(),
                             );
                             if emitted_finding_keys.insert(key) {
-                                let auto_blocked = settings.auto_block_threats && wfp.is_some();
+                                let auto_blocked = settings.auto_block_threats
+                                    && wfp.is_some()
+                                    && try_auto_block_ip(
+                                        ip,
+                                        now,
+                                        &mut auto_blocked_ips,
+                                        &protected_ips,
+                                    );
                                 if auto_blocked {
-                                    auto_blocked_ips.insert(ip);
                                     wfp_dirty = true;
                                 }
                                 new_findings.push(SecurityFinding {
@@ -594,7 +731,7 @@ pub async fn run_engine(
                             }
                         }
 
-                        if meta.tx_delta > 0 {
+                        if meta.tx_delta > 0 && single_endpoint {
                             if let Some((_, _, detail)) = beacon_analyzer.record_activity(
                                 now_secs,
                                 &meta.app_path,
@@ -602,9 +739,17 @@ pub async fn run_engine(
                                 port,
                                 meta.tx_delta,
                             ) {
-                                let auto_blocked = settings.auto_block_threats && wfp.is_some();
+                                let auto_blocked = settings.auto_block_threats
+                                    && wfp.is_some()
+                                    && try_auto_quarantine_app(
+                                        &meta.app_path,
+                                        meta.trust_level,
+                                        meta.signature_is_signed,
+                                        false,
+                                        &rules,
+                                        &mut quarantine_apps,
+                                    );
                                 if auto_blocked {
-                                    quarantine_apps.insert(meta.app_path.clone());
                                     wfp_dirty = true;
                                 }
                                 new_findings.push(SecurityFinding {
@@ -652,9 +797,15 @@ pub async fn run_engine(
                     {
                         let auto_blocked = settings.auto_block_threats
                             && wfp.is_some()
-                            && can_auto_quarantine_app(&meta.app_path, meta.trust_level);
+                            && try_auto_quarantine_app(
+                                &meta.app_path,
+                                meta.trust_level,
+                                meta.signature_is_signed,
+                                false,
+                                &rules,
+                                &mut quarantine_apps,
+                            );
                         if auto_blocked {
-                            quarantine_apps.insert(meta.app_path.clone());
                             wfp_dirty = true;
                         }
                         new_findings.push(SecurityFinding {
@@ -696,9 +847,15 @@ pub async fn run_engine(
                         {
                             let auto_blocked = settings.auto_block_threats
                                 && wfp.is_some()
-                                && can_auto_quarantine_app(&meta.app_path, meta.trust_level);
+                                && try_auto_quarantine_app(
+                                    &meta.app_path,
+                                    meta.trust_level,
+                                    meta.signature_is_signed,
+                                    false,
+                                    &rules,
+                                    &mut quarantine_apps,
+                                );
                             if auto_blocked {
-                                quarantine_apps.insert(meta.app_path.clone());
                                 wfp_dirty = true;
                             }
                             new_findings.push(SecurityFinding {
@@ -717,25 +874,27 @@ pub async fn run_engine(
                         }
                     }
 
-                    if let Some((target, detail)) = evasion_miner_analyzer.check_direct_ip_c2(
-                        now,
-                        &meta.app_path,
-                        meta.trust_level,
-                        &meta.unattributed_public_tcp,
-                    ) {
-                        new_findings.push(SecurityFinding {
-                            id: next_finding_id,
-                            timestamp_unix: now,
-                            kind: SecurityFindingKind::DirectIpC2,
-                            severity: TrustLevel::Suspicious,
-                            app_path: meta.app_path.clone(),
-                            app_name: meta.app_name.clone(),
-                            pid: meta.primary_pid,
-                            target,
-                            detail,
-                            auto_blocked: false,
-                        });
-                        next_finding_id += 1;
+                    if etw.is_some() {
+                        if let Some((target, detail)) = evasion_miner_analyzer.check_direct_ip_c2(
+                            now,
+                            &meta.app_path,
+                            meta.trust_level,
+                            &meta.unattributed_public_tcp,
+                        ) {
+                            new_findings.push(SecurityFinding {
+                                id: next_finding_id,
+                                timestamp_unix: now,
+                                kind: SecurityFindingKind::DirectIpC2,
+                                severity: TrustLevel::Suspicious,
+                                app_path: meta.app_path.clone(),
+                                app_name: meta.app_name.clone(),
+                                pid: meta.primary_pid,
+                                target,
+                                detail,
+                                auto_blocked: false,
+                            });
+                            next_finding_id += 1;
+                        }
                     }
 
                     if let Some(detail) = evasion_miner_analyzer.check_botnet_fanout(
@@ -748,9 +907,15 @@ pub async fn run_engine(
                     ) {
                         let auto_blocked = settings.auto_block_threats
                             && wfp.is_some()
-                            && can_auto_quarantine_app(&meta.app_path, meta.trust_level);
+                            && try_auto_quarantine_app(
+                                &meta.app_path,
+                                meta.trust_level,
+                                meta.signature_is_signed,
+                                false,
+                                &rules,
+                                &mut quarantine_apps,
+                            );
                         if auto_blocked {
-                            quarantine_apps.insert(meta.app_path.clone());
                             wfp_dirty = true;
                         }
                         new_findings.push(SecurityFinding {
@@ -779,9 +944,15 @@ pub async fn run_engine(
                     ) {
                         let auto_blocked = settings.auto_block_threats
                             && wfp.is_some()
-                            && can_auto_quarantine_app(&meta.app_path, meta.trust_level);
+                            && try_auto_quarantine_app(
+                                &meta.app_path,
+                                meta.trust_level,
+                                meta.signature_is_signed,
+                                false,
+                                &rules,
+                                &mut quarantine_apps,
+                            );
                         if auto_blocked {
-                            quarantine_apps.insert(meta.app_path.clone());
                             wfp_dirty = true;
                         }
                         new_findings.push(SecurityFinding {
@@ -874,10 +1045,15 @@ pub async fn run_engine(
                     }
                 }
 
-                if wfp_dirty {
+                if wfp_full_dirty {
                     let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                    let snap = domain_ip_cache.snapshot_active(now);
                     if let Some(ref mut engine) = wfp {
-                        let _ = engine.sync_rules(&rules, &quarantine_apps, &opts, &resolved_domains);
+                        let _ = engine.sync_rules(&rules, &quarantine_apps, &opts, &snap);
+                    }
+                } else if wfp_dirty {
+                    if let Some(ref mut engine) = wfp {
+                        let _ = engine.sync_dynamic_blocks(&quarantine_apps, &auto_blocked_ips);
                     }
                 }
 
@@ -904,17 +1080,100 @@ pub async fn run_engine(
             }
 
             _ = dns_refresh_tick.tick() => {
-                if refresh_domain_resolutions(&rules, &mut resolved_domains).await {
+                if !dns_refresh_inflight {
+                    let rules_snapshot = rules.clone();
+                    let tx = dns_res_tx.clone();
+                    dns_refresh_inflight = true;
+                    tokio::spawn(async move {
+                        let batch = resolve_domains_concurrently(&rules_snapshot).await;
+                        let _ = tx.send(batch).await;
+                    });
+                }
+            }
+
+            Some(dns_batch) = dns_res_rx.recv() => {
+                dns_refresh_inflight = false;
+                let now = now_unix();
+                let mut changed = false;
+                for (dom, ips) in dns_batch {
+                    if !ips.is_empty() {
+                        evasion_miner_analyzer.record_dns_resolution(now, &ips);
+                        if domain_ip_cache.record_ips(&dom, &ips, now) {
+                            changed = true;
+                        }
+                    }
+                }
+                let active_domains = enabled_domain_set(&rules);
+                if domain_ip_cache.prune(&active_domains, now) {
+                    changed = true;
+                }
+                if changed {
                     let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                    let snap = domain_ip_cache.snapshot_active(now);
                     if let Some(ref mut engine) = wfp {
-                        let _ = engine.sync_rules(&rules, &quarantine_apps, &opts, &resolved_domains);
+                        let _ = engine.sync_rules(&rules, &quarantine_apps, &opts, &snap);
                     }
                 }
             }
 
+            _ = housekeeping_tick.tick() => {
+                let now = now_unix();
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                monitor.prune();
+                dns_analyzer.prune(now);
+                beacon_analyzer.prune(now_secs);
+                traffic_analyzer.prune(now);
+                arp_detector.prune(now);
+                inbound_detector.prune(now);
+                listener_analyzer.prune(now);
+                homograph_analyzer.prune(now);
+                evasion_miner_analyzer.prune(now);
+
+                let before_ips = auto_blocked_ips.len();
+                auto_blocked_ips.retain(|_, &mut ts| now.saturating_sub(ts) <= 1800);
+                if auto_blocked_ips.len() != before_ips {
+                    if let Some(ref mut engine) = wfp {
+                        let _ = engine.sync_dynamic_blocks(&quarantine_apps, &auto_blocked_ips);
+                    }
+                }
+                protected_ips = collect_protected_infrastructure_ips();
+
+                if emitted_finding_keys.len() > 8192 {
+                    emitted_finding_keys.clear();
+                }
+                if pending_alerts.len() > 256 {
+                    let excess = pending_alerts.len() - 256;
+                    pending_alerts.drain(..excess);
+                }
+                if quarantine_apps.len() > 1024 {
+                    let keep: HashSet<String> = pending_alerts
+                        .iter()
+                        .map(|a| normalize_rule_path(&a.app_path).to_lowercase())
+                        .collect();
+                    quarantine_apps.retain(|p| keep.contains(p));
+                    if let Some(ref mut engine) = wfp {
+                        let _ = engine.sync_dynamic_blocks(&quarantine_apps, &auto_blocked_ips);
+                    }
+                }
+                if now.saturating_sub(last_db_prune) >= 86_400 {
+                    db.prune_old_history(now);
+                    last_db_prune = now;
+                }
+            }
+
             _ = watchdog_tick.tick() => {
-                if config.enable_ui_watchdog && settings.managed_mode {
-                    ensure_user_session_ui_running(None);
+                if config.enable_ui_watchdog
+                    && settings.managed_mode
+                    && !watchdog_inflight.swap(true, Ordering::AcqRel)
+                {
+                    let flag = Arc::clone(&watchdog_inflight);
+                    tokio::task::spawn_blocking(move || {
+                        ensure_user_session_ui_running(None);
+                        flag.store(false, Ordering::Release);
+                    });
                 }
             }
 
@@ -932,9 +1191,16 @@ pub async fn run_engine(
                     }
                     let auto_blocked = settings.auto_block_threats
                         && wfp.is_some()
-                        && can_auto_quarantine_app(&path, TrustLevel::HighRisk);
+                        && try_auto_quarantine_app(
+                            &path,
+                            TrustLevel::HighRisk,
+                            false,
+                            true,
+                            &rules,
+                            &mut quarantine_apps,
+                        );
                     if auto_blocked {
-                        wfp_dirty |= quarantine_apps.insert(path.clone());
+                        wfp_dirty = true;
                     }
                     let app_name = std::path::Path::new(&path)
                         .file_name()
@@ -978,9 +1244,16 @@ pub async fn run_engine(
                     let auto_blocked = alert.kind == SecurityFindingKind::KnownMalware
                         && settings.auto_block_threats
                         && wfp.is_some()
-                        && can_auto_quarantine_app(&alert.app_path, TrustLevel::HighRisk);
+                        && try_auto_quarantine_app(
+                            &alert.app_path,
+                            TrustLevel::HighRisk,
+                            false,
+                            true,
+                            &rules,
+                            &mut quarantine_apps,
+                        );
                     if auto_blocked {
-                        wfp_dirty |= quarantine_apps.insert(alert.app_path.clone());
+                        wfp_dirty = true;
                     }
                     let finding = SecurityFinding {
                         id: next_finding_id,
@@ -1002,9 +1275,8 @@ pub async fn run_engine(
                     let _ = event_tx.send(ServerEvent::SecurityFindingRaised { finding });
                 }
                 if wfp_dirty {
-                    let opts = make_wfp_opts(settings, &auto_blocked_ips);
                     if let Some(ref mut engine) = wfp {
-                        let _ = engine.sync_rules(&rules, &quarantine_apps, &opts, &resolved_domains);
+                        let _ = engine.sync_dynamic_blocks(&quarantine_apps, &auto_blocked_ips);
                     }
                 }
                 let _ = event_tx.send(ServerEvent::ProcessTick {
@@ -1019,12 +1291,12 @@ pub async fn run_engine(
                     let tx = autoruns_tx.clone();
                     let scanner = file_scanner.clone();
                     tokio::task::spawn_blocking(move || {
-                        let _ = tx.send((scan_autoruns_with(&scanner), None));
+                        let _ = tx.send(scan_autoruns_with(&scanner));
                     });
                 }
             }
 
-            Some((entries, reply_tx)) = autoruns_rx.recv() => {
+            Some(entries) = autoruns_rx.recv() => {
                 autoruns_inflight = false;
                 let now = now_unix();
                 for e in entries.iter().filter(|e| is_alert_worthy(e)) {
@@ -1070,8 +1342,10 @@ pub async fn run_engine(
                     findings.push_front(finding.clone());
                     let _ = event_tx.send(ServerEvent::SecurityFindingRaised { finding });
                 }
-                if let Some(reply) = reply_tx {
-                    let _ = reply.send(ServerEvent::AutorunsReport { entries });
+                for reply in autoruns_waiters.drain(..) {
+                    let _ = reply.try_send(ServerEvent::AutorunsReport {
+                        entries: entries.clone(),
+                    });
                 }
             }
 
@@ -1112,7 +1386,7 @@ pub async fn run_engine(
                             hourly_today,
                         };
                         if let Some(reply) = incoming.reply_tx {
-                            let _ = reply.send(init);
+                            let _ = reply.try_send(init);
                         }
                     }
                     ClientRequest::SetAppRule {
@@ -1121,24 +1395,27 @@ pub async fn run_engine(
                         action,
                         direction,
                     } => {
+                        let norm_path = normalize_rule_path(&app_path);
                         let res = db.upsert_app_rule_with_lock(
-                            &app_path,
+                            &norm_path,
                             &app_name,
                             action,
                             direction,
                             is_admin_client,
                         );
+                        quarantine_apps.remove(&norm_path.to_lowercase());
                         quarantine_apps.remove(&app_path);
                         let msg = match res {
                             Ok(_) => {
                                 rules = db.list_rules().unwrap_or_default();
                                 let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                                let snap = domain_ip_cache.snapshot_active(now_unix());
                                 let wfp_note = sync_wfp_status(
                                     &mut wfp,
                                     &rules,
                                     &quarantine_apps,
                                     &opts,
-                                    &resolved_domains,
+                                    &snap,
                                 );
                                 let _ = event_tx.send(ServerEvent::RulesUpdated {
                                     rules: rules.clone(),
@@ -1150,16 +1427,20 @@ pub async fn run_engine(
                         send_reply(incoming.reply_tx, msg.0, msg.1);
                     }
                     ClientRequest::RemoveAppRule { app_path } => {
+                        let norm_path = normalize_rule_path(&app_path);
+                        let _ = db.remove_app_rule(&norm_path);
                         let _ = db.remove_app_rule(&app_path);
+                        quarantine_apps.remove(&norm_path.to_lowercase());
                         quarantine_apps.remove(&app_path);
                         rules = db.list_rules().unwrap_or_default();
                         let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                        let snap = domain_ip_cache.snapshot_active(now_unix());
                         let note = sync_wfp_status(
                             &mut wfp,
                             &rules,
                             &quarantine_apps,
                             &opts,
-                            &resolved_domains,
+                            &snap,
                         );
                         let _ = event_tx.send(ServerEvent::RulesUpdated {
                             rules: rules.clone(),
@@ -1175,17 +1456,22 @@ pub async fn run_engine(
                         match db.add_rule_with_lock(&target, action, direction, note, is_admin_client) {
                             Ok(_) => {
                                 rules = db.list_rules().unwrap_or_default();
+                                let now = now_unix();
                                 if let RuleTarget::Domain { ref domain } = target {
                                     let ips = resolve_domain_ips(domain).await;
-                                    resolved_domains.insert(domain.to_lowercase(), ips);
+                                    if !ips.is_empty() {
+                                        evasion_miner_analyzer.record_dns_resolution(now, &ips);
+                                        domain_ip_cache.record_ips(domain, &ips, now);
+                                    }
                                 }
                                 let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                                let snap = domain_ip_cache.snapshot_active(now);
                                 let status = sync_wfp_status(
                                     &mut wfp,
                                     &rules,
                                     &quarantine_apps,
                                     &opts,
-                                    &resolved_domains,
+                                    &snap,
                                 );
                                 let _ = event_tx.send(ServerEvent::RulesUpdated {
                                     rules: rules.clone(),
@@ -1202,13 +1488,16 @@ pub async fn run_engine(
                     ClientRequest::ToggleRule { rule_id, enabled } => {
                         let _ = db.toggle_rule(rule_id, enabled);
                         rules = db.list_rules().unwrap_or_default();
+                        let now = now_unix();
+                        domain_ip_cache.prune(&enabled_domain_set(&rules), now);
                         let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                        let snap = domain_ip_cache.snapshot_active(now);
                         let status = sync_wfp_status(
                             &mut wfp,
                             &rules,
                             &quarantine_apps,
                             &opts,
-                            &resolved_domains,
+                            &snap,
                         );
                         let _ = event_tx.send(ServerEvent::RulesUpdated {
                             rules: rules.clone(),
@@ -1218,13 +1507,16 @@ pub async fn run_engine(
                     ClientRequest::DeleteRule { rule_id } => {
                         let _ = db.delete_rule(rule_id);
                         rules = db.list_rules().unwrap_or_default();
+                        let now = now_unix();
+                        domain_ip_cache.prune(&enabled_domain_set(&rules), now);
                         let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                        let snap = domain_ip_cache.snapshot_active(now);
                         let status = sync_wfp_status(
                             &mut wfp,
                             &rules,
                             &quarantine_apps,
                             &opts,
-                            &resolved_domains,
+                            &snap,
                         );
                         let _ = event_tx.send(ServerEvent::RulesUpdated {
                             rules: rules.clone(),
@@ -1257,30 +1549,60 @@ pub async fn run_engine(
                             pending_alerts.iter().position(|a| a.alert_id == alert_id)
                         {
                             let alert = pending_alerts.remove(pos);
-                            quarantine_apps.remove(&alert.app_path);
-                            if remember {
-                                let _ = db.upsert_app_rule_with_lock(
-                                    &alert.app_path,
-                                    &alert.app_name,
-                                    action,
-                                    RuleDirection::Both,
-                                    is_admin_client,
-                                );
-                                rules = db.list_rules().unwrap_or_default();
-                            } else {
-                                let _ = db.set_known_app_decision(
-                                    &alert.app_path,
-                                    &alert.app_name,
-                                    action.as_str(),
-                                );
+                            let norm_path = normalize_rule_path(&alert.app_path);
+                            let norm_lower = norm_path.to_lowercase();
+                            // In Managed Mode, StandardUser block resolutions are always persisted
+                            // as one-way Block rules; for non-remembered Block, keep the app in
+                            // `quarantine_apps` for the session instead of unblocking it!
+                            let force_remember =
+                                remember || (settings.managed_mode && !is_admin_client && action == RuleAction::Block);
+                            match action {
+                                RuleAction::Allow => {
+                                    quarantine_apps.remove(&norm_lower);
+                                    quarantine_apps.remove(&alert.app_path);
+                                    if force_remember {
+                                        let _ = db.upsert_app_rule_with_lock(
+                                            &norm_path,
+                                            &alert.app_name,
+                                            RuleAction::Allow,
+                                            RuleDirection::Both,
+                                            is_admin_client,
+                                        );
+                                        rules = db.list_rules().unwrap_or_default();
+                                    } else {
+                                        let _ = db.set_known_app_decision(
+                                            &norm_path,
+                                            &alert.app_name,
+                                            action.as_str(),
+                                        );
+                                    }
+                                }
+                                RuleAction::Block => {
+                                    if force_remember {
+                                        quarantine_apps.remove(&norm_lower);
+                                        quarantine_apps.remove(&alert.app_path);
+                                        let _ = db.upsert_app_rule_with_lock(
+                                            &norm_path,
+                                            &alert.app_name,
+                                            RuleAction::Block,
+                                            RuleDirection::Both,
+                                            is_admin_client,
+                                        );
+                                        rules = db.list_rules().unwrap_or_default();
+                                    } else {
+                                        // Session-only block: keep active in `quarantine_apps`!
+                                        quarantine_apps.insert(norm_lower);
+                                    }
+                                }
                             }
                             let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                            let snap = domain_ip_cache.snapshot_active(now_unix());
                             let _ = sync_wfp_status(
                                 &mut wfp,
                                 &rules,
                                 &quarantine_apps,
                                 &opts,
-                                &resolved_domains,
+                                &snap,
                             );
                             let _ = event_tx.send(ServerEvent::AlertResolved { alert_id });
                             let _ = event_tx.send(ServerEvent::RulesUpdated {
@@ -1297,12 +1619,13 @@ pub async fn run_engine(
                         settings.lockdown = enabled;
                         let _ = db.set_settings(settings);
                         let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                        let snap = domain_ip_cache.snapshot_active(now_unix());
                         let status = sync_wfp_status(
                             &mut wfp,
                             &rules,
                             &quarantine_apps,
                             &opts,
-                            &resolved_domains,
+                            &snap,
                         );
                         broadcast_settings(&event_tx, settings);
                         send_reply(
@@ -1333,12 +1656,13 @@ pub async fn run_engine(
                         };
                         let _ = db.set_settings(settings);
                         let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                        let snap = domain_ip_cache.snapshot_active(now_unix());
                         let status = sync_wfp_status(
                             &mut wfp,
                             &rules,
                             &quarantine_apps,
                             &opts,
-                            &resolved_domains,
+                            &snap,
                         );
                         broadcast_settings(&event_tx, settings);
                         send_reply(
@@ -1348,6 +1672,15 @@ pub async fn run_engine(
                         );
                     }
                     ClientRequest::SetManagedMode { enabled } => {
+                        if enabled && config.storage_mode != StorageMode::ManagedProgramData {
+                            send_reply(
+                                incoming.reply_tx,
+                                false,
+                                "Managed Mode requires installation in C:\\ProgramData\\Tete (run Install / --install-managed).".into(),
+                            );
+                            continue;
+                        }
+                        let was_managed = settings.managed_mode;
                         settings.managed_mode = enabled;
                         let _ = db.set_settings(settings);
                         if enabled {
@@ -1357,17 +1690,26 @@ pub async fn run_engine(
                                 rules: rules.clone(),
                             });
                         }
-                        if wfp.is_some() {
+                        if wfp.is_some() && was_managed != enabled {
                             drop(wfp.take());
+                            if was_managed && !enabled {
+                                let _ = WfpEngine::purge_all_tagged_artifacts();
+                            }
                             wfp = WfpEngine::open(settings.managed_mode).ok();
+                            service_mode = match (&wfp, &etw) {
+                                (Some(_), Some(_)) => ServiceMode::ElevatedWfpEtw,
+                                (Some(_), None) => ServiceMode::ElevatedWfpIpHelper,
+                                (None, _) => ServiceMode::UnprivilegedFallback,
+                            };
                         }
                         let opts = make_wfp_opts(settings, &auto_blocked_ips);
+                        let snap = domain_ip_cache.snapshot_active(now_unix());
                         let status = sync_wfp_status(
                             &mut wfp,
                             &rules,
                             &quarantine_apps,
                             &opts,
-                            &resolved_domains,
+                            &snap,
                         );
                         broadcast_settings(&event_tx, settings);
                         send_reply(
@@ -1415,7 +1757,7 @@ pub async fn run_engine(
                         let (apps, buckets) =
                             db.query_history(window, now_unix()).unwrap_or_default();
                         if let Some(reply) = incoming.reply_tx {
-                            let _ = reply.send(ServerEvent::HistoryReport {
+                            let _ = reply.try_send(ServerEvent::HistoryReport {
                                 window,
                                 apps,
                                 buckets,
@@ -1444,13 +1786,17 @@ pub async fn run_engine(
                         send_reply(incoming.reply_tx, true, msg);
                     }
                     ClientRequest::ScanAutoruns => {
-                        let tx = autoruns_tx.clone();
-                        let reply = incoming.reply_tx;
-                        let scanner = file_scanner.clone();
-                        autoruns_inflight = true;
-                        tokio::task::spawn_blocking(move || {
-                            let _ = tx.send((scan_autoruns_with(&scanner), reply));
-                        });
+                        if let Some(reply) = incoming.reply_tx {
+                            autoruns_waiters.push(reply);
+                        }
+                        if !autoruns_inflight {
+                            autoruns_inflight = true;
+                            let tx = autoruns_tx.clone();
+                            let scanner = file_scanner.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = tx.send(scan_autoruns_with(&scanner));
+                            });
+                        }
                     }
                     ClientRequest::UpdateMalwareFeed { auth_key } => {
                         // Network download runs off the engine loop; the reply comes later.
@@ -1541,13 +1887,13 @@ pub async fn run_engine(
 
 fn make_wfp_opts(
     settings: ServiceSettings,
-    auto_blocked_ips: &HashSet<IpAddr>,
+    auto_blocked_ips: &HashMap<IpAddr, i64>,
 ) -> WfpProtectionOptions {
     WfpProtectionOptions {
         lockdown: settings.lockdown,
         zero_leak_whitelist: settings.zero_leak_whitelist,
         block_doh_bypass: settings.block_doh_bypass,
-        auto_blocked_ips: auto_blocked_ips.iter().copied().collect(),
+        auto_blocked_ips: auto_blocked_ips.keys().copied().collect(),
     }
 }
 
@@ -1565,10 +1911,12 @@ fn broadcast_settings(event_tx: &broadcast::Sender<ServerEvent>, settings: Servi
 
 fn build_app_rule_map(rules: &[firewall_ipc::FirewallRule]) -> HashMap<String, RuleAction> {
     let mut map = HashMap::new();
+    // `rules` is ordered by `id DESC`, so `.or_insert` keeps the newest enabled rule.
     for rule in rules {
         if rule.enabled {
             if let RuleTarget::App { ref app_path } = rule.target {
-                map.insert(app_path.to_lowercase(), rule.action);
+                map.entry(normalize_rule_path(app_path).to_lowercase())
+                    .or_insert(rule.action);
             }
         }
     }
@@ -1593,44 +1941,172 @@ fn sync_wfp_status(
     }
 }
 
-fn can_auto_quarantine_app(app_path: &str, trust: TrustLevel) -> bool {
-    let lower = app_path.to_lowercase();
+fn try_auto_block_ip(
+    ip: IpAddr,
+    now_unix: i64,
+    auto_blocked_ips: &mut HashMap<IpAddr, i64>,
+    protected_ips: &HashSet<IpAddr>,
+) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || protected_ips.contains(&ip) {
+        return false;
+    }
+    if !auto_blocked_ips.contains_key(&ip) && auto_blocked_ips.len() >= 2048 {
+        if let Some((&oldest_ip, _)) = auto_blocked_ips.iter().min_by_key(|(_, &ts)| ts) {
+            auto_blocked_ips.remove(&oldest_ip);
+        }
+    }
+    auto_blocked_ips.insert(ip, now_unix);
+    true
+}
+
+fn try_auto_quarantine_app(
+    app_path: &str,
+    trust: TrustLevel,
+    signature_is_signed: bool,
+    is_hard_ioc: bool,
+    rules: &[firewall_ipc::FirewallRule],
+    quarantine_apps: &mut HashSet<String>,
+) -> bool {
+    if is_protected_critical_binary(app_path) {
+        return false;
+    }
+    let lower = normalize_rule_path(app_path).to_lowercase();
     if lower.is_empty()
         || lower == "system"
         || lower == "system idle process"
         || lower == "lan / arp"
+        || lower == "<exited process>"
         || lower.starts_with("pid:")
     {
         return false;
     }
-    if trust == TrustLevel::SystemTrusted && lower.starts_with(r"c:\windows\") {
+    // Never auto-quarantine an app with an explicit Admin-locked Allow rule.
+    if rules.iter().any(|r| {
+        r.enabled
+            && r.locked_by_admin
+            && r.action == RuleAction::Allow
+            && matches!(&r.target, RuleTarget::App { app_path: rp } if normalize_rule_path(rp).to_lowercase() == lower)
+    }) {
         return false;
     }
+    // Behavioral heuristics must never quarantine Authenticode-signed applications.
+    if !is_hard_ioc
+        && (signature_is_signed
+            || matches!(
+                trust,
+                TrustLevel::SystemTrusted | TrustLevel::VerifiedPublisher
+            ))
+    {
+        return false;
+    }
+    quarantine_apps.insert(lower);
     true
 }
 
-fn send_reply(reply_tx: Option<mpsc::UnboundedSender<ServerEvent>>, ok: bool, message: String) {
+fn send_reply(reply_tx: Option<mpsc::Sender<ServerEvent>>, ok: bool, message: String) {
     if let Some(tx) = reply_tx {
-        let _ = tx.send(ServerEvent::OperationResult { ok, message });
+        let _ = tx.try_send(ServerEvent::OperationResult { ok, message });
     }
 }
 
-async fn refresh_domain_resolutions(
-    rules: &[firewall_ipc::FirewallRule],
-    cache: &mut HashMap<String, Vec<IpAddr>>,
-) -> bool {
-    let mut changed = false;
-    for rule in rules.iter().filter(|r| r.enabled) {
-        if let RuleTarget::Domain { ref domain } = rule.target {
-            let key = domain.to_lowercase();
-            let ips = resolve_domain_ips(&key).await;
-            if cache.get(&key) != Some(&ips) {
-                cache.insert(key, ips);
+const DOMAIN_IP_TTL_SECS: i64 = 1800;
+
+/// TTL-aware cache of resolved domain IPs so transient DNS outages do not clear
+/// active WFP block filters and ETW DNS Event 3008 answers can feed CDN rotations live.
+#[derive(Default)]
+struct DomainIpCache {
+    entries: HashMap<String, HashMap<IpAddr, i64>>,
+}
+
+impl DomainIpCache {
+    fn record_ips(&mut self, domain: &str, ips: &[IpAddr], now_unix: i64) -> bool {
+        if ips.is_empty() {
+            return false;
+        }
+        let key = domain.trim().trim_end_matches('.').to_lowercase();
+        let map = self.entries.entry(key).or_default();
+        let mut changed = false;
+        for &ip in ips {
+            if map.insert(ip, now_unix).is_none() {
                 changed = true;
             }
         }
+        changed
     }
-    changed
+
+    fn prune(&mut self, active_domains: &HashSet<String>, now_unix: i64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|dom, _| active_domains.contains(dom));
+        let mut changed = self.entries.len() != before;
+        for ips in self.entries.values_mut() {
+            let b = ips.len();
+            ips.retain(|_, &mut ts| now_unix.saturating_sub(ts) <= DOMAIN_IP_TTL_SECS);
+            if ips.len() != b {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn snapshot_active(&self, now_unix: i64) -> HashMap<String, Vec<IpAddr>> {
+        self.entries
+            .iter()
+            .map(|(dom, ips)| {
+                let active: Vec<IpAddr> = ips
+                    .iter()
+                    .filter(|(_, &ts)| now_unix.saturating_sub(ts) <= DOMAIN_IP_TTL_SECS)
+                    .map(|(&ip, _)| ip)
+                    .collect();
+                (dom.clone(), active)
+            })
+            .collect()
+    }
+
+    fn all_ips(&self) -> Vec<IpAddr> {
+        self.entries
+            .values()
+            .flat_map(|m| m.keys().copied())
+            .collect()
+    }
+}
+
+fn enabled_domain_set(rules: &[firewall_ipc::FirewallRule]) -> HashSet<String> {
+    rules
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| match &r.target {
+            RuleTarget::Domain { domain } => {
+                Some(domain.trim().trim_end_matches('.').to_lowercase())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn resolve_domains_concurrently(
+    rules: &[firewall_ipc::FirewallRule],
+) -> Vec<(String, Vec<IpAddr>)> {
+    let domains: Vec<String> = enabled_domain_set(rules).into_iter().collect();
+    if domains.is_empty() {
+        return Vec::new();
+    }
+    let sem = Arc::new(Semaphore::new(8));
+    let mut handles = Vec::with_capacity(domains.len());
+    for dom in domains {
+        let sem_c = Arc::clone(&sem);
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire_owned().await.ok();
+            let ips = resolve_domain_ips(&dom).await;
+            (dom, ips)
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(pair) = h.await {
+            out.push(pair);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

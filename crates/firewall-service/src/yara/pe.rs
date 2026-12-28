@@ -3,6 +3,8 @@
 //! Reads only what the rules ask for (headers, sections, import / export directories) through
 //! positioned reads, with hard caps on every table so a hostile file cannot make it slow.
 
+use std::collections::HashSet;
+
 use super::ordinals;
 use super::Source;
 
@@ -48,6 +50,7 @@ pub(super) struct PeInfo {
     pub sections: Vec<Section>,
     pub number_of_exports: u32,
     pub export_names: Vec<Vec<u8>>,
+    pub exported_ordinals: HashSet<u32>,
     pub imports: Vec<ImportDll>,
     /// Size of the security (Authenticode) data directory; 0 means no signature at all.
     pub security_size: u32,
@@ -100,7 +103,8 @@ impl PeInfo {
         let timestamp = u32_at(&hdr, 8)?;
         let opt_size = usize::from(u16_at(&hdr, 20)?);
         let characteristics = u16_at(&hdr, 22)?;
-        let opt = &hdr[24..];
+        let opt_end = (24 + opt_size).min(hdr.len());
+        let opt = &hdr[24..opt_end];
         let magic = u16_at(opt, 0)?;
         let is_64 = match magic {
             0x10B => false,
@@ -209,7 +213,21 @@ impl PeInfo {
         let Some(d) = read_exact(src, off, 40) else {
             return;
         };
-        self.number_of_exports = u32_at(&d, 20).unwrap_or(0);
+        let export_base = u32_at(&d, 16).unwrap_or(1);
+        let num_funcs = u32_at(&d, 20).unwrap_or(0);
+        self.number_of_exports = num_funcs;
+        let funcs_rva = u32_at(&d, 28).unwrap_or(0);
+        if let Some(funcs_off) = self.rva_to_offset(funcs_rva) {
+            let fn_count = (num_funcs as usize).min(MAX_FUNCTIONS);
+            if let Some(ftable) = read(src, funcs_off, fn_count * 4) {
+                for (idx, c) in ftable.as_chunks::<4>().0.iter().enumerate() {
+                    if u32::from_le_bytes(*c) != 0 {
+                        self.exported_ordinals
+                            .insert(export_base.wrapping_add(idx as u32));
+                    }
+                }
+            }
+        }
         let count = u32_at(&d, 24).unwrap_or(0) as usize;
         let names_rva = u32_at(&d, 32).unwrap_or(0);
         let Some(names_off) = self.rva_to_offset(names_rva) else {
@@ -325,8 +343,7 @@ impl PeInfo {
     }
 
     pub fn exports_ordinal(&self, ordinal: i64) -> bool {
-        // Ordinals are 1-based relative to the export base; we only know the count.
-        ordinal >= 1 && ordinal <= i64::from(self.number_of_exports)
+        u32::try_from(ordinal).is_ok_and(|o| self.exported_ordinals.contains(&o))
     }
 
     pub fn section_index(&self, name: &[u8]) -> Option<usize> {

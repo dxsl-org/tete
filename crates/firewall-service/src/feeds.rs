@@ -28,7 +28,10 @@ use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB,
 };
 
-use crate::filescan::{decode_rule_pack, downloaded_rule_pack_path, parse_hash_line, FileScanner};
+use crate::filescan::{
+    decode_rule_pack, downloaded_rule_pack_path, parse_hash_line, verify_rule_pack_canary,
+    FileScanner,
+};
 use crate::yara::RuleSet;
 
 const HOST: &str = "mb-api.abuse.ch";
@@ -93,45 +96,85 @@ impl DpapiBlob {
     }
 }
 
+const DPAPI_ENTROPY_V2: &[u8] = b"Tete::MalwareBazaar::AuthKey::v2";
+
+/// Zeroize a mutable byte slice using volatile writes so compiler dead-store elimination
+/// cannot optimize away secret scrubbing.
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Drop for DpapiBlob {
     fn drop(&mut self) {
         if !self.0.pbData.is_null() {
-            // SAFETY: the buffer was allocated by DPAPI with LocalAlloc and is freed once.
+            // SAFETY: the buffer was allocated by DPAPI with LocalAlloc and is freed once;
+            // scrub plaintext bytes before returning memory to the heap.
             unsafe {
+                if self.0.cbData > 0 {
+                    let slice =
+                        std::slice::from_raw_parts_mut(self.0.pbData, self.0.cbData as usize);
+                    zeroize_bytes(slice);
+                }
                 let _ = LocalFree(Some(HLOCAL(self.0.pbData.cast::<c_void>())));
             }
         }
     }
 }
 
-fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+fn dpapi_with_entropy(
+    data: &[u8],
+    protect: bool,
+    entropy: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(data.len()).map_err(|_| "key too large".to_string())?,
         pbData: data.as_ptr().cast_mut(),
     };
+    let entropy_blob = entropy.map(|e| CRYPT_INTEGER_BLOB {
+        cbData: e.len() as u32,
+        pbData: e.as_ptr().cast_mut(),
+    });
     let mut out = DpapiBlob(CRYPT_INTEGER_BLOB::default());
     // Machine scope: the elevated service (LocalSystem) and the UI fallback (user) can both
-    // read the key; the file itself sits in the DACL-hardened data directory.
+    // read the key; app-specific entropy prevents trivial zero-arg decryption.
     let flags = CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE;
-    // SAFETY: `input` points at `data` for the duration of the call (DPAPI never writes to
-    // it); `out.0` is a valid out-blob released by `DpapiBlob::drop`.
     let res = unsafe {
         if protect {
             CryptProtectData(
                 &input,
                 w!("Tete abuse.ch Auth-Key"),
-                None,
+                entropy_blob.as_ref().map(|b| b as *const _),
                 None,
                 None,
                 flags,
                 &mut out.0,
             )
         } else {
-            CryptUnprotectData(&input, None, None, None, None, flags, &mut out.0)
+            CryptUnprotectData(
+                &input,
+                None,
+                entropy_blob.as_ref().map(|b| b as *const _),
+                None,
+                None,
+                flags,
+                &mut out.0,
+            )
         }
     };
     res.map_err(|e| format!("DPAPI failed: {e}"))?;
     Ok(out.bytes())
+}
+
+fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+    if protect {
+        dpapi_with_entropy(data, true, Some(DPAPI_ENTROPY_V2))
+    } else {
+        dpapi_with_entropy(data, false, Some(DPAPI_ENTROPY_V2))
+            .or_else(|_| dpapi_with_entropy(data, false, None))
+    }
 }
 
 /// Encrypt and store the Auth-Key under `<data_dir>/threat_feeds/abusech.key`.
@@ -301,11 +344,15 @@ pub fn update_malwarebazaar(
     new_key: Option<&str>,
 ) -> Result<String, String> {
     let new_key = new_key.map(str::trim).filter(|k| !k.is_empty());
-    if let Some(k) = new_key {
-        save_auth_key(data_dir, k)?;
-    }
     let key = match new_key {
-        Some(k) => k.to_string(),
+        Some(k) => {
+            if !is_valid_auth_key(k) {
+                return Err(
+                    "Invalid abuse.ch Auth-Key format (expected 16-128 letters/digits)".into(),
+                );
+            }
+            k.to_string()
+        }
         None => load_auth_key(data_dir).ok_or_else(|| {
             "No abuse.ch Auth-Key saved: get a free key at auth.abuse.ch and enter it first"
                 .to_string()
@@ -321,17 +368,32 @@ pub fn update_malwarebazaar(
     let (status, body) = https_get(HOST, &path)?;
     match status {
         200 => {}
-        401 | 403 => return Err(format!("abuse.ch rejected the Auth-Key (HTTP {status})")),
+        401 | 403 => {
+            // Clear rate limit slot so the user can fix a typo immediately without waiting 5 min.
+            if let Ok(mut guard) = LAST_FETCH.lock() {
+                *guard = None;
+            }
+            return Err(format!("abuse.ch rejected the Auth-Key (HTTP {status})"));
+        }
         other => return Err(format!("MalwareBazaar download failed (HTTP {other})")),
     }
     let items = parse_feed(&body)?;
+    // Only persist `new_key` AFTER abuse.ch accepted it with HTTP 200 and a valid CSV feed!
+    if let Some(k) = new_key {
+        save_auth_key(data_dir, k)?;
+    }
     let total_in_feed = items.len();
 
     let target = data_dir.join("threat_feeds").join("hashes").join(FEED_FILE);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create {parent:?}: {e}"))?;
     }
-    std::fs::write(&target, &body).map_err(|e| format!("Cannot write {target:?}: {e}"))?;
+    let tmp = target.with_extension("csv.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| format!("Cannot write {tmp:?}: {e}"))?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Cannot replace {target:?}: {e}")
+    })?;
 
     let added = scanner.add_hashes(items);
     Ok(format!(
@@ -339,13 +401,14 @@ pub fn update_malwarebazaar(
     ))
 }
 
-/// Check that `masked` is a usable rule pack; returns how many rules it compiles to.
+/// Check that `masked` is a usable rule pack and passes clean-binary canary checks;
+/// returns how many rules it compiles to.
 ///
 /// Rules this engine version cannot compile are tolerated (a newer pack may use features an
 /// older Tete lacks: those rules are simply skipped).
 ///
 /// # Errors
-/// Not a Tete rule pack, or fewer than [`MIN_PACK_RULES`] usable rules.
+/// Not a Tete rule pack, fewer than [`MIN_PACK_RULES`] usable rules, or fires on clean binaries.
 pub fn validate_rule_pack(masked: &[u8]) -> Result<usize, String> {
     let sources = decode_rule_pack(masked);
     if sources.is_empty() {
@@ -359,6 +422,7 @@ pub fn validate_rule_pack(masked: &[u8]) -> Result<usize, String> {
             "Downloaded rule pack only has {count} usable rules; keeping the current rules"
         ));
     }
+    verify_rule_pack_canary(&set)?;
     Ok(count)
 }
 
@@ -410,11 +474,21 @@ mod tests {
         let small = format!("{RULE_PACK_SEP}a.yar\nrule A {{ condition: true }}\n");
         let err = validate_rule_pack(&pack_cipher(small.as_bytes())).unwrap_err();
         assert!(err.contains("only has 1 usable rules"), "{err}");
-        // Enough rules (unsupported ones are skipped, not fatal).
+        // Pack that fires on clean PEs must be rejected by the clean-PE canary check.
+        let mut poisoned = String::new();
+        for i in 0..MIN_PACK_RULES {
+            poisoned.push_str(&format!(
+                "{RULE_PACK_SEP}p{i}.yar\nrule P{i} {{ condition: filesize > {i} }}\n"
+            ));
+        }
+        let canary_err = validate_rule_pack(&pack_cipher(poisoned.as_bytes())).unwrap_err();
+        assert!(canary_err.contains("canary check"), "{canary_err}");
+
+        // Enough clean rules (unsupported ones are skipped, not fatal).
         let mut many = String::new();
         for i in 0..MIN_PACK_RULES {
             many.push_str(&format!(
-                "{RULE_PACK_SEP}r{i}.yar\nrule R{i} {{ condition: filesize > {i} }}\n"
+                "{RULE_PACK_SEP}r{i}.yar\nrule R{i} {{ strings: $m = \"tete_nonexistent_pack_marker_{i}\" condition: $m }}\n"
             ));
         }
         many.push_str(&format!(

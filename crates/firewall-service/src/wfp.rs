@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use firewall_ipc::{FirewallRule, Protocol, RuleAction, RuleDirection, RuleTarget};
 use windows::core::{w, BOOL, GUID, PCWSTR, PWSTR};
@@ -14,28 +15,36 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmNetEventUnsubscribe0, FwpmProviderAdd0, FwpmProviderDeleteByKey0,
     FwpmProviderSetSecurityInfoByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
     FwpmSubLayerSetSecurityInfoByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0,
-    FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
-    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
-    FWPM_ENGINE_COLLECT_NET_EVENTS, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAGS,
-    FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_NET_EVENT5,
+    FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
+    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_DISPLAY_DATA0, FWPM_ENGINE_COLLECT_NET_EVENTS, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+    FWPM_FILTER_FLAGS, FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_NET_EVENT5, FWPM_NET_EVENT_FLAG_APP_ID_SET,
+    FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET, FWPM_NET_EVENT_FLAG_IP_VERSION_SET,
+    FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET, FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET,
     FWPM_NET_EVENT_SUBSCRIPTION0, FWPM_NET_EVENT_TYPE_CLASSIFY_DROP, FWPM_PROVIDER0,
     FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
     FWPM_SUBLAYER_FLAG_PERSISTENT, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB,
-    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_IP_VERSION_V4,
-    FWP_IP_VERSION_V6, FWP_MATCH_EQUAL, FWP_UINT16, FWP_UINT32, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
+    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
+    FWP_CONDITION_VALUE0_0, FWP_IP_VERSION_V4, FWP_IP_VERSION_V6, FWP_MATCH_EQUAL,
+    FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16, FWP_UINT32, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
     FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR,
 };
 use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 /// RPC_C_AUTHN_WINNT (10) used by `FwpmEngineOpen0`.
 const RPC_C_AUTHN_WINNT: u32 = 10;
+
+/// WFP error code `FWP_E_ALREADY_EXISTS`.
+const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
 
 /// Deterministic Provider GUID uniquely identifying Tete in Windows BFE.
 pub const PROVIDER_KEY: GUID = GUID::from_u128(0x8f4e2a10_5b7c_4d9e_9a11_2c3d4e5f6071);
@@ -44,30 +53,45 @@ pub const PROVIDER_KEY: GUID = GUID::from_u128(0x8f4e2a10_5b7c_4d9e_9a11_2c3d4e5
 pub const SUBLAYER_KEY: GUID = GUID::from_u128(0x8f4e2a10_5b7c_4d9e_9a11_2c3d4e5f6072);
 
 // Filter weights using inline FWP_UINT8 (0..=15) to avoid pointer lifetime issues with FWP_UINT64.
+// Ordering invariant (descending priority within Tete's sublayer):
+//   Loopback (15) > Lockdown (14) > Quarantine/Auto-Block (13) > Explicit Block (12)
+//   > Explicit Allow (10) > DoH Shield (9) > Whitelist Bootstrap (4) > Whitelist Default Block (3)
 const WEIGHT_LOOPBACK_PERMIT: u8 = 15;
-const WEIGHT_EXPLICIT_ALLOW: u8 = 14;
+const WEIGHT_LOCKDOWN_BLOCK: u8 = 14;
 const WEIGHT_QUARANTINE_BLOCK: u8 = 13;
 const WEIGHT_EXPLICIT_BLOCK: u8 = 12;
-const WEIGHT_DOH_SHIELD: u8 = 11;
+const WEIGHT_EXPLICIT_ALLOW: u8 = 10;
+const WEIGHT_DOH_SHIELD: u8 = 9;
+const WEIGHT_WHITELIST_BOOTSTRAP: u8 = 4;
 const WEIGHT_WHITELIST_DEFAULT_BLOCK: u8 = 3;
-const WEIGHT_LOCKDOWN_BLOCK: u8 = 2;
 
 /// Well-known public DoH / DoT resolver IPv4 & IPv6 endpoints blocked by the DoH Bypass Shield
-/// for non-whitelisted applications (explicitly Allowed apps at weight 14 still pass).
+/// for non-whitelisted applications (explicitly Allowed apps at weight 10 still pass, while
+/// Lockdown/Quarantine/Explicit Block at weights 12..=14 always override Allow).
 pub const PUBLIC_DOH_RESOLVER_IPS: &[&str] = &[
     "1.1.1.1",
     "1.0.0.1",
+    "1.1.1.2",
+    "1.0.0.2",
     "8.8.8.8",
     "8.8.4.4",
     "9.9.9.9",
+    "9.9.9.10",
     "149.112.112.112",
     "208.67.222.222",
     "208.67.220.220",
     "94.140.14.14",
     "94.140.15.15",
     "2606:4700:4700::1111",
+    "2606:4700:4700::1001",
     "2001:4860:4860::8888",
+    "2001:4860:4860::8844",
     "2620:fe::fe",
+    "2620:fe::9",
+    "2620:119:35::35",
+    "2620:119:53::53",
+    "2a10:50c0::ad1:ff",
+    "2a10:50c0::ad2:ff",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +116,7 @@ struct NetEventShared {
     whitelist_filter_ids: HashSet<u64>,
     drops: VecDeque<WfpDropEvent>,
     nt_drive_map: Vec<(String, String)>,
+    last_drive_refresh: Option<Instant>,
 }
 
 static NET_EVENT_SHARED: OnceLock<Mutex<NetEventShared>> = OnceLock::new();
@@ -125,10 +150,14 @@ pub fn build_nt_drive_map() -> Vec<(String, String)> {
 }
 
 pub fn nt_device_path_to_dos(nt_path: &str, drive_map: &[(String, String)]) -> String {
-    let lower = nt_path.to_lowercase();
     for (nt_prefix, drive) in drive_map {
-        if lower.starts_with(nt_prefix) {
-            return format!("{drive}{}", &nt_path[nt_prefix.len()..]);
+        let plen = nt_prefix.len();
+        if nt_path.len() >= plen
+            && nt_path.is_char_boundary(plen)
+            && nt_path[..plen].eq_ignore_ascii_case(nt_prefix)
+            && (nt_path.len() == plen || nt_path.as_bytes()[plen] == b'\\')
+        {
+            return format!("{drive}{}", &nt_path[plen..]);
         }
     }
     nt_path.to_string()
@@ -138,74 +167,116 @@ unsafe extern "system" fn net_event_callback4(
     _context: *mut c_void,
     event: *const FWPM_NET_EVENT5,
 ) {
-    if event.is_null() {
-        return;
-    }
-    let ev = &*event;
-    if ev.r#type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP {
-        return;
-    }
-    let drop_info = ev.Anonymous.classifyDrop;
-    if drop_info.is_null() || (*drop_info).isLoopback.as_bool() {
-        return;
-    }
-    let filter_id = (*drop_info).filterId;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if event.is_null() {
+            return;
+        }
+        let ev = &*event;
+        if ev.r#type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP {
+            return;
+        }
+        let drop_info = ev.Anonymous.classifyDrop;
+        if drop_info.is_null() || (*drop_info).isLoopback.as_bool() {
+            return;
+        }
+        let required_flags = FWPM_NET_EVENT_FLAG_APP_ID_SET
+            | FWPM_NET_EVENT_FLAG_IP_VERSION_SET
+            | FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET
+            | FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET;
+        if (ev.header.flags & required_flags) != required_flags {
+            return;
+        }
+        let ip_proto = ev.header.ipProtocol;
+        if ip_proto != 6 && ip_proto != 17 {
+            return;
+        }
+        let filter_id = (*drop_info).filterId;
 
-    let Ok(mut shared) = net_event_shared().lock() else {
-        return;
-    };
-    if !shared.whitelist_filter_ids.contains(&filter_id) {
-        return;
-    }
-
-    // Decode UTF-16 appId blob (NT device path)
-    let app_blob = ev.header.appId;
-    if app_blob.data.is_null() || app_blob.size < 4 {
-        return;
-    }
-    let u16_len = (app_blob.size as usize) / 2;
-    let wide = std::slice::from_raw_parts(app_blob.data as *const u16, u16_len);
-    let trimmed_len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-    let nt_path = String::from_utf16_lossy(&wide[..trimmed_len]);
-    let app_path = nt_device_path_to_dos(&nt_path, &shared.nt_drive_map);
-    let app_name = std::path::Path::new(&app_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&app_path)
-        .to_string();
-
-    let (remote_addr, protocol) = if ev.header.ipVersion == FWP_IP_VERSION_V4 {
-        let addr = IpAddr::V4(Ipv4Addr::from(ev.header.Anonymous2.remoteAddrV4));
-        let proto = if ev.header.ipProtocol == 17 {
-            Protocol::UdpV4
-        } else {
-            Protocol::TcpV4
+        let Ok(mut shared) = net_event_shared().lock() else {
+            return;
         };
-        (addr, proto)
-    } else if ev.header.ipVersion == FWP_IP_VERSION_V6 {
-        let addr = IpAddr::V6(Ipv6Addr::from(
-            ev.header.Anonymous2.remoteAddrV6.byteArray16,
-        ));
-        let proto = if ev.header.ipProtocol == 17 {
-            Protocol::UdpV6
-        } else {
-            Protocol::TcpV6
-        };
-        (addr, proto)
-    } else {
-        return;
-    };
+        if !shared.whitelist_filter_ids.contains(&filter_id) {
+            return;
+        }
 
-    if shared.drops.len() >= 256 {
-        shared.drops.pop_front();
-    }
-    shared.drops.push_back(WfpDropEvent {
-        app_path,
-        app_name,
-        protocol,
-        remote_addr,
-        remote_port: ev.header.remotePort,
-    });
+        // Decode UTF-16 appId blob (NT device path) without assuming 2-byte pointer alignment.
+        let app_blob = ev.header.appId;
+        if app_blob.data.is_null() || app_blob.size < 4 {
+            return;
+        }
+        let raw_bytes = std::slice::from_raw_parts(app_blob.data, app_blob.size as usize);
+        let mut wide: Vec<u16> = Vec::with_capacity(raw_bytes.len() / 2);
+        for &chunk in raw_bytes.as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes(chunk);
+            if unit == 0 {
+                break;
+            }
+            wide.push(unit);
+        }
+        let nt_path = String::from_utf16_lossy(&wide);
+        let mut app_path = nt_device_path_to_dos(&nt_path, &shared.nt_drive_map);
+        if app_path.starts_with(r"\Device\")
+            && shared
+                .last_drive_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            shared.nt_drive_map = build_nt_drive_map();
+            shared.last_drive_refresh = Some(Instant::now());
+            app_path = nt_device_path_to_dos(&nt_path, &shared.nt_drive_map);
+        }
+        let app_name = std::path::Path::new(&app_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&app_path)
+            .to_string();
+
+        let (remote_addr, protocol) = if ev.header.ipVersion == FWP_IP_VERSION_V4 {
+            let addr = IpAddr::V4(Ipv4Addr::from(ev.header.Anonymous2.remoteAddrV4));
+            let proto = if ip_proto == 17 {
+                Protocol::UdpV4
+            } else {
+                Protocol::TcpV4
+            };
+            (addr, proto)
+        } else if ev.header.ipVersion == FWP_IP_VERSION_V6 {
+            let addr = IpAddr::V6(Ipv6Addr::from(
+                ev.header.Anonymous2.remoteAddrV6.byteArray16,
+            ));
+            let proto = if ip_proto == 17 {
+                Protocol::UdpV6
+            } else {
+                Protocol::TcpV6
+            };
+            (addr, proto)
+        } else {
+            return;
+        };
+
+        let remote_port = if (ev.header.flags & FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET) != 0 {
+            ev.header.remotePort
+        } else {
+            0
+        };
+
+        // Deduplicate pending drops per app_path so one noisy app cannot evict other apps.
+        if shared
+            .drops
+            .iter()
+            .any(|d| d.app_path.eq_ignore_ascii_case(&app_path))
+        {
+            return;
+        }
+        if shared.drops.len() >= 256 {
+            shared.drops.pop_front();
+        }
+        shared.drops.push_back(WfpDropEvent {
+            app_path,
+            app_name,
+            protocol,
+            remote_addr,
+            remote_port,
+        });
+    }));
 }
 
 #[derive(Debug)]
@@ -267,7 +338,8 @@ pub fn parse_ipv4_cidr(input: &str) -> Option<(u32, u32)> {
 }
 
 /// Parse an IPv6 address or CIDR (e.g. `"2606:4700::1111"` or `"2001:db8::/32"`)
-/// into `([u8; 16], prefix_len)` as required by `FWP_V6_ADDR_AND_MASK`.
+/// into `([u8; 16], prefix_len)` as required by `FWP_V6_ADDR_AND_MASK`, zeroing any
+/// trailing host bits so BFE never rejects the mask with `FWP_E_INVALID_NET_MASK`.
 pub fn parse_ipv6_cidr(input: &str) -> Option<([u8; 16], u8)> {
     let trimmed = input.trim();
     let (ip_part, prefix_len) = match trimmed.split_once('/') {
@@ -278,7 +350,18 @@ pub fn parse_ipv6_cidr(input: &str) -> Option<([u8; 16], u8)> {
         return None;
     }
     let ip: Ipv6Addr = ip_part.parse().ok()?;
-    Some((ip.octets(), prefix_len))
+    let mask = if prefix_len == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - prefix_len)
+    };
+    let masked = (u128::from_be_bytes(ip.octets()) & mask).to_be_bytes();
+    Some((masked, prefix_len))
+}
+
+/// Returns `true` when `input` is a syntactically valid IPv4/IPv6 address or CIDR block.
+pub fn is_valid_ip_or_cidr(input: &str) -> bool {
+    parse_ipv4_cidr(input).is_some() || parse_ipv6_cidr(input).is_some()
 }
 
 /// Select the ALE IPv4/IPv6 layers for a rule direction.
@@ -311,6 +394,8 @@ pub struct WfpEngine {
     handle: HANDLE,
     net_event_handle: Option<HANDLE>,
     active_filter_ids: Vec<u64>,
+    quarantine_filter_ids: HashMap<String, Vec<u64>>,
+    auto_ip_filter_ids: HashMap<IpAddr, Vec<u64>>,
     persistent: bool,
 }
 
@@ -397,10 +482,56 @@ impl WfpEngine {
         Self::open(false)
     }
 
+    /// Enumerate filter IDs currently registered in BFE under Tete's Provider or Sublayer.
+    unsafe fn enumerate_tagged_filter_ids(handle: HANDLE) -> Result<Vec<u64>, WfpError> {
+        let mut enum_handle = HANDLE::default();
+        check_fwp(
+            "FwpmFilterCreateEnumHandle0",
+            FwpmFilterCreateEnumHandle0(handle, None, &mut enum_handle),
+        )?;
+
+        let mut ids = Vec::new();
+        loop {
+            let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            let rc = FwpmFilterEnum0(handle, enum_handle, 256, &mut entries, &mut count);
+            if rc != ERROR_SUCCESS.0 {
+                let _ = FwpmFilterDestroyEnumHandle0(handle, enum_handle);
+                return Err(WfpError::Win32 {
+                    op: "FwpmFilterEnum0",
+                    code: rc,
+                });
+            }
+            if count == 0 || entries.is_null() {
+                break;
+            }
+            let slice = std::slice::from_raw_parts(entries, count as usize);
+            for &ptr in slice {
+                if ptr.is_null() {
+                    continue;
+                }
+                let f = &*ptr;
+                let matches_provider = !f.providerKey.is_null() && *f.providerKey == PROVIDER_KEY;
+                let matches_sublayer = f.subLayerKey == SUBLAYER_KEY;
+                if matches_provider || matches_sublayer {
+                    ids.push(f.filterId);
+                }
+            }
+            FwpmFreeMemory0(&mut (entries as *mut c_void));
+        }
+
+        let _ = FwpmFilterDestroyEnumHandle0(handle, enum_handle);
+        Ok(ids)
+    }
+
     /// Open a WFP session in either Dynamic (`persistent == false`) or Managed Persistent (`persistent == true`) mode.
     pub fn open(persistent: bool) -> Result<Self, WfpError> {
-        // Sweep any leftover artifacts from an earlier run before hydrating rules.
-        let _ = Self::purge_all_tagged_artifacts();
+        // In Dynamic mode, sweep any leftover artifacts from an earlier run before hydrating.
+        // In Managed Persistent mode, preserve existing persistent filters in BFE across startup
+        // until the first `sync_rules` atomically replaces them inside a single transaction.
+        if !persistent {
+            let _ = Self::purge_all_tagged_artifacts();
+        }
 
         unsafe {
             let mut session_name = to_wide(if persistent {
@@ -422,17 +553,28 @@ impl WfpEngine {
                 ..Default::default()
             };
 
+            // Retry briefly if BFE RPC is still starting up during early Windows boot
+            // (RPC_S_SERVER_UNAVAILABLE = 1722, EPT_S_NOT_REGISTERED = 1753, FWP_E_NOT_READY = 0x8032001D).
             let mut handle = HANDLE::default();
-            check_fwp(
-                "FwpmEngineOpen0",
-                FwpmEngineOpen0(
+            let mut last_rc = ERROR_SUCCESS.0;
+            for attempt in 0..10 {
+                last_rc = FwpmEngineOpen0(
                     PCWSTR::null(),
                     RPC_C_AUTHN_WINNT,
                     None,
                     Some(&session),
                     &mut handle,
-                ),
-            )?;
+                );
+                if last_rc == ERROR_SUCCESS.0 {
+                    break;
+                }
+                let transient = matches!(last_rc, 1722 | 1753 | 0x8032_001D);
+                if !transient || attempt == 9 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            check_fwp("FwpmEngineOpen0", last_rc)?;
 
             let setup = (|| -> Result<(), WfpError> {
                 check_fwp("FwpmTransactionBegin0", FwpmTransactionBegin0(handle, 0))?;
@@ -452,10 +594,10 @@ impl WfpEngine {
                     },
                     ..Default::default()
                 };
-                check_fwp(
-                    "FwpmProviderAdd0",
-                    FwpmProviderAdd0(handle, &provider, None),
-                )?;
+                let prov_rc = FwpmProviderAdd0(handle, &provider, None);
+                if !(persistent && prov_rc == FWP_E_ALREADY_EXISTS) {
+                    check_fwp("FwpmProviderAdd0", prov_rc)?;
+                }
 
                 let mut sub_name = to_wide("Tete Sublayer");
                 let mut sub_desc = to_wide("ALE App, Domain, and IP filter sublayer");
@@ -475,10 +617,10 @@ impl WfpEngine {
                     weight: 0x8000,
                     ..Default::default()
                 };
-                check_fwp(
-                    "FwpmSubLayerAdd0",
-                    FwpmSubLayerAdd0(handle, &sublayer, None),
-                )?;
+                let sub_rc = FwpmSubLayerAdd0(handle, &sublayer, None);
+                if !(persistent && sub_rc == FWP_E_ALREADY_EXISTS) {
+                    check_fwp("FwpmSubLayerAdd0", sub_rc)?;
+                }
 
                 check_fwp("FwpmTransactionCommit0", FwpmTransactionCommit0(handle))?;
                 Ok(())
@@ -489,6 +631,14 @@ impl WfpEngine {
                 let _ = FwpmEngineClose0(handle);
                 return Err(err);
             }
+
+            // Capture any pre-existing persistent filters so the next `sync_rules` atomically
+            // replaces them without leaving a wide-open gap during boot/DNS resolution.
+            let active_filter_ids = if persistent {
+                Self::enumerate_tagged_filter_ids(handle).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
             // Harden WFP Provider & Sublayer DACL (SYSTEM + Administrators full control; blocks tampering by standard/restricted processes).
             harden_wfp_objects_dacl(handle);
@@ -519,7 +669,9 @@ impl WfpEngine {
             Ok(Self {
                 handle,
                 net_event_handle,
-                active_filter_ids: Vec::new(),
+                active_filter_ids,
+                quarantine_filter_ids: HashMap::new(),
+                auto_ip_filter_ids: HashMap::new(),
                 persistent,
             })
         }
@@ -550,6 +702,8 @@ impl WfpEngine {
             )?;
 
             let mut whitelist_ids = HashSet::new();
+            let mut new_quarantine_ids: HashMap<String, Vec<u64>> = HashMap::new();
+            let mut new_auto_ip_ids: HashMap<IpAddr, Vec<u64>> = HashMap::new();
             let outcome = (|| -> Result<Vec<u64>, WfpError> {
                 // 1. Delete previously installed filters.
                 for id in &self.active_filter_ids {
@@ -558,27 +712,14 @@ impl WfpEngine {
 
                 let mut new_ids = Vec::new();
 
-                // 2. Always permit loopback (127.0.0.0/8 and ::1) at highest weight so IPC/local services never break.
-                self.add_ipv4_filter(
-                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                    u32::from(Ipv4Addr::new(127, 0, 0, 0)),
-                    0xFF00_0000,
-                    RuleAction::Allow,
-                    WEIGHT_LOOPBACK_PERMIT,
-                    "Tete Loopback Permit V4",
-                    &mut new_ids,
-                )?;
-                self.add_ipv6_filter(
-                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-                    Ipv6Addr::LOCALHOST.octets(),
-                    128,
-                    RuleAction::Allow,
-                    WEIGHT_LOOPBACK_PERMIT,
-                    "Tete Loopback Permit V6",
-                    &mut new_ids,
-                )?;
+                // 2. Always permit loopback across all 4 ALE layers (connect + recv_accept, V4 + V6)
+                // at highest weight so localhost IPC/RPC/dual-stack ::ffff:127.0.0.1 never breaks.
+                for layer in layers_for_direction(RuleDirection::Both) {
+                    self.add_loopback_permit_filter(layer, &mut new_ids)?;
+                }
 
-                // 3. Lockdown (emergency kill-switch) blocks all non-loopback traffic at weight 2.
+                // 3. Lockdown (emergency kill-switch) blocks all non-loopback traffic at weight 14,
+                // strictly overriding Allow rules (10), DoH Shield (9), and Whitelist bootstrap (4).
                 if options.lockdown {
                     for layer in layers_for_direction(RuleDirection::Both) {
                         self.add_unconditional_filter(
@@ -591,24 +732,12 @@ impl WfpEngine {
                     }
                 }
 
-                // 4. Zero-Leak Strict Whitelist: blocks unknown outbound traffic on the VERY FIRST packet (weight 3).
+                // 4. Zero-Leak Strict Whitelist: blocks unknown traffic on the VERY FIRST packet (weight 3).
                 if options.zero_leak_whitelist {
-                    // Permit local DNS (53) and DHCP (67/68) so OS networking stays healthy.
-                    for port in [53u16, 67, 68] {
-                        for layer in [
-                            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-                        ] {
-                            self.add_port_filter(
-                                layer,
-                                port,
-                                RuleAction::Allow,
-                                WEIGHT_LOOPBACK_PERMIT,
-                                &format!("Tete Whitelist Permit Port {port}"),
-                                &mut new_ids,
-                            )?;
-                        }
-                    }
+                    // Scope bootstrap DNS/DHCP strictly to svchost.exe + UDP at weight 4 (strictly below
+                    // Lockdown/Quarantine/Block so blocked malware can never abuse ports 53/67/68).
+                    self.add_whitelist_bootstrap_filters(&mut new_ids)?;
+
                     for layer in [
                         FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                         FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -617,16 +746,29 @@ impl WfpEngine {
                             layer,
                             RuleAction::Block,
                             WEIGHT_WHITELIST_DEFAULT_BLOCK,
-                            "Tete Zero-Leak Whitelist Default Block",
+                            "Tete Zero-Leak Whitelist Default Outbound Block",
                             &mut [],
                         )?;
                         whitelist_ids.insert(id);
                         new_ids.push(id);
                     }
+                    for layer in [
+                        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                    ] {
+                        let id = self.add_filter_raw(
+                            layer,
+                            RuleAction::Block,
+                            WEIGHT_WHITELIST_DEFAULT_BLOCK,
+                            "Tete Zero-Leak Whitelist Default Inbound Block",
+                            &mut [],
+                        )?;
+                        new_ids.push(id);
+                    }
                 }
 
-                // 5. DoH Bypass Shield: block ports 443 & 853 to public DoH resolvers at weight 11
-                // (explicitly Allowed apps at weight 14 still pass).
+                // 5. DoH Bypass Shield: block ports 443 & 853 to public DoH resolvers at weight 9
+                // (explicitly Allowed browsers at weight 10 still pass).
                 if options.block_doh_bypass {
                     for &resolver_ip in PUBLIC_DOH_RESOLVER_IPS {
                         for port in [443u16, 853] {
@@ -641,31 +783,39 @@ impl WfpEngine {
                     }
                 }
 
-                // 6. Auto-blocked Threat Intel IPs (weight 13).
+                // 6. Auto-blocked Threat Intel / Inbound-Attack IPs (weight 13 > Allow 10).
                 for ip in &options.auto_blocked_ips {
-                    self.add_ip_string_filters(
+                    let start = new_ids.len();
+                    if let Err(e) = self.add_ip_string_filters(
                         &ip.to_string(),
                         RuleAction::Block,
                         RuleDirection::Both,
                         WEIGHT_QUARANTINE_BLOCK,
                         &mut new_ids,
-                    )?;
+                    ) {
+                        tracing::warn!(%ip, error = %e, "Skipping WFP auto-blocked IP filter");
+                    } else if new_ids.len() > start {
+                        new_auto_ip_ids.insert(*ip, new_ids[start..].to_vec());
+                    }
                 }
 
-                // 7. Temporary Alert Mode quarantine blocks for unseen/tampered apps (weight 13).
+                // 7. Temporary Alert Mode & runtime threat quarantine blocks (weight 13 > Allow 10, both directions).
                 for app_path in quarantine_apps {
+                    let start = new_ids.len();
                     if let Err(e) = self.add_app_rule_filters(
                         app_path,
                         RuleAction::Block,
-                        RuleDirection::Outbound,
+                        RuleDirection::Both,
                         WEIGHT_QUARANTINE_BLOCK,
                         &mut new_ids,
                     ) {
                         tracing::warn!(%app_path, error = %e, "Skipping WFP quarantine filter for path");
+                    } else if new_ids.len() > start {
+                        new_quarantine_ids.insert(app_path.clone(), new_ids[start..].to_vec());
                     }
                 }
 
-                // 8. User-configured rules from SQLite.
+                // 8. User-configured rules from SQLite (Explicit Block = 12 > Explicit Allow = 10).
                 for rule in rules.iter().filter(|r| r.enabled) {
                     let weight = match rule.action {
                         RuleAction::Allow => WEIGHT_EXPLICIT_ALLOW,
@@ -684,24 +834,28 @@ impl WfpEngine {
                             }
                         }
                         RuleTarget::Ip { ip } => {
-                            self.add_ip_string_filters(
+                            if let Err(e) = self.add_ip_string_filters(
                                 ip,
                                 rule.action,
                                 rule.direction,
                                 weight,
                                 &mut new_ids,
-                            )?;
+                            ) {
+                                tracing::warn!(%ip, error = %e, "Skipping WFP IP/CIDR filter");
+                            }
                         }
                         RuleTarget::Domain { domain } => {
                             if let Some(ips) = resolved_domains.get(&domain.to_lowercase()) {
                                 for addr in ips {
-                                    self.add_ip_string_filters(
+                                    if let Err(e) = self.add_ip_string_filters(
                                         &addr.to_string(),
                                         rule.action,
                                         rule.direction,
                                         weight,
                                         &mut new_ids,
-                                    )?;
+                                    ) {
+                                        tracing::warn!(%domain, %addr, error = %e, "Skipping WFP domain IP filter");
+                                    }
                                 }
                             }
                         }
@@ -718,8 +872,143 @@ impl WfpEngine {
             match outcome {
                 Ok(new_ids) => {
                     self.active_filter_ids = new_ids;
+                    self.quarantine_filter_ids = new_quarantine_ids;
+                    self.auto_ip_filter_ids = new_auto_ip_ids;
                     if let Ok(mut shared) = net_event_shared().lock() {
                         shared.whitelist_filter_ids = whitelist_ids;
+                    }
+                    Ok(self.active_filter_ids.len())
+                }
+                Err(err) => {
+                    let _ = FwpmTransactionAbort0(self.handle);
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Incrementally add/remove only dynamic quarantine-app and auto-blocked-IP filters
+    /// inside a single lightweight WFP transaction without tearing down static rules.
+    pub fn sync_dynamic_blocks(
+        &mut self,
+        quarantine_apps: &HashSet<String>,
+        auto_blocked_ips: &HashMap<IpAddr, i64>,
+    ) -> Result<usize, WfpError> {
+        let removed_apps: Vec<String> = self
+            .quarantine_filter_ids
+            .keys()
+            .filter(|k| !quarantine_apps.contains(*k))
+            .cloned()
+            .collect();
+        let added_apps: Vec<String> = quarantine_apps
+            .iter()
+            .filter(|k| !self.quarantine_filter_ids.contains_key(*k))
+            .cloned()
+            .collect();
+        let removed_ips: Vec<IpAddr> = self
+            .auto_ip_filter_ids
+            .keys()
+            .filter(|ip| !auto_blocked_ips.contains_key(*ip))
+            .copied()
+            .collect();
+        let added_ips: Vec<IpAddr> = auto_blocked_ips
+            .keys()
+            .filter(|ip| !self.auto_ip_filter_ids.contains_key(*ip))
+            .copied()
+            .collect();
+
+        if removed_apps.is_empty()
+            && added_apps.is_empty()
+            && removed_ips.is_empty()
+            && added_ips.is_empty()
+        {
+            return Ok(self.active_filter_ids.len());
+        }
+
+        unsafe {
+            check_fwp(
+                "FwpmTransactionBegin0(dynamic)",
+                FwpmTransactionBegin0(self.handle, 0),
+            )?;
+
+            let mut deleted_ids: HashSet<u64> = HashSet::new();
+            let mut added_app_entries: Vec<(String, Vec<u64>)> = Vec::new();
+            let mut added_ip_entries: Vec<(IpAddr, Vec<u64>)> = Vec::new();
+
+            let outcome = (|| -> Result<(), WfpError> {
+                for app in &removed_apps {
+                    if let Some(ids) = self.quarantine_filter_ids.get(app) {
+                        for &id in ids {
+                            let _ = FwpmFilterDeleteById0(self.handle, id);
+                            deleted_ids.insert(id);
+                        }
+                    }
+                }
+                for ip in &removed_ips {
+                    if let Some(ids) = self.auto_ip_filter_ids.get(ip) {
+                        for &id in ids {
+                            let _ = FwpmFilterDeleteById0(self.handle, id);
+                            deleted_ids.insert(id);
+                        }
+                    }
+                }
+
+                for ip in &added_ips {
+                    let mut ids = Vec::new();
+                    if let Err(e) = self.add_ip_string_filters(
+                        &ip.to_string(),
+                        RuleAction::Block,
+                        RuleDirection::Both,
+                        WEIGHT_QUARANTINE_BLOCK,
+                        &mut ids,
+                    ) {
+                        tracing::warn!(%ip, error = %e, "Skipping incremental WFP auto-blocked IP filter");
+                    } else if !ids.is_empty() {
+                        added_ip_entries.push((*ip, ids));
+                    }
+                }
+
+                for app in &added_apps {
+                    let mut ids = Vec::new();
+                    if let Err(e) = self.add_app_rule_filters(
+                        app,
+                        RuleAction::Block,
+                        RuleDirection::Both,
+                        WEIGHT_QUARANTINE_BLOCK,
+                        &mut ids,
+                    ) {
+                        tracing::warn!(%app, error = %e, "Skipping incremental WFP quarantine filter");
+                    } else if !ids.is_empty() {
+                        added_app_entries.push((app.clone(), ids));
+                    }
+                }
+
+                check_fwp(
+                    "FwpmTransactionCommit0(dynamic)",
+                    FwpmTransactionCommit0(self.handle),
+                )?;
+                Ok(())
+            })();
+
+            match outcome {
+                Ok(()) => {
+                    if !deleted_ids.is_empty() {
+                        self.active_filter_ids
+                            .retain(|id| !deleted_ids.contains(id));
+                    }
+                    for app in removed_apps {
+                        self.quarantine_filter_ids.remove(&app);
+                    }
+                    for ip in removed_ips {
+                        self.auto_ip_filter_ids.remove(&ip);
+                    }
+                    for (app, ids) in added_app_entries {
+                        self.active_filter_ids.extend_from_slice(&ids);
+                        self.quarantine_filter_ids.insert(app, ids);
+                    }
+                    for (ip, ids) in added_ip_entries {
+                        self.active_filter_ids.extend_from_slice(&ids);
+                        self.auto_ip_filter_ids.insert(ip, ids);
                     }
                     Ok(self.active_filter_ids.len())
                 }
@@ -742,6 +1031,8 @@ impl WfpEngine {
             for id in self.active_filter_ids.drain(..) {
                 let _ = FwpmFilterDeleteById0(self.handle, id);
             }
+            self.quarantine_filter_ids.clear();
+            self.auto_ip_filter_ids.clear();
             check_fwp(
                 "FwpmTransactionCommit0",
                 FwpmTransactionCommit0(self.handle),
@@ -901,28 +1192,126 @@ impl WfpEngine {
         Ok(())
     }
 
-    unsafe fn add_port_filter(
+    unsafe fn add_loopback_permit_filter(
         &self,
         layer: GUID,
-        remote_port: u16,
-        action: RuleAction,
-        weight: u8,
-        label: &str,
         out_ids: &mut Vec<u64>,
     ) -> Result<(), WfpError> {
         let mut cond = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
-            matchType: FWP_MATCH_EQUAL,
+            fieldKey: FWPM_CONDITION_FLAGS,
+            matchType: FWP_MATCH_FLAGS_ALL_SET,
             conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT16,
+                r#type: FWP_UINT32,
                 Anonymous: FWP_CONDITION_VALUE0_0 {
-                    uint16: remote_port,
+                    uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
                 },
             },
         }];
-        let id = self.add_filter_raw(layer, action, weight, label, &mut cond)?;
+        let id = self.add_filter_raw(
+            layer,
+            RuleAction::Allow,
+            WEIGHT_LOOPBACK_PERMIT,
+            "Tete Loopback Permit",
+            &mut cond,
+        )?;
         out_ids.push(id);
         Ok(())
+    }
+
+    /// Scoped DNS/DHCP/NDP bootstrap rules for Zero-Leak Whitelist Mode (weight 4):
+    /// restricted to `svchost.exe` + UDP (never TCP, never weight 15) so blocked malware
+    /// cannot exfiltrate over port 53/67/68.
+    unsafe fn add_whitelist_bootstrap_filters(
+        &self,
+        out_ids: &mut Vec<u64>,
+    ) -> Result<(), WfpError> {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let svchost_path = format!(r"{sys_root}\System32\svchost.exe");
+        let wide_path = to_wide(&svchost_path);
+        let mut svchost_app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+        let have_svchost =
+            FwpmGetAppIdFromFileName0(PCWSTR(wide_path.as_ptr()), &mut svchost_app_id)
+                == ERROR_SUCCESS.0
+                && !svchost_app_id.is_null();
+
+        let outcome = (|| -> Result<(), WfpError> {
+            let add_udp_port =
+                |layer: GUID, port: u16, ids: &mut Vec<u64>| -> Result<(), WfpError> {
+                    let mut conds = Vec::with_capacity(3);
+                    conds.push(FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_UINT8,
+                            Anonymous: FWP_CONDITION_VALUE0_0 { uint8: 17 }, // IPPROTO_UDP
+                        },
+                    });
+                    conds.push(FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_UINT16,
+                            Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+                        },
+                    });
+                    if have_svchost {
+                        conds.push(FWPM_FILTER_CONDITION0 {
+                            fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                            matchType: FWP_MATCH_EQUAL,
+                            conditionValue: FWP_CONDITION_VALUE0 {
+                                r#type: FWP_BYTE_BLOB_TYPE,
+                                Anonymous: FWP_CONDITION_VALUE0_0 {
+                                    byteBlob: svchost_app_id,
+                                },
+                            },
+                        });
+                    }
+                    let id = self.add_filter_raw(
+                        layer,
+                        RuleAction::Allow,
+                        WEIGHT_WHITELIST_BOOTSTRAP,
+                        &format!("Tete Whitelist Bootstrap UDP {port}"),
+                        &mut conds,
+                    )?;
+                    ids.push(id);
+                    Ok(())
+                };
+
+            for port in [53u16, 67, 68] {
+                add_udp_port(FWPM_LAYER_ALE_AUTH_CONNECT_V4, port, out_ids)?;
+            }
+            for port in [53u16, 546, 547] {
+                add_udp_port(FWPM_LAYER_ALE_AUTH_CONNECT_V6, port, out_ids)?;
+            }
+            // Permit ICMPv6 (protocol 58) for Neighbor Discovery (NDP) in Whitelist Mode.
+            for layer in [
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            ] {
+                let mut cond = [FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT8,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint8: 58 }, // IPPROTO_ICMPV6
+                    },
+                }];
+                let id = self.add_filter_raw(
+                    layer,
+                    RuleAction::Allow,
+                    WEIGHT_WHITELIST_BOOTSTRAP,
+                    "Tete Whitelist Bootstrap ICMPv6 NDP",
+                    &mut cond,
+                )?;
+                out_ids.push(id);
+            }
+            Ok(())
+        })();
+
+        if !svchost_app_id.is_null() {
+            FwpmFreeMemory0(&mut (svchost_app_id as *mut c_void));
+        }
+        outcome
     }
 
     unsafe fn add_ip_and_port_block(
@@ -1115,10 +1504,11 @@ unsafe fn harden_wfp_objects_dacl(engine: HANDLE) {
         && dacl_present.as_bool()
         && !pdacl.is_null()
     {
+        let sec_flags = DACL_SECURITY_INFORMATION.0 | PROTECTED_DACL_SECURITY_INFORMATION.0;
         let _ = FwpmProviderSetSecurityInfoByKey0(
             engine,
             Some(&PROVIDER_KEY),
-            DACL_SECURITY_INFORMATION.0,
+            sec_flags,
             None,
             None,
             Some(pdacl),
@@ -1127,7 +1517,7 @@ unsafe fn harden_wfp_objects_dacl(engine: HANDLE) {
         let _ = FwpmSubLayerSetSecurityInfoByKey0(
             engine,
             Some(&SUBLAYER_KEY),
-            DACL_SECURITY_INFORMATION.0,
+            sec_flags,
             None,
             None,
             Some(pdacl),
@@ -1161,7 +1551,29 @@ mod tests {
         assert_eq!(octets, Ipv6Addr::LOCALHOST.octets());
         assert_eq!(prefix, 128);
         assert_eq!(parse_ipv6_cidr("2001:db8::/32").unwrap().1, 32);
+        // Host bits beyond prefix must be masked to zero.
+        let (masked, p64) = parse_ipv6_cidr("2001:db8::1/64").unwrap();
+        assert_eq!(p64, 64);
+        assert_eq!(
+            Ipv6Addr::from(masked),
+            "2001:db8::".parse::<Ipv6Addr>().unwrap()
+        );
         assert_eq!(parse_ipv6_cidr("::1/129"), None);
+        assert!(is_valid_ip_or_cidr("192.168.1.0/24"));
+        assert!(!is_valid_ip_or_cidr("not-an-ip"));
+    }
+
+    #[test]
+    fn weight_hierarchy_blocks_override_allow() {
+        const {
+            assert!(WEIGHT_LOOPBACK_PERMIT > WEIGHT_LOCKDOWN_BLOCK);
+            assert!(WEIGHT_LOCKDOWN_BLOCK > WEIGHT_QUARANTINE_BLOCK);
+            assert!(WEIGHT_QUARANTINE_BLOCK > WEIGHT_EXPLICIT_BLOCK);
+            assert!(WEIGHT_EXPLICIT_BLOCK > WEIGHT_EXPLICIT_ALLOW);
+            assert!(WEIGHT_EXPLICIT_ALLOW > WEIGHT_DOH_SHIELD);
+            assert!(WEIGHT_DOH_SHIELD > WEIGHT_WHITELIST_BOOTSTRAP);
+            assert!(WEIGHT_WHITELIST_BOOTSTRAP > WEIGHT_WHITELIST_DEFAULT_BLOCK);
+        }
     }
 
     #[test]
@@ -1187,11 +1599,25 @@ mod tests {
             !drive_map.is_empty(),
             "Expected Windows QueryDosDeviceW drive map"
         );
-        let sample = vec![(r"\device\harddiskvolume3".to_string(), "C:".to_string())];
+        let sample = vec![
+            (r"\device\harddiskvolume1".to_string(), "C:".to_string()),
+            (r"\device\harddiskvolume10".to_string(), "D:".to_string()),
+            (r"\device\harddiskvolume3".to_string(), "E:".to_string()),
+        ];
         assert_eq!(
             nt_device_path_to_dos(r"\Device\HarddiskVolume3\Apps\app.exe", &sample),
-            r"C:\Apps\app.exe"
+            r"E:\Apps\app.exe"
         );
+        assert_eq!(
+            nt_device_path_to_dos(r"\Device\HarddiskVolume10\Apps\app.exe", &sample),
+            r"D:\Apps\app.exe"
+        );
+        assert_eq!(
+            nt_device_path_to_dos(r"\Device\HarddiskVolume1\Windows\app.exe", &sample),
+            r"C:\Windows\app.exe"
+        );
+        // Non-ASCII characters whose lowercase UTF-8 length differs must never panic.
+        let _ = nt_device_path_to_dos("\u{0130}\\Device\\HarddiskVolume1\\test.exe", &sample);
         for &ip in PUBLIC_DOH_RESOLVER_IPS {
             assert!(
                 parse_ipv4_cidr(ip).is_some() || parse_ipv6_cidr(ip).is_some(),

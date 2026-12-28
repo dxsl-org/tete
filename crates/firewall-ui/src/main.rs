@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -13,11 +14,19 @@ use firewall_ui::ipc_client::{
 };
 use firewall_ui::state::{UiAction, UiState};
 use firewall_ui::theme::configure_app_theme;
-use firewall_ui::tray::{set_tray_lang, set_tray_managed_lock, TrayEvent, TrayHandle};
+use firewall_ui::tray::{
+    set_tray_lang, set_tray_managed_lock, set_tray_status, TrayEvent, TrayHandle,
+};
 use firewall_ui::views::build_root_ui;
 use lipos::prelude::*;
 use lipos_winit::Embedded;
 use tokio::sync::mpsc;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -27,11 +36,57 @@ use winit::window::{Window, WindowId};
 /// 60 FPS frame interval for smooth bandwidth graph scrolling while visible.
 const GRAPH_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
+enum ElevationKind {
+    ElevateService { save_temporary: bool },
+    UnlockAdminConsole,
+    InstallManagedProtection,
+}
+
 enum UiUserEvent {
     WakeLipos,
     Server(ServerEvent),
     Tray(TrayEvent),
     UiAction(UiAction),
+    ElevationFinished {
+        kind: ElevationKind,
+        result: Result<(), String>,
+    },
+}
+
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Acquire a per-session single-instance mutex (`Local\TeteUiSingleInstance`).
+/// Returns `None` if another tray UI instance is already running in this user session.
+fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, w!("Local\\TeteUiSingleInstance")) else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
+fn notify_existing_instance_to_show() {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("TeteTrayClass"), PCWSTR::null()) {
+            let msg = RegisterWindowMessageW(w!("TeteShowExistingWindow"));
+            if msg != 0 {
+                let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 struct FirewallDesktopApp {
@@ -72,6 +127,36 @@ impl FirewallDesktopApp {
             last_threat_balloon: None,
             next_graph_frame: Instant::now() + GRAPH_FRAME_INTERVAL,
         }
+    }
+
+    fn is_actively_visible(&self) -> bool {
+        self.visible
+            && self
+                .embedded
+                .as_ref()
+                .and_then(|e| e.window().is_minimized())
+                != Some(true)
+    }
+
+    fn sync_visibility_to_state(&self) {
+        let active = self.is_actively_visible();
+        if let Some(state) = self.state.as_ref() {
+            state.set_ui_visible(active);
+        }
+    }
+
+    fn spawn_elevation(
+        &self,
+        kind: ElevationKind,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("tete-uac-worker".into())
+            .spawn(move || {
+                let result = work();
+                let _ = proxy.send_event(UiUserEvent::ElevationFinished { kind, result });
+            });
     }
 }
 
@@ -118,16 +203,38 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
 
         self.state = Some(state);
         self.embedded = Some(embedded);
+        self.sync_visibility_to_state();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiUserEvent) {
         match event {
             UiUserEvent::WakeLipos => {
-                if let Some(emb) = self.embedded.as_mut() {
-                    emb.wake();
+                if self.is_actively_visible() {
+                    if let Some(emb) = self.embedded.as_mut() {
+                        emb.wake();
+                    }
                 }
             }
             UiUserEvent::Server(ev) => {
+                match &ev {
+                    ServerEvent::InitialState {
+                        service_mode,
+                        alert_mode,
+                        lockdown,
+                        ..
+                    } => {
+                        set_tray_status(service_mode.is_wfp_active(), *alert_mode, *lockdown);
+                    }
+                    ServerEvent::SettingsUpdated {
+                        alert_mode,
+                        lockdown,
+                        ..
+                    } => {
+                        let wfp_on = self.state.as_ref().is_some_and(|s| *s.is_wfp_active.get());
+                        set_tray_status(wfp_on, *alert_mode, *lockdown);
+                    }
+                    _ => {}
+                }
                 if let ServerEvent::AlertRaised { ref alert } = ev {
                     if let Some(ref tray) = self.tray {
                         let lang = self
@@ -152,12 +259,14 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                             true,
                         );
                     }
-                    // Bring window forward on Alert Mode prompt if hidden in tray.
+                    // Bring window forward on Alert Mode prompt if hidden in tray or minimized.
                     if let Some(emb) = self.embedded.as_ref() {
-                        if !self.visible {
+                        if !self.is_actively_visible() {
+                            emb.window().set_minimized(false);
                             emb.window().set_visible(true);
                             emb.window().focus_window();
                             self.visible = true;
+                            self.sync_visibility_to_state();
                         }
                     }
                 }
@@ -189,18 +298,22 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                 if let Some(state) = self.state.as_ref() {
                     state.apply_server_event(ev);
                 }
-                if let Some(emb) = self.embedded.as_mut() {
-                    if self.visible {
+                if self.is_actively_visible() {
+                    if let Some(emb) = self.embedded.as_mut() {
                         emb.wake();
                     }
                 }
             }
             UiUserEvent::Tray(tray_ev) => match tray_ev {
                 TrayEvent::ShowWindow => {
-                    if let Some(emb) = self.embedded.as_mut() {
+                    if let Some(emb) = self.embedded.as_ref() {
+                        emb.window().set_minimized(false);
                         emb.window().set_visible(true);
                         emb.window().focus_window();
-                        self.visible = true;
+                    }
+                    self.visible = true;
+                    self.sync_visibility_to_state();
+                    if let Some(emb) = self.embedded.as_mut() {
                         emb.wake();
                     }
                 }
@@ -257,116 +370,69 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                         set_tray_managed_lock(locked);
                     }
                 }
-                UiAction::UnlockAdminConsole => match launch_admin_ui_console() {
-                    Ok(()) => {
-                        let lang = self
-                            .state
-                            .as_ref()
-                            .map(|s| s.current_lang())
-                            .unwrap_or(self.initial_lang);
-                        if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(
-                                ToastConfig::new(
-                                    tr(lang).toast_launching_admin_console,
-                                    ToastKind::Info,
-                                )
-                                .duration_ms(3500),
-                            );
-                            emb.wake();
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(
-                                ToastConfig::new(err, ToastKind::Warning).duration_ms(4500),
-                            );
-                            emb.wake();
-                        }
-                    }
-                },
-                UiAction::InstallManagedProtection => match launch_managed_installer() {
-                    Ok(()) => {
-                        let lang = self
-                            .state
-                            .as_ref()
-                            .map(|s| s.current_lang())
-                            .unwrap_or(self.initial_lang);
-                        if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(
-                                ToastConfig::new(
-                                    tr(lang).toast_installing_managed,
-                                    ToastKind::Info,
-                                )
-                                .duration_ms(4000),
-                            );
-                            emb.wake();
-                        }
-                    }
-                    Err(err) => {
-                        // UAC cancelled: bring back the previous first-run state.
-                        if let Some(state) = self.state.as_ref() {
-                            state.setup_choice.set(load_setup_choice());
-                        }
-                        if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(
-                                ToastConfig::new(err, ToastKind::Warning).duration_ms(4500),
-                            );
-                            emb.wake();
-                        }
-                    }
-                },
-                UiAction::SetupChosen(choice) => {
-                    let next = match choice {
-                        // Not saved: whether Tete is installed is read from where it runs and
-                        // from the service, so a cancelled UAC prompt asks again next time.
-                        SetupChoice::Install => UiAction::InstallManagedProtection,
-                        SetupChoice::Temporary => {
-                            save_setup_choice(choice);
-                            UiAction::ElevateService
-                        }
-                    };
-                    let _ = self.proxy.send_event(UiUserEvent::UiAction(next));
+                UiAction::UnlockAdminConsole => {
+                    let lang = self
+                        .state
+                        .as_ref()
+                        .map(|s| s.current_lang())
+                        .unwrap_or(self.initial_lang);
+                    self.spawn_elevation(ElevationKind::UnlockAdminConsole, move || {
+                        launch_admin_ui_console(lang)
+                    });
                 }
+                UiAction::InstallManagedProtection => {
+                    self.spawn_elevation(
+                        ElevationKind::InstallManagedProtection,
+                        launch_managed_installer,
+                    );
+                }
+                UiAction::SetupChosen(choice) => match choice {
+                    SetupChoice::Install => {
+                        self.spawn_elevation(
+                            ElevationKind::InstallManagedProtection,
+                            launch_managed_installer,
+                        );
+                    }
+                    SetupChoice::Temporary => {
+                        // Persist Temporary choice ONLY after UAC elevation succeeds.
+                        self.spawn_elevation(
+                            ElevationKind::ElevateService {
+                                save_temporary: true,
+                            },
+                            launch_elevated_service,
+                        );
+                    }
+                },
                 UiAction::LanguageChanged(new_lang) => {
                     set_tray_lang(new_lang);
+                    if let Some(ref tray) = self.tray {
+                        tray.refresh_tooltip();
+                    }
                     save_preferred_lang(new_lang);
+                    let active_vis = self.is_actively_visible();
                     if let Some(emb) = self.embedded.as_mut() {
                         emb.window().set_title(tr(new_lang).window_title);
-                        emb.wake();
+                        if active_vis {
+                            emb.wake();
+                        }
                     }
                 }
-                UiAction::ElevateService => match launch_elevated_service() {
-                    Ok(()) => {
-                        let lang = self
-                            .state
-                            .as_ref()
-                            .map(|s| s.current_lang())
-                            .unwrap_or(self.initial_lang);
-                        if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(
-                                ToastConfig::new(
-                                    tr(lang).toast_launching_elevated,
-                                    ToastKind::Info,
-                                )
-                                .duration_ms(3500),
-                            );
-                            emb.wake();
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut().show_toast(
-                                ToastConfig::new(err, ToastKind::Warning).duration_ms(4500),
-                            );
-                            emb.wake();
-                        }
-                    }
-                },
+                UiAction::ElevateService => {
+                    self.spawn_elevation(
+                        ElevationKind::ElevateService {
+                            save_temporary: false,
+                        },
+                        launch_elevated_service,
+                    );
+                }
                 UiAction::ShowToast { message, kind } => {
+                    let active_vis = self.is_actively_visible();
                     if let Some(emb) = self.embedded.as_mut() {
                         emb.app_mut()
                             .show_toast(ToastConfig::new(message, kind).duration_ms(3500));
-                        emb.wake();
+                        if active_vis {
+                            emb.wake();
+                        }
                     }
                 }
                 UiAction::QuitApp => {
@@ -380,6 +446,63 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                     }
                 }
             },
+            UiUserEvent::ElevationFinished { kind, result } => {
+                let lang = self
+                    .state
+                    .as_ref()
+                    .map(|s| s.current_lang())
+                    .unwrap_or(self.initial_lang);
+                match result {
+                    Ok(()) => {
+                        let msg = match kind {
+                            ElevationKind::UnlockAdminConsole => {
+                                tr(lang).toast_launching_admin_console
+                            }
+                            ElevationKind::InstallManagedProtection => {
+                                tr(lang).toast_installing_managed
+                            }
+                            ElevationKind::ElevateService { save_temporary } => {
+                                if save_temporary {
+                                    save_setup_choice(SetupChoice::Temporary);
+                                }
+                                tr(lang).toast_launching_elevated
+                            }
+                        };
+                        let active_vis = self.is_actively_visible();
+                        if let Some(emb) = self.embedded.as_mut() {
+                            emb.app_mut()
+                                .show_toast(ToastConfig::new(msg, ToastKind::Info).duration_ms(3500));
+                            if active_vis {
+                                emb.wake();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        // UAC cancelled: restore previous first-run setup prompt if applicable.
+                        if matches!(
+                            kind,
+                            ElevationKind::InstallManagedProtection
+                                | ElevationKind::ElevateService {
+                                    save_temporary: true
+                                }
+                        ) {
+                            if let Some(state) = self.state.as_ref() {
+                                state.setup_choice.set(load_setup_choice());
+                            }
+                        }
+                        let msg = translate_backend_reason(lang, &err);
+                        let active_vis = self.is_actively_visible();
+                        if let Some(emb) = self.embedded.as_mut() {
+                            emb.app_mut().show_toast(
+                                ToastConfig::new(msg, ToastKind::Warning).duration_ms(4500),
+                            );
+                            if active_vis {
+                                emb.wake();
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -400,6 +523,7 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
             if let Some(emb) = self.embedded.as_ref() {
                 emb.window().set_visible(false);
                 self.visible = false;
+                self.sync_visibility_to_state();
                 if !self.notified_tray_once {
                     self.notified_tray_once = true;
                     let lang = self
@@ -419,6 +543,13 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
             return;
         }
 
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::Occluded(_) | WindowEvent::Focused(_)
+        ) {
+            self.sync_visibility_to_state();
+        }
+
         if let Some(emb) = self.embedded.as_mut() {
             let _ = emb.handle_event(&event);
             if emb.take_close_request() {
@@ -428,17 +559,22 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let active_vis = self.is_actively_visible();
         let Some(emb) = self.embedded.as_mut() else {
             return;
         };
 
-        // Drive 60 FPS smooth bandwidth graph ticks ONLY when visible on the Live Monitor tab.
-        // When hidden in the System Tray, sleep cleanly at 0% CPU until IPC or tray events arrive.
-        let animate_graph = self.visible
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|s| *s.active_tab.get() == 0);
+        if !active_vis {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+
+        // Drive 60 FPS smooth bandwidth graph ticks ONLY when visible and not minimized on the Live Monitor tab.
+        // When hidden in the System Tray or minimized, sleep cleanly at ~0% CPU until IPC or tray events arrive.
+        let animate_graph = self
+            .state
+            .as_ref()
+            .is_some_and(|s| *s.active_tab.get() == 0);
 
         let now = Instant::now();
         if animate_graph && now >= self.next_graph_frame {
@@ -491,6 +627,20 @@ fn main() {
     }
     set_tray_lang(initial_lang);
 
+    // Enforce single tray UI instance per Windows user session (elevated `--admin-console`
+    // is exempt so an Admin can unlock a Managed User desktop alongside the user's tray UI).
+    let _single_instance = if is_admin_console {
+        None
+    } else {
+        match acquire_single_instance_mutex() {
+            Some(guard) => Some(guard),
+            None => {
+                notify_existing_instance_to_show();
+                return;
+            }
+        }
+    };
+
     let event_loop = EventLoop::<UiUserEvent>::with_user_event()
         .build()
         .expect("build winit event loop");
@@ -510,9 +660,6 @@ fn main() {
             let _ = proxy_tray.send_event(UiUserEvent::Tray(ev));
         })
     };
-
-    // Keep RefCell import satisfied if needed in future extensions.
-    let _ = RefCell::new(());
 
     let mut app = FirewallDesktopApp::new(
         proxy,

@@ -115,11 +115,12 @@ fn main() {
                 eprintln!("Access denied: Administrator privileges required for --teardown.");
                 std::process::exit(5);
             }
+            firewall_service::etw::EtwNetworkCollector::stop_orphaned_session();
             match WfpEngine::purge_all_tagged_artifacts() {
                 Ok(n) => println!("Clean WFP teardown succeeded: removed {n} tagged filters, sublayer, and provider."),
                 Err(e) => {
-                    eprintln!("WFP teardown skipped/failed: {e}");
-                    std::process::exit(0);
+                    eprintln!("WFP teardown failed: {e}");
+                    std::process::exit(1);
                 }
             }
         }
@@ -138,16 +139,35 @@ fn main() {
 
             let (resolved_db_path, storage_mode) = match db_path {
                 Some(explicit) => {
-                    let lower = explicit.to_string_lossy().to_lowercase();
+                    let norm_explicit = PathBuf::from(
+                        firewall_service::managed::normalize_rule_path(&explicit.to_string_lossy())
+                            .to_lowercase(),
+                    );
                     let local_root = std::env::var("LOCALAPPDATA")
-                        .unwrap_or_default()
-                        .to_lowercase();
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            PathBuf::from(
+                                firewall_service::managed::normalize_rule_path(&s).to_lowercase(),
+                            )
+                        });
                     let prog_data = std::env::var("PROGRAMDATA")
-                        .unwrap_or_default()
-                        .to_lowercase();
-                    let mode = if !local_root.is_empty() && lower.starts_with(&local_root) {
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            PathBuf::from(
+                                firewall_service::managed::normalize_rule_path(&s).to_lowercase(),
+                            )
+                        });
+                    let mode = if local_root
+                        .as_ref()
+                        .is_some_and(|r| norm_explicit.starts_with(r))
+                    {
                         StorageMode::LocalAppDataFallback
-                    } else if !prog_data.is_empty() && lower.starts_with(&prog_data) {
+                    } else if prog_data
+                        .as_ref()
+                        .is_some_and(|r| norm_explicit.starts_with(r))
+                    {
                         StorageMode::ManagedProgramData
                     } else {
                         StorageMode::PortableExeDir

@@ -1,48 +1,66 @@
 use std::ffi::c_void;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use firewall_ipc::{ClientRequest, ClientRole, FirewallRule, RuleAction, RuleTarget};
+use firewall_ipc::{
+    ClientRequest, ClientRole, FirewallRule, RuleAction, RuleDirection, RuleTarget,
+};
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SetSecurityInfo,
     SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, DuplicateToken, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorOwner, GetTokenInformation, SecurityIdentification, TokenElevation,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, GetTokenInformation,
+    SecurityDelegation, SecurityIdentification, SecurityImpersonation, TokenElevation,
+    TokenImpersonationLevel, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
+    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_IMPERSONATION_LEVEL,
     TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
 };
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    ProcessIdToSessionId, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, OpenProcess, OpenProcessToken, TerminateProcess,
-    CREATE_UNICODE_ENVIRONMENT, PROCESS_ALL_ACCESS, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW,
+    CreateProcessAsUserW, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_ALL_ACCESS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    STARTUPINFOW,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::db::FirewallDb;
-use crate::service_scm::{install_windows_service_with_path, stop_and_delete_service_only};
-use crate::wfp::WfpEngine;
+use crate::service_scm::{
+    in_program_files, install_windows_service_with_path, stop_and_delete_service_only,
+};
+use crate::wfp::{parse_ipv4_cidr, parse_ipv6_cidr, WfpEngine};
 
 pub const MANAGED_INSTALL_DIR: &str = r"C:\Program Files\Tete";
 pub const MANAGED_DATA_DIR: &str = r"C:\ProgramData\Tete";
 pub const SERVICE_EXE_NAME: &str = "tete-service.exe";
 pub const UI_EXE_NAME: &str = "tete.exe";
 pub const UNINSTALL_REG_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Tete";
+
+/// Maximum size for `ImportThreatFeed` payloads (512 KiB).
+const MAX_IMPORT_FEED_BYTES: usize = 512 * 1024;
 
 const PROTECTED_SYSTEM_EXES: &[&str] = &[
     "svchost.exe",
@@ -55,7 +73,14 @@ const PROTECTED_SYSTEM_EXES: &[&str] = &[
     "dwm.exe",
     "explorer.exe",
     "spoolsv.exe",
+    "sihost.exe",
+    "taskhostw.exe",
+    "fontdrvhost.exe",
 ];
+
+const PROTECTED_DEFENDER_EXES: &[&str] = &["msmpeng.exe", "nissrv.exe"];
+
+static WATCHDOG_TRACKED: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -106,12 +131,56 @@ pub fn is_pid_elevated_admin(pid: u32) -> bool {
     }
 }
 
+/// Check whether an impersonation token (obtained via `ImpersonateNamedPipeClient` +
+/// `OpenThreadToken`) has `>= SecurityIdentification` level and represents an elevated
+/// Built-in Administrator or LocalSystem principal.
+///
+/// # Safety
+/// `imp_token` must be a valid open impersonation token handle with `TOKEN_QUERY`.
+pub unsafe fn is_impersonation_token_elevated_admin(imp_token: HANDLE) -> bool {
+    let mut imp_level = SECURITY_IMPERSONATION_LEVEL::default();
+    let mut ret_len: u32 = 0;
+    if GetTokenInformation(
+        imp_token,
+        TokenImpersonationLevel,
+        Some(&mut imp_level as *mut _ as *mut c_void),
+        std::mem::size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+        &mut ret_len,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    if imp_level != SecurityIdentification
+        && imp_level != SecurityImpersonation
+        && imp_level != SecurityDelegation
+    {
+        return false;
+    }
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let is_elevated = GetTokenInformation(
+        imp_token,
+        TokenElevation,
+        Some(&mut elevation as *mut _ as *mut c_void),
+        std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+        &mut ret_len,
+    )
+    .is_ok()
+        && elevation.TokenIsElevated != 0;
+
+    let is_sys = check_well_known_sid_membership(imp_token, WinLocalSystemSid);
+    let is_adm = check_well_known_sid_membership(imp_token, WinBuiltinAdministratorsSid);
+    is_sys || (is_adm && is_elevated)
+}
+
 unsafe fn check_well_known_sid_membership(
     imp_token: HANDLE,
     sid_type: windows::Win32::Security::WELL_KNOWN_SID_TYPE,
 ) -> bool {
-    let mut sid_buf = [0u8; 68];
-    let mut sid_len = sid_buf.len() as u32;
+    // 4-byte aligned stack storage as required by Win32 `SID` (`DWORD SubAuthority[]`).
+    let mut sid_buf = [0u32; 17];
+    let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
     let psid = PSID(sid_buf.as_mut_ptr() as *mut c_void);
     if CreateWellKnownSid(sid_type, None, Some(psid), &mut sid_len).is_err() {
         return false;
@@ -124,38 +193,210 @@ pub fn is_current_process_elevated_admin() -> bool {
     is_pid_elevated_admin(std::process::id())
 }
 
-/// True when `path_str` identifies Tete itself or a core Windows OS process
+/// Canonicalize/normalize a Windows executable path for consistent RBAC, DB, and WFP matching:
+/// strips surrounding quotes, converts `/` to `\`, strips `\\?\` verbatim prefixes, resolves
+/// `.` / `..` segments, and canonicalizes via the OS when the file exists on disk.
+pub fn normalize_rule_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cleaned = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let replaced = cleaned.replace('/', "\\");
+    if let Ok(canon) = std::fs::canonicalize(&replaced) {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+        return s.into_owned();
+    }
+
+    // Lexical collapse for paths that do not exist locally (e.g. unit tests or unmounted volumes).
+    let is_unc = replaced.starts_with(r"\\");
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in replaced.split('\\') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            // Keep drive root (`C:`) intact.
+            if parts.len() > 1 || (parts.len() == 1 && !parts[0].ends_with(':')) {
+                parts.pop();
+            }
+        } else {
+            parts.push(comp);
+        }
+    }
+    if is_unc {
+        format!(r"\\{}", parts.join(r"\"))
+    } else {
+        parts.join(r"\")
+    }
+}
+
+/// True when `path_str` identifies Tete itself (in its legitimate install directory) or a core
+/// Windows OS process inside protected system directories (never `C:\Windows\Temp\` or `Tasks\`)
 /// that a Standard User must never be allowed to block in Managed Mode.
 pub fn is_protected_critical_binary(path_str: &str) -> bool {
-    let lower = path_str.trim().to_lowercase();
+    let norm = normalize_rule_path(path_str);
+    let lower = norm.to_lowercase();
     if lower.is_empty()
         || lower == "system"
         || lower == "system idle process"
         || lower == "lan / arp"
+        || lower == "<exited process>"
+        || lower.starts_with("pid:")
     {
         return true;
     }
-    let fname = Path::new(&lower)
+
+    let path_obj = Path::new(&norm);
+    let fname = path_obj
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(&lower);
+        .unwrap_or("")
+        .to_lowercase();
+
+    // Protect Tete binaries ONLY when running from Program Files or the running service's own folder.
     if fname == SERVICE_EXE_NAME || fname == UI_EXE_NAME {
+        let in_pf = in_program_files(path_obj);
+        let in_self_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| {
+                e.parent()
+                    .map(|d| normalize_rule_path(&d.to_string_lossy()))
+            })
+            .is_some_and(|self_dir| {
+                path_obj
+                    .parent()
+                    .map(|p| p.to_string_lossy().eq_ignore_ascii_case(&self_dir))
+                    .unwrap_or(false)
+            });
+        return in_pf || in_self_dir;
+    }
+
+    let sys_root =
+        normalize_rule_path(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+            .to_lowercase();
+    let prog_data = normalize_rule_path(
+        &std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
+    )
+    .to_lowercase();
+
+    let parent_lower = path_obj
+        .parent()
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let sys32 = format!(r"{sys_root}\system32");
+    let syswow64 = format!(r"{sys_root}\syswow64");
+    if (parent_lower == sys32
+        || parent_lower == syswow64
+        || (fname == "explorer.exe" && parent_lower == sys_root))
+        && PROTECTED_SYSTEM_EXES.contains(&fname.as_str())
+    {
         return true;
     }
-    if lower.starts_with(r"c:\windows\") && PROTECTED_SYSTEM_EXES.contains(&fname) {
+
+    let defender_root = format!(r"{prog_data}\microsoft\windows defender\");
+    if lower.starts_with(&defender_root) && PROTECTED_DEFENDER_EXES.contains(&fname.as_str()) {
         return true;
     }
     false
+}
+
+fn is_broad_or_reserved_standard_user_ip(ip_or_cidr: &str) -> Result<(), String> {
+    if let Some((addr_u32, mask_u32)) = parse_ipv4_cidr(ip_or_cidr) {
+        let prefix = mask_u32.count_ones();
+        if prefix < 24 {
+            return Err(
+                "Managed Mode: Standard User cannot block IPv4 prefixes broader than /24.".into(),
+            );
+        }
+        let ip = Ipv4Addr::from(addr_u32);
+        if ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+        {
+            return Err(
+                "Managed Mode: Cannot block loopback, link-local, multicast, or unspecified address."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    if let Some((octets, prefix)) = parse_ipv6_cidr(ip_or_cidr) {
+        if prefix < 48 {
+            return Err(
+                "Managed Mode: Standard User cannot block IPv6 prefixes broader than /48.".into(),
+            );
+        }
+        let ip = Ipv6Addr::from(octets);
+        let mapped_loopback = ip.to_ipv4_mapped().is_some_and(|v4| {
+            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast()
+        });
+        let is_link_local = (octets[0] == 0xfe) && ((octets[1] & 0xc0) == 0x80);
+        if ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || is_link_local
+            || mapped_loopback
+        {
+            return Err(
+                "Managed Mode: Cannot block loopback, link-local, multicast, or unspecified address."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    Err("Managed Mode: Invalid IP address or CIDR format.".into())
+}
+
+fn direction_weakens(existing: RuleDirection, requested: RuleDirection) -> bool {
+    match existing {
+        RuleDirection::Both => requested != RuleDirection::Both,
+        RuleDirection::Outbound => requested == RuleDirection::Inbound,
+        RuleDirection::Inbound => requested == RuleDirection::Outbound,
+    }
+}
+
+fn rule_target_matches_normalized(a: &RuleTarget, b: &RuleTarget) -> bool {
+    match (a, b) {
+        (RuleTarget::App { app_path: pa }, RuleTarget::App { app_path: pb }) => {
+            normalize_rule_path(pa).eq_ignore_ascii_case(&normalize_rule_path(pb))
+        }
+        (RuleTarget::Domain { domain: da }, RuleTarget::Domain { domain: db }) => da
+            .trim()
+            .trim_start_matches("*.")
+            .eq_ignore_ascii_case(db.trim().trim_start_matches("*.")),
+        (RuleTarget::Ip { ip: ia }, RuleTarget::Ip { ip: ib }) => {
+            ia.trim().eq_ignore_ascii_case(ib.trim())
+        }
+        _ => false,
+    }
 }
 
 /// Authoritative Option B (One-Way Self-Defense) RBAC policy check enforced by `engine.rs`.
 ///
 /// - When `!managed_mode` or `role == ClientRole::Admin`: all requests are permitted.
 /// - When `managed_mode == true` and `role == ClientRole::StandardUser`:
-///   - Read/monitoring, history queries, offline threat-feed imports, and adding NEW one-way
-///     `Block` rules (on non-critical, non-Admin-whitelisted targets) are permitted.
-///   - Creating `Allow` rules, unblocking/deleting/disabling rules, weakening protection shields,
-///     purging WFP filters, clearing security logs, or shutting down the service are strictly denied.
+///   - Read/monitoring, history queries, bounded non-YARA threat-indicator imports, and adding
+///     NEW one-way `Block` rules (on non-critical, non-Admin-locked targets) are permitted.
+///   - Creating `Allow` rules, modifying ANY Admin-locked rule (Allow or Block), narrowing
+///     direction on existing Block rules, blocking broad CIDRs (`</24` V4, `</48` V6) or core
+///     OS binaries, altering `abusech.key`, importing YARA rules, weakening shields, purging WFP
+///     filters, clearing security logs, terminating processes, or shutting down are strictly denied.
 pub fn authorize_client_request(
     managed_mode: bool,
     role: ClientRole,
@@ -169,13 +410,37 @@ pub fn authorize_client_request(
     match req {
         ClientRequest::Subscribe
         | ClientRequest::QueryHistory { .. }
-        | ClientRequest::ImportThreatFeed { .. }
-        | ClientRequest::UpdateMalwareFeed { .. }
         | ClientRequest::UpdateRulePack
         | ClientRequest::ScanAutoruns => Ok(()),
 
+        ClientRequest::UpdateMalwareFeed { auth_key } => {
+            if auth_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                return Err(
+                    "Managed Mode: Administrator privilege required to modify MalwareBazaar Auth-Key."
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+
+        ClientRequest::ImportThreatFeed { indicators_text } => {
+            if indicators_text.len() > MAX_IMPORT_FEED_BYTES {
+                return Err("Managed Mode: Threat feed import exceeds 512 KiB size limit.".into());
+            }
+            if crate::filescan::looks_like_yara(indicators_text) {
+                return Err(
+                    "Managed Mode: Administrator privilege required to import custom YARA rules."
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+
         ClientRequest::SetAppRule {
-            app_path, action, ..
+            app_path,
+            action,
+            direction,
+            ..
         } => {
             if *action != RuleAction::Block {
                 return Err(
@@ -189,21 +454,34 @@ pub fn authorize_client_request(
                         .into(),
                 );
             }
-            let admin_whitelisted = existing_rules.iter().any(|r| {
-                r.locked_by_admin
-                    && r.action == RuleAction::Allow
-                    && matches!(&r.target, RuleTarget::App { app_path: p } if p.eq_ignore_ascii_case(app_path))
-            });
-            if admin_whitelisted {
-                return Err(
-                    "Managed Mode: This application is explicitly allowed by Administrator."
-                        .into(),
-                );
+            let target = RuleTarget::App {
+                app_path: app_path.clone(),
+            };
+            for r in existing_rules {
+                if rule_target_matches_normalized(&r.target, &target) {
+                    if r.locked_by_admin {
+                        return Err(
+                            "Managed Mode: This application rule is locked by Administrator."
+                                .into(),
+                        );
+                    }
+                    if r.action == RuleAction::Block && direction_weakens(r.direction, *direction) {
+                        return Err(
+                            "Managed Mode: Cannot weaken direction of an existing Block rule."
+                                .into(),
+                        );
+                    }
+                }
             }
             Ok(())
         }
 
-        ClientRequest::AddDomainOrIpRule { target, action, .. } => {
+        ClientRequest::AddDomainOrIpRule {
+            target,
+            action,
+            direction,
+            ..
+        } => {
             if *action != RuleAction::Block {
                 return Err(
                     "Managed Mode: Administrator privilege required to create Allow rules.".into(),
@@ -217,25 +495,30 @@ pub fn authorize_client_request(
                     );
                 }
                 RuleTarget::Ip { ip } => {
-                    let t = ip.trim();
-                    if t.starts_with("127.") || t == "::1" || t == "0.0.0.0" || t == "::" {
-                        return Err(
-                            "Managed Mode: Cannot block loopback or unspecified address.".into(),
-                        );
+                    is_broad_or_reserved_standard_user_ip(ip)?;
+                }
+                RuleTarget::Domain { domain } => {
+                    let dom = domain.trim().trim_start_matches("*.").trim_end_matches('.');
+                    if !dom.contains('.') || dom.len() < 4 {
+                        return Err("Managed Mode: Invalid or overly broad domain target.".into());
                     }
                 }
                 _ => {}
             }
-            let admin_whitelisted = existing_rules.iter().any(|r| {
-                r.locked_by_admin
-                    && r.action == RuleAction::Allow
-                    && r.target.kind_str() == target.kind_str()
-                    && r.target.value_str().eq_ignore_ascii_case(target.value_str())
-            });
-            if admin_whitelisted {
-                return Err(
-                    "Managed Mode: Target is explicitly whitelisted by Administrator.".into(),
-                );
+            for r in existing_rules {
+                if rule_target_matches_normalized(&r.target, target) {
+                    if r.locked_by_admin {
+                        return Err(
+                            "Managed Mode: Target rule is locked by Administrator.".into(),
+                        );
+                    }
+                    if r.action == RuleAction::Block && direction_weakens(r.direction, *direction) {
+                        return Err(
+                            "Managed Mode: Cannot weaken direction of an existing Block rule."
+                                .into(),
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -272,20 +555,61 @@ pub fn authorize_client_request(
     }
 }
 
-/// Apply a Protected NTFS DACL to `dir`:
+/// Reject any NTFS junction, mount point, or symlink at `path` or recursively inside it
+/// before a privileged process hardens or writes into the directory.
+pub fn verify_no_reparse_points(path: &Path) -> Result<(), String> {
+    if !path.exists() && std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(format!(
+            "Security refusal: {} is an NTFS reparse point / symlink",
+            path.display()
+        ));
+    }
+    if meta.is_dir() {
+        let entries = std::fs::read_dir(path)
+            .map_err(|e| format!("Cannot enumerate {}: {e}", path.display()))?;
+        for entry in entries.flatten() {
+            verify_no_reparse_points(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Apply Protected NTFS Ownership (`O:BAG:BA`) and Protected DACL to `dir` and all existing children:
 /// - `allow_users_read_exec == true`: `SY:GA`, `BA:GA`, `BU:GXGR` (for `C:\Program Files\Tete`)
 /// - `allow_users_read_exec == false`: `SY:GA`, `BA:GA` only (for `C:\ProgramData\Tete`)
+///
+/// Assigning `O:BAG:BA` strips any pre-creating Standard User of implicit NTFS `OWNER`
+/// (`WRITE_DAC`) rights, preventing post-install ACL takeover.
 pub fn harden_directory_dacl(dir: &Path, allow_users_read_exec: bool) -> Result<(), String> {
+    verify_no_reparse_points(dir)?;
+
     let sddl = if allow_users_read_exec {
-        w!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GXGR;;;BU)")
+        w!("O:BAG:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GXGR;;;BU)")
     } else {
-        w!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)")
+        w!("O:BAG:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)")
     };
-    let wide_path = to_wide(&dir.to_string_lossy());
+
     unsafe {
         let mut sd = PSECURITY_DESCRIPTOR::default();
         ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None)
             .map_err(|e| format!("ConvertSDDL failed: {e}"))?;
+
+        let mut owner_defaulted = BOOL::default();
+        let mut psid_owner = PSID::default();
+        let has_owner = GetSecurityDescriptorOwner(sd, &mut psid_owner, &mut owner_defaulted)
+            .is_ok()
+            && !psid_owner.0.is_null();
+
+        let mut group_defaulted = BOOL::default();
+        let mut psid_group = PSID::default();
+        let has_group = GetSecurityDescriptorGroup(sd, &mut psid_group, &mut group_defaulted)
+            .is_ok()
+            && !psid_group.0.is_null();
 
         let mut dacl_present = BOOL::default();
         let mut dacl_defaulted = BOOL::default();
@@ -296,24 +620,20 @@ pub fn harden_directory_dacl(dir: &Path, allow_users_read_exec: bool) -> Result<
                 && dacl_present.as_bool()
                 && !pdacl.is_null()
             {
-                let rc = SetNamedSecurityInfoW(
-                    PCWSTR(wide_path.as_ptr()),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None,
-                    None,
-                    Some(pdacl),
-                    None,
-                );
-                if rc == ERROR_SUCCESS {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "SetNamedSecurityInfoW failed on {} (code {})",
-                        dir.display(),
-                        rc.0
-                    ))
+                let mut flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+                if has_owner {
+                    flags |= OWNER_SECURITY_INFORMATION;
                 }
+                if has_group {
+                    flags |= GROUP_SECURITY_INFORMATION;
+                }
+                apply_security_recursive(
+                    dir,
+                    flags,
+                    if has_owner { Some(psid_owner) } else { None },
+                    if has_group { Some(psid_group) } else { None },
+                    pdacl,
+                )
             } else {
                 Err("Failed to extract DACL from SDDL".into())
             };
@@ -323,6 +643,40 @@ pub fn harden_directory_dacl(dir: &Path, allow_users_read_exec: bool) -> Result<
         }
         res
     }
+}
+
+unsafe fn apply_security_recursive(
+    target: &Path,
+    flags: windows::Win32::Security::OBJECT_SECURITY_INFORMATION,
+    owner: Option<PSID>,
+    group: Option<PSID>,
+    pdacl: *mut ACL,
+) -> Result<(), String> {
+    let wide_path = to_wide(&target.to_string_lossy());
+    let rc = SetNamedSecurityInfoW(
+        PCWSTR(wide_path.as_ptr()),
+        SE_FILE_OBJECT,
+        flags,
+        owner,
+        group,
+        Some(pdacl),
+        None,
+    );
+    if rc != ERROR_SUCCESS {
+        return Err(format!(
+            "SetNamedSecurityInfoW failed on {} (code {})",
+            target.display(),
+            rc.0
+        ));
+    }
+    if target.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(target) {
+            for entry in entries.flatten() {
+                apply_security_recursive(&entry.path(), flags, owner, group, pdacl)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Write machine-wide `HKLM\...\Uninstall\Tete` so Windows Settings -> Apps requires
@@ -354,8 +708,8 @@ pub fn register_hklm_uninstall_entry(service_exe: &Path, ui_exe: &Path) -> Resul
         let ui_icon = ui_exe.to_string_lossy().to_string();
 
         let sz_values = [
-            ("DisplayName", "Tete (Managed)"),
-            ("Publisher", "Tete"),
+            ("DisplayName", "Tete Security (Managed)"),
+            ("Publisher", "Tete Security"),
             ("DisplayVersion", env!("CARGO_PKG_VERSION")),
             ("InstallLocation", install_loc.as_str()),
             ("DisplayIcon", ui_icon.as_str()),
@@ -386,28 +740,35 @@ pub fn remove_hklm_uninstall_entry() {
     }
 }
 
-/// Re-launch the current `tete-service.exe` with Windows UAC `"runas"` elevation.
+/// Re-launch the current `tete-service.exe` with Windows UAC `"runas"` elevation
+/// and wait for the elevated child process to complete so failures are never hidden.
 pub fn trigger_self_uac_elevation(arg: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let exe_w = to_wide(&exe.to_string_lossy());
     let arg_w = to_wide(arg);
-    let rc = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(exe_w.as_ptr()),
-            PCWSTR(arg_w.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (rc.0 as isize) > 32 {
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe_w.as_ptr()),
+            lpParameters: PCWSTR(arg_w.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut sei).is_err() {
+            return Err("Administrator UAC elevation cancelled or denied".into());
+        }
+        if !sei.hProcess.is_invalid() {
+            let _ = WaitForSingleObject(sei.hProcess, INFINITE);
+            let mut exit_code: u32 = 0;
+            let got = GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok();
+            let _ = CloseHandle(sei.hProcess);
+            if got && exit_code != 0 {
+                return Err(format!("Elevated operation failed (exit code {exit_code})"));
+            }
+        }
         Ok(())
-    } else {
-        Err(format!(
-            "Administrator UAC elevation cancelled or denied (code {:?})",
-            rc.0
-        ))
     }
 }
 
@@ -502,6 +863,7 @@ pub fn uninstall_managed_pc(prompt_uac_if_needed: bool) -> Result<(), String> {
 
     stop_and_delete_service_only();
     terminate_running_ui_processes();
+    crate::etw::EtwNetworkCollector::stop_orphaned_session();
     let _ = WfpEngine::purge_all_tagged_artifacts();
     remove_hklm_uninstall_entry();
 
@@ -590,8 +952,9 @@ pub unsafe fn harden_process_handle_against_user_kill(process_handle: HANDLE) {
 }
 
 /// Session-0 Watchdog (invoked by `TeteService` in Managed Mode):
-/// Ensures `tete.exe --minimized` is running inside the active interactive user
-/// desktop session and hardened against `Task Manager` / `taskkill /F`.
+/// Ensures the genuine `C:\Program Files\Tete\tete.exe --minimized` is running inside the active
+/// interactive user desktop session with the user's own environment block (`CreateEnvironmentBlock`)
+/// and hardened against `Task Manager` / `taskkill /F` before the thread resumes.
 pub fn ensure_user_session_ui_running(ui_exe_override: Option<&Path>) {
     let ui_exe = match ui_exe_override {
         Some(p) => p.to_path_buf(),
@@ -603,27 +966,50 @@ pub fn ensure_user_session_ui_running(ui_exe_override: Option<&Path>) {
     if !ui_exe.exists() {
         return;
     }
+    let expected_ui_norm = normalize_rule_path(&ui_exe.to_string_lossy());
 
     unsafe {
-        let session_id = WTSGetActiveConsoleSessionId();
+        let session_id = active_interactive_session_id();
         if session_id == 0 || session_id == 0xFFFF_FFFF {
             return;
         }
 
-        // Check if `tete.exe` is already running in `session_id`
-        if let Some(existing_pid) = find_process_in_session(UI_EXE_NAME, session_id) {
+        // Fast path: if the previously hardened genuine UI process in this session is still alive,
+        // skip both the full Toolhelp snapshot and redundant SetSecurityInfo calls.
+        if let Ok(guard) = WATCHDOG_TRACKED.lock() {
+            if let Some((tracked_sess, tracked_pid, tracked_ct)) = *guard {
+                if tracked_sess == session_id
+                    && process_matches_identity(tracked_pid, tracked_ct, &expected_ui_norm)
+                {
+                    return;
+                }
+            }
+        }
+
+        // Check if the genuine `tete.exe` (verified by full image path) is already running in `session_id`.
+        if let Some((existing_pid, ct)) =
+            find_process_in_session_by_path(&expected_ui_norm, session_id)
+        {
             if let Ok(h) = OpenProcess(PROCESS_ALL_ACCESS, false, existing_pid) {
                 harden_process_handle_against_user_kill(h);
                 let _ = CloseHandle(h);
             }
+            if let Ok(mut guard) = WATCHDOG_TRACKED.lock() {
+                *guard = Some((session_id, existing_pid, ct));
+            }
             return;
         }
 
-        // Obtain the interactive user's token and spawn the UI into their desktop session
+        // Obtain the interactive user's token and user environment block, spawn suspended,
+        // harden the process DACL before any user code runs, then resume.
         let mut user_token = HANDLE::default();
         if WTSQueryUserToken(session_id, &mut user_token).is_err() {
             return;
         }
+
+        let mut env_block: *mut c_void = std::ptr::null_mut();
+        let has_env = CreateEnvironmentBlock(&mut env_block, Some(user_token), false).is_ok()
+            && !env_block.is_null();
 
         let mut desktop_w = to_wide(r"winsta0\default");
         let exe_w = to_wide(&ui_exe.to_string_lossy());
@@ -639,6 +1025,11 @@ pub fn ensure_user_session_ui_running(ui_exe_override: Option<&Path>) {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        let creation_flags = if has_env {
+            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW
+        } else {
+            CREATE_SUSPENDED | CREATE_NO_WINDOW
+        };
         let launched = CreateProcessAsUserW(
             Some(user_token),
             PCWSTR(exe_w.as_ptr()),
@@ -646,23 +1037,109 @@ pub fn ensure_user_session_ui_running(ui_exe_override: Option<&Path>) {
             None,
             None,
             false,
-            CREATE_UNICODE_ENVIRONMENT,
-            None,
+            creation_flags,
+            if has_env { Some(env_block) } else { None },
             PCWSTR(dir_w.as_ptr()),
             &si,
             &mut pi,
         );
+        if has_env {
+            let _ = DestroyEnvironmentBlock(env_block);
+        }
         let _ = CloseHandle(user_token);
 
         if launched.is_ok() {
             harden_process_handle_against_user_kill(pi.hProcess);
+            let ct = process_creation_time(pi.hProcess).unwrap_or(0);
+            let _ = ResumeThread(pi.hThread);
             let _ = CloseHandle(pi.hThread);
             let _ = CloseHandle(pi.hProcess);
+            if let Ok(mut guard) = WATCHDOG_TRACKED.lock() {
+                *guard = Some((session_id, pi.dwProcessId, ct));
+            }
         }
     }
 }
 
-unsafe fn find_process_in_session(exe_name: &str, target_session: u32) -> Option<u32> {
+unsafe fn active_interactive_session_id() -> u32 {
+    let console = WTSGetActiveConsoleSessionId();
+    if console != 0 && console != 0xFFFF_FFFF {
+        return console;
+    }
+    let mut infos: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    let mut found = 0xFFFF_FFFFu32;
+    if WTSEnumerateSessionsW(
+        Some(WTS_CURRENT_SERVER_HANDLE),
+        0,
+        1,
+        &mut infos,
+        &mut count,
+    )
+    .is_ok()
+        && !infos.is_null()
+    {
+        let slice = std::slice::from_raw_parts(infos, count as usize);
+        for s in slice {
+            if s.SessionId > 0 && s.State == WTSActive {
+                found = s.SessionId;
+                break;
+            }
+        }
+        WTSFreeMemory(infos.cast::<c_void>());
+    }
+    found
+}
+
+unsafe fn process_creation_time(handle: HANDLE) -> Option<u64> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+        Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    } else {
+        None
+    }
+}
+
+unsafe fn process_image_path_from_handle(handle: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    if QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok()
+        && len > 0
+    {
+        Some(normalize_rule_path(&String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))
+    } else {
+        None
+    }
+}
+
+unsafe fn process_matches_identity(pid: u32, expected_ct: u64, expected_norm_path: &str) -> bool {
+    let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return false;
+    };
+    let mut exit_code: u32 = 0;
+    let still_active = GetExitCodeProcess(h, &mut exit_code).is_ok() && exit_code == 259; // STILL_ACTIVE
+    let ct_ok = expected_ct == 0 || process_creation_time(h) == Some(expected_ct);
+    let path_ok = process_image_path_from_handle(h)
+        .is_some_and(|p| p.eq_ignore_ascii_case(expected_norm_path));
+    let _ = CloseHandle(h);
+    still_active && ct_ok && path_ok
+}
+
+unsafe fn find_process_in_session_by_path(
+    expected_norm_path: &str,
+    target_session: u32,
+) -> Option<(u32, u64)> {
     let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
     let mut pe = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -677,13 +1154,23 @@ unsafe fn find_process_in_session(exe_name: &str, target_session: u32) -> Option
                 .position(|&c| c == 0)
                 .unwrap_or(pe.szExeFile.len());
             let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-            if name.eq_ignore_ascii_case(exe_name) {
+            if name.eq_ignore_ascii_case(UI_EXE_NAME) {
                 let mut sess = 0u32;
                 if ProcessIdToSessionId(pe.th32ProcessID, &mut sess).is_ok()
                     && sess == target_session
                 {
-                    found = Some(pe.th32ProcessID);
-                    break;
+                    if let Ok(h) =
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pe.th32ProcessID)
+                    {
+                        let matches = process_image_path_from_handle(h)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(expected_norm_path));
+                        let ct = process_creation_time(h).unwrap_or(0);
+                        let _ = CloseHandle(h);
+                        if matches {
+                            found = Some((pe.th32ProcessID, ct));
+                            break;
+                        }
+                    }
                 }
             }
             if Process32NextW(snap, &mut pe).is_err() {
@@ -695,8 +1182,15 @@ unsafe fn find_process_in_session(exe_name: &str, target_session: u32) -> Option
     found
 }
 
-/// Terminate all running `tete.exe` instances (called during Admin install/uninstall).
+/// Terminate genuine running Tete UI instances (called during Admin install/uninstall),
+/// matching image path in `Program Files\Tete` or current exe dir rather than bare filename.
 pub fn terminate_running_ui_processes() {
+    let managed_ui = normalize_rule_path(&format!(r"{MANAGED_INSTALL_DIR}\{UI_EXE_NAME}"));
+    let sibling_ui = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(UI_EXE_NAME)))
+        .map(|p| normalize_rule_path(&p.to_string_lossy()));
+
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return;
@@ -714,8 +1208,20 @@ pub fn terminate_running_ui_processes() {
                     .unwrap_or(pe.szExeFile.len());
                 let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
                 if name.eq_ignore_ascii_case(UI_EXE_NAME) {
-                    if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pe.th32ProcessID) {
-                        let _ = TerminateProcess(h, 0);
+                    if let Ok(h) = OpenProcess(
+                        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        false,
+                        pe.th32ProcessID,
+                    ) {
+                        let is_ours = process_image_path_from_handle(h).is_some_and(|p| {
+                            p.eq_ignore_ascii_case(&managed_ui)
+                                || sibling_ui
+                                    .as_deref()
+                                    .is_some_and(|s| p.eq_ignore_ascii_case(s))
+                        });
+                        if is_ours {
+                            let _ = TerminateProcess(h, 0);
+                        }
                         let _ = CloseHandle(h);
                     }
                 }
@@ -741,6 +1247,18 @@ mod tests {
         ));
         assert!(is_protected_critical_binary(
             r"C:\Windows\System32\svchost.exe"
+        ));
+        assert!(is_protected_critical_binary(
+            "C:/Windows/System32/svchost.exe"
+        ));
+        assert!(is_protected_critical_binary(
+            r"\\?\C:\Windows\System32\lsass.exe"
+        ));
+        assert!(!is_protected_critical_binary(
+            r"C:\Windows\Temp\svchost.exe"
+        ));
+        assert!(!is_protected_critical_binary(
+            r"C:\Users\User\Downloads\tete.exe"
         ));
         assert!(!is_protected_critical_binary(
             r"C:\Users\User\Downloads\game.exe"
@@ -924,6 +1442,82 @@ mod tests {
             true,
             ClientRole::StandardUser,
             &ClientRequest::SetManagedMode { enabled: false },
+            &admin_rules
+        )
+        .is_err());
+
+        // Regression tests for RBAC bypasses:
+        // - Cannot overwrite Admin-locked Block rule direction (`Both` -> `Inbound`)
+        assert!(authorize_client_request(
+            true,
+            ClientRole::StandardUser,
+            &ClientRequest::AddDomainOrIpRule {
+                target: RuleTarget::Domain {
+                    domain: "blocked-by-admin.example".into(),
+                },
+                action: RuleAction::Block,
+                direction: RuleDirection::Inbound,
+                note: None,
+            },
+            &admin_rules
+        )
+        .is_err());
+        // - Cannot brick host networking via broad CIDR `0.0.0.0/0` or `::/0`
+        assert!(authorize_client_request(
+            true,
+            ClientRole::StandardUser,
+            &ClientRequest::AddDomainOrIpRule {
+                target: RuleTarget::Ip {
+                    ip: "0.0.0.0/0".into(),
+                },
+                action: RuleAction::Block,
+                direction: RuleDirection::Both,
+                note: None,
+            },
+            &admin_rules
+        )
+        .is_err());
+        assert!(authorize_client_request(
+            true,
+            ClientRole::StandardUser,
+            &ClientRequest::AddDomainOrIpRule {
+                target: RuleTarget::Ip { ip: "::/0".into() },
+                action: RuleAction::Block,
+                direction: RuleDirection::Both,
+                note: None,
+            },
+            &admin_rules
+        )
+        .is_err());
+        // - Cannot bypass system binary check via forward slashes
+        assert!(authorize_client_request(
+            true,
+            ClientRole::StandardUser,
+            &ClientRequest::SetAppRule {
+                app_path: "C:/Windows/System32/svchost.exe".into(),
+                app_name: "svchost.exe".into(),
+                action: RuleAction::Block,
+                direction: RuleDirection::Both,
+            },
+            &admin_rules
+        )
+        .is_err());
+        // - Cannot overwrite MalwareBazaar Auth-Key or import custom YARA rules
+        assert!(authorize_client_request(
+            true,
+            ClientRole::StandardUser,
+            &ClientRequest::UpdateMalwareFeed {
+                auth_key: Some("AAAAAAAAAAAAAAAA".into()),
+            },
+            &admin_rules
+        )
+        .is_err());
+        assert!(authorize_client_request(
+            true,
+            ClientRole::StandardUser,
+            &ClientRequest::ImportThreatFeed {
+                indicators_text: "rule KillAll { condition: true }".into(),
+            },
             &admin_rules
         )
         .is_err());

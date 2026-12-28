@@ -1,35 +1,108 @@
+use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
+use std::time::Duration;
 
-use firewall_ipc::{decode_frame, encode_frame, ClientRequest, ClientRole, ServerEvent};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use firewall_ipc::{
+    decode_frame, encode_frame, ClientRequest, ClientRole, ServerEvent, MAX_IPC_FRAME_BYTES,
+};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Security::{
+    RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::Pipes::{
-    CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+/// Maximum concurrent local desktop IPC clients served simultaneously.
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
 
 /// SDDL granting:
 /// - Generic All (GA) to LocalSystem (SY) and Built-in Administrators (BA)
 /// - Generic Read + Write (GRGW) to Interactive local desktop users (IU)
 ///
-/// Combined with `PIPE_REJECT_REMOTE_CLIENTS`, remote SMB access is blocked by the kernel.
+/// Combined with `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+/// remote SMB access and unprivileged pipe squatting are blocked by the kernel.
 const PIPE_SDDL: PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Read a single newline-delimited UTF-8 frame capped at `max_bytes` so a malformed or
+/// hostile peer cannot cause unbounded memory allocation (OOM DoS).
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    if out.capacity() > 64 * 1024 {
+        out.shrink_to(64 * 1024);
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "IPC frame exceeds maximum allowed size",
+                ));
+            }
+            raw.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            break;
+        }
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            let len = chunk.len();
+            reader.consume(len);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IPC frame exceeds maximum allowed size",
+            ));
+        }
+        raw.extend_from_slice(chunk);
+        let len = chunk.len();
+        reader.consume(len);
+    }
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let text = std::str::from_utf8(&raw).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Invalid UTF-8 in IPC frame: {e}"),
+        )
+    })?;
+    out.push_str(text);
+    Ok(raw.len())
+}
+
 /// Create a hardened async Windows Named Pipe server instance with explicit DACL.
-fn create_hardened_pipe_instance(pipe_name: &str) -> std::io::Result<NamedPipeServer> {
+/// The first instance uses `FILE_FLAG_FIRST_PIPE_INSTANCE` so Windows guarantees we own
+/// the pipe's security descriptor and cannot attach to a squatted pipe.
+fn create_hardened_pipe_instance(
+    pipe_name: &str,
+    first_instance: bool,
+) -> std::io::Result<NamedPipeServer> {
     let wide_name = to_wide(pipe_name);
     unsafe {
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -47,9 +120,14 @@ fn create_hardened_pipe_instance(pipe_name: &str) -> std::io::Result<NamedPipeSe
             bInheritHandle: false.into(),
         };
 
+        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+        if first_instance {
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+
         let handle = CreateNamedPipeW(
             PCWSTR(wide_name.as_ptr()),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,
@@ -74,32 +152,83 @@ fn create_hardened_pipe_instance(pipe_name: &str) -> std::io::Result<NamedPipeSe
 pub struct IncomingClientCommand {
     pub request: ClientRequest,
     pub client_role: ClientRole,
-    pub reply_tx: Option<mpsc::UnboundedSender<ServerEvent>>,
+    pub reply_tx: Option<mpsc::Sender<ServerEvent>>,
 }
 
-/// Inspect the kernel-authenticated PID & token of a connected Named Pipe client.
-fn detect_pipe_client_role(pipe: &NamedPipeServer) -> ClientRole {
-    let raw = HANDLE(pipe.as_raw_handle());
-    let mut client_pid: u32 = 0;
-    let is_admin = unsafe { GetNamedPipeClientProcessId(raw, &mut client_pid).is_ok() }
-        && client_pid > 0
-        && crate::managed::is_pid_elevated_admin(client_pid);
-    if is_admin {
-        ClientRole::Admin
-    } else {
-        ClientRole::StandardUser
+struct RevertGuard;
+impl Drop for RevertGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+    }
+}
+
+/// Authenticate the connected Named Pipe client's kernel token via `ImpersonateNamedPipeClient`
+/// and `OpenThreadToken`. Must be called only AFTER the client has written at least one byte
+/// (otherwise `npfs.sys` returns `ERROR_CANNOT_IMPERSONATE`), and synchronously without `.await`.
+/// Eliminates PID-reuse TOCTOU present in `GetNamedPipeClientProcessId` and `OpenProcess`.
+fn detect_pipe_client_role_impersonated(raw_pipe_handle: HANDLE) -> ClientRole {
+    unsafe {
+        if ImpersonateNamedPipeClient(raw_pipe_handle).is_err() {
+            return ClientRole::StandardUser;
+        }
+        let _revert = RevertGuard;
+        let mut tok = HANDLE::default();
+        if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut tok).is_err() {
+            return ClientRole::StandardUser;
+        }
+        drop(_revert);
+        let is_admin = crate::managed::is_impersonation_token_elevated_admin(tok);
+        let _ = CloseHandle(tok);
+        if is_admin {
+            ClientRole::Admin
+        } else {
+            ClientRole::StandardUser
+        }
+    }
+}
+
+async fn recreate_pipe_with_backoff(
+    pipe_name: &str,
+    first_instance: bool,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<NamedPipeServer> {
+    let mut backoff_ms = 100u64;
+    loop {
+        match create_hardened_pipe_instance(pipe_name, first_instance) {
+            Ok(p) => return Some(p),
+            Err(e) => {
+                tracing::error!(
+                    pipe = %pipe_name,
+                    first_instance,
+                    error = %e,
+                    "Failed to create hardened Named Pipe instance; retrying"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return None;
+                        }
+                    }
+                }
+                backoff_ms = (backoff_ms * 2).min(2000);
+            }
+        }
     }
 }
 
 /// Run the multi-client async Named Pipe server until `shutdown_rx` signals `true`.
 pub async fn run_pipe_server(
     pipe_name: String,
-    cmd_tx: mpsc::UnboundedSender<IncomingClientCommand>,
+    cmd_tx: mpsc::Sender<IncomingClientCommand>,
     event_tx: broadcast::Sender<ServerEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let pipe_name = Arc::new(pipe_name);
-    let mut server = create_hardened_pipe_instance(&pipe_name)?;
+    let client_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+    let mut server = create_hardened_pipe_instance(&pipe_name, true)?;
     tracing::info!(pipe = %pipe_name, "Hardened Named Pipe IPC server listening");
 
     loop {
@@ -108,21 +237,32 @@ pub async fn run_pipe_server(
                 match res {
                     Ok(()) => {
                         let connected = server;
-                        let client_role = detect_pipe_client_role(&connected);
-                        // Immediately create the next instance so concurrent UI clients never see PIPE_NOT_FOUND.
-                        server = create_hardened_pipe_instance(&pipe_name)?;
+                        // Create the next server instance BEFORE spawning/dropping `connected` so
+                        // we never drop to 0 open instances and release ownership of the pipe name.
+                        server = match recreate_pipe_with_backoff(&pipe_name, false, &mut shutdown_rx).await {
+                            Some(next) => next,
+                            None => break,
+                        };
+                        let Ok(permit) = Arc::clone(&client_permits).try_acquire_owned() else {
+                            tracing::warn!("Rejecting IPC client: concurrent limit reached");
+                            drop(connected);
+                            continue;
+                        };
                         let cmd_tx = cmd_tx.clone();
                         let event_rx = event_tx.subscribe();
                         let shutdown_child = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            handle_client(connected, client_role, cmd_tx, event_rx, shutdown_child)
-                                .await;
+                            let _permit = permit;
+                            handle_client(connected, cmd_tx, event_rx, shutdown_child).await;
                         });
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "Named pipe connect error");
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        server = create_hardened_pipe_instance(&pipe_name)?;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        server = match recreate_pipe_with_backoff(&pipe_name, false, &mut shutdown_rx).await {
+                            Some(next) => next,
+                            None => break,
+                        };
                     }
                 }
             }
@@ -139,30 +279,44 @@ pub async fn run_pipe_server(
 
 async fn handle_client(
     pipe: NamedPipeServer,
-    client_role: ClientRole,
-    cmd_tx: mpsc::UnboundedSender<IncomingClientCommand>,
+    cmd_tx: mpsc::Sender<IncomingClientCommand>,
     mut broadcast_rx: broadcast::Receiver<ServerEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    // Raw handle stays valid for the entire lifetime of `read_half` + `write_half`.
+    let raw_handle_bits = pipe.as_raw_handle() as usize;
     let (read_half, mut write_half) = tokio::io::split(pipe);
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
-    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<ServerEvent>();
+    let (direct_tx, mut direct_rx) = mpsc::channel::<ServerEvent>(64);
+    let mut client_role: Option<ClientRole> = None;
+    let mut subscribed = false;
 
     loop {
-        line.clear();
         tokio::select! {
-            read_res = reader.read_line(&mut line) => {
+            read_res = read_bounded_line(&mut reader, &mut line, MAX_IPC_FRAME_BYTES) => {
                 match read_res {
                     Ok(0) => break, // EOF / client disconnected
                     Ok(_) => {
+                        let role = *client_role.get_or_insert_with(|| {
+                            detect_pipe_client_role_impersonated(HANDLE(raw_handle_bits as *mut c_void))
+                        });
                         match decode_frame::<ClientRequest>(&line) {
                             Ok(request) => {
-                                let _ = cmd_tx.send(IncomingClientCommand {
-                                    request,
-                                    client_role,
-                                    reply_tx: Some(direct_tx.clone()),
-                                });
+                                if matches!(request, ClientRequest::Subscribe) {
+                                    subscribed = true;
+                                }
+                                if cmd_tx
+                                    .send(IncomingClientCommand {
+                                        request,
+                                        client_role: role,
+                                        reply_tx: Some(direct_tx.clone()),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 let err_ev = ServerEvent::OperationResult {
@@ -175,7 +329,10 @@ async fn handle_client(
                             }
                         }
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Disconnecting IPC client due to read/frame error");
+                        break;
+                    }
                 }
             }
             Some(ev) = direct_rx.recv() => {
@@ -194,7 +351,17 @@ async fn handle_client(
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::debug!(missed, "IPC client lagged on broadcast; requesting state resync");
+                        if subscribed {
+                            let role = client_role.unwrap_or(ClientRole::StandardUser);
+                            let _ = cmd_tx.try_send(IncomingClientCommand {
+                                request: ClientRequest::Subscribe,
+                                client_role: role,
+                                reply_tx: Some(direct_tx.clone()),
+                            });
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -204,5 +371,30 @@ async fn handle_client(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn bounded_line_rejects_oversized_frame() {
+        let big = vec![b'a'; 2048];
+        let mut reader = BufReader::new(&big[..]);
+        let mut out = String::new();
+        let err = read_bounded_line(&mut reader, &mut out, 512)
+            .await
+            .expect_err("oversized frame must error");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let ok_bytes = b"{\"type\":\"subscribe\"}\n";
+        let mut reader2 = BufReader::new(&ok_bytes[..]);
+        let n = read_bounded_line(&mut reader2, &mut out, 512)
+            .await
+            .expect("valid frame");
+        assert_eq!(n, ok_bytes.len());
+        assert_eq!(out.trim(), "{\"type\":\"subscribe\"}");
     }
 }

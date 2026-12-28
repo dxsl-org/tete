@@ -7,7 +7,7 @@ use firewall_ipc::{
     AppTrafficRow, ConnectionSnapshot, Protocol, RuleAction, SecurityFindingKind, TrustLevel,
 };
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2, MIB_IF_ROW2,
     MIB_IF_TABLE2, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_CLOSED,
@@ -22,7 +22,8 @@ use windows::Win32::Networking::WinSock::{
     NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::etw::PidByteCounters;
@@ -76,6 +77,7 @@ pub struct RawSocket {
 struct CachedProcess {
     app_path: String,
     app_name: String,
+    create_time: u64,
     fetched_at: Instant,
 }
 
@@ -86,9 +88,12 @@ pub enum RdnsStatus {
     NoPtr,
 }
 
-/// Non-blocking reverse DNS cache using local OS `getnameinfo` on a bounded worker thread.
+type RdnsCacheMap = HashMap<IpAddr, (Option<String>, Instant)>;
+
+/// Non-blocking reverse DNS cache using a 4-thread OS `getnameinfo` pool with 30-min TTL
+/// (prevents single-thread head-of-line blocking on PTR-less IPs and avoids full cache wipes).
 pub struct ReverseDnsCache {
-    cache: Arc<Mutex<HashMap<IpAddr, Option<String>>>>,
+    cache: Arc<Mutex<RdnsCacheMap>>,
     inflight: Arc<Mutex<HashSet<IpAddr>>>,
     tx: std::sync::mpsc::SyncSender<IpAddr>,
 }
@@ -97,26 +102,43 @@ impl ReverseDnsCache {
     pub fn new() -> Self {
         let cache = Arc::new(Mutex::new(HashMap::new()));
         let inflight = Arc::new(Mutex::new(HashSet::new()));
-        let (tx, rx) = std::sync::mpsc::sync_channel::<IpAddr>(256);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<IpAddr>(512);
+        let rx = Arc::new(Mutex::new(rx));
 
-        let cache_bg = Arc::clone(&cache);
-        let inflight_bg = Arc::clone(&inflight);
-        let _ = std::thread::Builder::new()
-            .name("tete-rdns-worker".into())
-            .spawn(move || {
-                while let Ok(ip) = rx.recv() {
-                    let resolved = resolve_ip_hostname(ip);
-                    if let Ok(mut c) = cache_bg.lock() {
-                        if c.len() > 4096 {
-                            c.clear();
+        for worker_idx in 0..4 {
+            let cache_bg = Arc::clone(&cache);
+            let inflight_bg = Arc::clone(&inflight);
+            let rx_bg = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("tete-rdns-worker-{worker_idx}"))
+                .spawn(move || loop {
+                    let ip = {
+                        let Ok(guard) = rx_bg.lock() else {
+                            break;
+                        };
+                        match guard.recv() {
+                            Ok(ip) => ip,
+                            Err(_) => break,
                         }
-                        c.insert(ip, resolved);
+                    };
+                    let resolved = resolve_ip_hostname(ip);
+                    let now = Instant::now();
+                    if let Ok(mut c) = cache_bg.lock() {
+                        if c.len() >= 4096 {
+                            c.retain(|_, (_, ts)| {
+                                now.duration_since(*ts) < Duration::from_secs(1800)
+                            });
+                            if c.len() >= 4096 {
+                                c.clear();
+                            }
+                        }
+                        c.insert(ip, (resolved, now));
                     }
                     if let Ok(mut inf) = inflight_bg.lock() {
                         inf.remove(&ip);
                     }
-                }
-            });
+                });
+        }
 
         Self {
             cache,
@@ -137,11 +159,13 @@ impl ReverseDnsCache {
             return RdnsStatus::NoPtr;
         }
         if let Ok(c) = self.cache.lock() {
-            if let Some(found) = c.get(&ip) {
-                return match found {
-                    Some(h) => RdnsStatus::Resolved(h.clone()),
-                    None => RdnsStatus::NoPtr,
-                };
+            if let Some((found, ts)) = c.get(&ip) {
+                if ts.elapsed() < Duration::from_secs(1800) {
+                    return match found {
+                        Some(h) => RdnsStatus::Resolved(h.clone()),
+                        None => RdnsStatus::NoPtr,
+                    };
+                }
             }
         }
         if let Ok(mut inf) = self.inflight.lock() {
@@ -250,6 +274,11 @@ pub struct AppForensicMeta {
     pub tx_delta: u64,
     pub rx_bps: u64,
     pub tx_bps: u64,
+    /// All active PIDs belonging to this executable during the tick.
+    pub all_pids: Vec<u32>,
+    /// True when the executable's underlying Authenticode/Catalog signature is valid (preserved
+    /// even if heuristic findings elevate `trust_level` to `HighRisk`).
+    pub signature_is_signed: bool,
 }
 
 /// Cross-privilege Windows network monitor combining IP Helper API (`GetExtendedTcpTable`,
@@ -262,8 +291,8 @@ pub struct NetworkMonitor {
     lineage: ProcessLineageTable,
     deep_scanner: DeepProcessScanner,
     cpu_tracker: ProcessCpuTracker,
-    last_nic_totals: Option<(u64, u64, Instant)>,
-    session_app_totals: HashMap<String, (u64, u64)>,
+    last_nic_by_luid: HashMap<u64, (u64, u64)>,
+    session_app_totals: HashMap<String, (u64, u64, Instant)>,
     last_tick: Instant,
 }
 
@@ -276,38 +305,72 @@ impl NetworkMonitor {
             lineage: ProcessLineageTable::new(),
             deep_scanner: DeepProcessScanner::new(),
             cpu_tracker: ProcessCpuTracker::default(),
-            last_nic_totals: None,
+            last_nic_by_luid: HashMap::new(),
             session_app_totals: HashMap::new(),
             last_tick: Instant::now(),
         }
     }
 
-    /// Resolve `(app_path, app_name)` for a Windows PID with short-TTL caching.
-    pub fn resolve_process(&mut self, pid: u32) -> (String, String) {
+    /// Periodic housekeeping to evict stale PIDs and inactive session totals over multi-day uptime.
+    pub fn prune(&mut self) {
+        let now = Instant::now();
+        self.proc_cache
+            .retain(|_, v| now.duration_since(v.fetched_at) <= Duration::from_secs(60));
+        if self.proc_cache.len() > 4096 {
+            self.proc_cache.clear();
+        }
+        self.session_app_totals
+            .retain(|_, (_, _, last)| now.duration_since(*last) <= Duration::from_secs(86_400));
+        if self.session_app_totals.len() > 4096 {
+            self.session_app_totals.clear();
+        }
+        self.cpu_tracker.prune();
+    }
+
+    /// Resolve `(app_path, app_name, create_time)` for a Windows PID, validating `create_time`
+    /// to prevent PID-reuse misattribution and never caching transient `"PID:..."` failures.
+    fn resolve_process_with_ct(&mut self, pid: u32) -> (String, String, u64) {
         if pid == 0 {
-            return ("System Idle Process".into(), "System Idle".into());
+            return ("System Idle Process".into(), "System Idle".into(), 0);
         }
         if pid == 4 {
-            return ("System".into(), "System".into());
+            return ("System".into(), "System".into(), 0);
         }
         let now = Instant::now();
         if let Some(cached) = self.proc_cache.get(&pid) {
-            if now.duration_since(cached.fetched_at) < Duration::from_secs(10) {
-                return (cached.app_path.clone(), cached.app_name.clone());
+            if now.duration_since(cached.fetched_at) < Duration::from_secs(10)
+                && (cached.create_time == 0
+                    || query_process_create_time(pid) == Some(cached.create_time))
+            {
+                return (
+                    cached.app_path.clone(),
+                    cached.app_name.clone(),
+                    cached.create_time,
+                );
             }
         }
 
-        let (app_path, app_name) = query_process_image(pid)
-            .unwrap_or_else(|| (format!("PID:{pid}"), format!("Process #{pid}")));
-        self.proc_cache.insert(
-            pid,
-            CachedProcess {
-                app_path: app_path.clone(),
-                app_name: app_name.clone(),
-                fetched_at: now,
-            },
-        );
-        (app_path, app_name)
+        if let Some((app_path, app_name, create_time)) = query_process_image_and_ct(pid) {
+            self.proc_cache.insert(
+                pid,
+                CachedProcess {
+                    app_path: app_path.clone(),
+                    app_name: app_name.clone(),
+                    create_time,
+                    fetched_at: now,
+                },
+            );
+            (app_path, app_name, create_time)
+        } else {
+            // Do not cache transient failures (exited/PPL process) for 10s.
+            (format!("PID:{pid}"), format!("Process #{pid}"), 0)
+        }
+    }
+
+    /// Resolve `(app_path, app_name)` for a Windows PID with short-TTL caching.
+    pub fn resolve_process(&mut self, pid: u32) -> (String, String) {
+        let (path, name, _) = self.resolve_process_with_ct(pid);
+        (path, name)
     }
 
     /// Collect active TCP/UDP sockets, interface RX/TX rates, and per-app throughput.
@@ -323,7 +386,7 @@ impl NetworkMonitor {
         self.lineage.refresh_if_stale();
 
         let raw_sockets = collect_all_sockets();
-        let (nic_rx_delta, nic_tx_delta) = self.sample_nic_deltas(now);
+        let (nic_rx_delta, nic_tx_delta) = self.sample_nic_deltas();
 
         let mut pid_deltas: HashMap<u32, (u64, u64)> = HashMap::new();
         let mut total_rx_delta: u64 = 0;
@@ -371,13 +434,20 @@ impl NetworkMonitor {
         let total_rx_bps = (total_rx_delta as f64 / elapsed_secs) as u64;
         let total_tx_bps = (total_tx_delta as f64 / elapsed_secs) as u64;
 
-        // Count connections per PID so per-connection rates can be displayed cleanly.
-        let mut conns_per_pid: HashMap<u32, u64> = HashMap::new();
+        // Count active non-LISTEN, non-loopback sockets per PID so LISTEN/localhost sockets
+        // do not dilute active connection throughput rates.
+        let mut active_conns_per_pid: HashMap<u32, u64> = HashMap::new();
         for s in &raw_sockets {
-            *conns_per_pid.entry(s.pid).or_insert(0) += 1;
+            if s.state != "LISTEN"
+                && !s.remote_addr.is_unspecified()
+                && !s.remote_addr.is_loopback()
+            {
+                *active_conns_per_pid.entry(s.pid).or_insert(0) += 1;
+            }
         }
 
         struct AppAcc {
+            app_path: String,
             app_name: String,
             primary_pid: u32,
             active_connections: u32,
@@ -385,26 +455,42 @@ impl NetworkMonitor {
             rx_delta: u64,
             tx_delta: u64,
             pids_accounted: HashSet<u32>,
+            pid_ct_list: Vec<(u32, u64)>,
             remote_endpoints: Vec<(IpAddr, u16)>,
+            remote_endpoint_set: HashSet<(IpAddr, u16)>,
             unattributed_public_tcp: Vec<(IpAddr, u16)>,
             resolved_hostnames: Vec<String>,
             syn_sent_count: u32,
         }
 
         let mut by_app: HashMap<String, AppAcc> = HashMap::new();
+        let mut accounted_global_pids: HashSet<u32> = HashSet::new();
         let mut connections = Vec::with_capacity(raw_sockets.len());
 
         for sock in &raw_sockets {
-            let (app_path, app_name) = self.resolve_process(sock.pid);
+            let (app_path, app_name, create_time) = self.resolve_process_with_ct(sock.pid);
             let rdns_status = self.dns_cache.lookup_status(sock.remote_addr);
             let remote_hostname = match &rdns_status {
                 RdnsStatus::Resolved(h) => Some(h.clone()),
                 _ => None,
             };
-            let pid_count = conns_per_pid.get(&sock.pid).copied().unwrap_or(1).max(1);
-            let (pid_rx, pid_tx) = pid_deltas.get(&sock.pid).copied().unwrap_or((0, 0));
-            let conn_rx_bps = ((pid_rx / pid_count) as f64 / elapsed_secs) as u64;
-            let conn_tx_bps = ((pid_tx / pid_count) as f64 / elapsed_secs) as u64;
+            let is_active_remote = sock.state != "LISTEN"
+                && !sock.remote_addr.is_unspecified()
+                && !sock.remote_addr.is_loopback();
+            let (conn_rx_bps, conn_tx_bps) = if is_active_remote {
+                let pid_count = active_conns_per_pid
+                    .get(&sock.pid)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1) as f64;
+                let (pid_rx, pid_tx) = pid_deltas.get(&sock.pid).copied().unwrap_or((0, 0));
+                (
+                    (pid_rx as f64 / (pid_count * elapsed_secs)) as u64,
+                    (pid_tx as f64 / (pid_count * elapsed_secs)) as u64,
+                )
+            } else {
+                (0, 0)
+            };
 
             let remote_display = if sock.remote_addr.is_unspecified() {
                 "*".to_string()
@@ -414,7 +500,9 @@ impl NetworkMonitor {
                 format!("{}:{}", sock.remote_addr, sock.remote_port)
             };
 
-            let acc = by_app.entry(app_path.clone()).or_insert_with(|| AppAcc {
+            let app_key = app_path.to_lowercase();
+            let acc = by_app.entry(app_key).or_insert_with(|| AppAcc {
+                app_path: app_path.clone(),
                 app_name: app_name.clone(),
                 primary_pid: sock.pid,
                 active_connections: 0,
@@ -422,7 +510,9 @@ impl NetworkMonitor {
                 rx_delta: 0,
                 tx_delta: 0,
                 pids_accounted: HashSet::new(),
+                pid_ct_list: Vec::new(),
                 remote_endpoints: Vec::new(),
+                remote_endpoint_set: HashSet::new(),
                 unattributed_public_tcp: Vec::new(),
                 resolved_hostnames: Vec::new(),
                 syn_sent_count: 0,
@@ -432,14 +522,16 @@ impl NetworkMonitor {
                 acc.syn_sent_count = acc.syn_sent_count.saturating_add(1);
             }
             if !sock.remote_addr.is_unspecified() {
-                acc.remote_endpoints
-                    .push((sock.remote_addr, sock.remote_port));
+                let ep = (sock.remote_addr, sock.remote_port);
+                if acc.remote_endpoint_set.insert(ep) {
+                    acc.remote_endpoints.push(ep);
+                }
                 if matches!(sock.protocol, Protocol::TcpV4 | Protocol::TcpV6)
                     && sock.state != "LISTEN"
                     && matches!(rdns_status, RdnsStatus::NoPtr)
+                    && !acc.unattributed_public_tcp.contains(&ep)
                 {
-                    acc.unattributed_public_tcp
-                        .push((sock.remote_addr, sock.remote_port));
+                    acc.unattributed_public_tcp.push(ep);
                 }
             }
             if let Some(ref host) = remote_hostname {
@@ -453,6 +545,11 @@ impl NetworkMonitor {
                 acc.primary_remote = remote_display;
             }
             if acc.pids_accounted.insert(sock.pid) {
+                accounted_global_pids.insert(sock.pid);
+                if acc.pid_ct_list.len() < 16 {
+                    acc.pid_ct_list.push((sock.pid, create_time));
+                }
+                let (pid_rx, pid_tx) = pid_deltas.get(&sock.pid).copied().unwrap_or((0, 0));
                 acc.rx_delta = acc.rx_delta.saturating_add(pid_rx);
                 acc.tx_delta = acc.tx_delta.saturating_add(pid_tx);
             }
@@ -473,54 +570,129 @@ impl NetworkMonitor {
             });
         }
 
+        // Account for short-lived ETW traffic whose sockets closed before the 250ms IP Helper poll.
+        for (&pid, &(pid_rx, pid_tx)) in &pid_deltas {
+            if accounted_global_pids.contains(&pid) || (pid_rx == 0 && pid_tx == 0) {
+                continue;
+            }
+            let (raw_path, raw_name, create_time) = self.resolve_process_with_ct(pid);
+            let (app_path, app_name) = if raw_path.starts_with("PID:") {
+                ("<Exited Process>".to_string(), "Exited Process".to_string())
+            } else {
+                (raw_path, raw_name)
+            };
+            let app_key = app_path.to_lowercase();
+            let acc = by_app.entry(app_key).or_insert_with(|| AppAcc {
+                app_path: app_path.clone(),
+                app_name: app_name.clone(),
+                primary_pid: pid,
+                active_connections: 0,
+                primary_remote: "Short-lived / Closed".to_string(),
+                rx_delta: 0,
+                tx_delta: 0,
+                pids_accounted: HashSet::new(),
+                pid_ct_list: Vec::new(),
+                remote_endpoints: Vec::new(),
+                remote_endpoint_set: HashSet::new(),
+                unattributed_public_tcp: Vec::new(),
+                resolved_hostnames: Vec::new(),
+                syn_sent_count: 0,
+            });
+            if acc.pids_accounted.insert(pid) {
+                if acc.pid_ct_list.len() < 16 {
+                    acc.pid_ct_list.push((pid, create_time));
+                }
+                acc.rx_delta = acc.rx_delta.saturating_add(pid_rx);
+                acc.tx_delta = acc.tx_delta.saturating_add(pid_tx);
+            }
+        }
+
         let mut active_apps = Vec::with_capacity(by_app.len());
         let mut app_byte_deltas = Vec::with_capacity(by_app.len());
         let mut app_forensics = Vec::with_capacity(by_app.len());
 
-        for (app_path, acc) in by_app {
-            let totals = self
-                .session_app_totals
-                .entry(app_path.clone())
-                .or_insert((0, 0));
-            totals.0 = totals.0.saturating_add(acc.rx_delta);
-            totals.1 = totals.1.saturating_add(acc.tx_delta);
+        for (app_key, acc) in by_app {
+            let app_path = acc.app_path;
+            let is_ephemeral_pid = app_path.starts_with("PID:");
+            let (session_rx, session_tx) = if is_ephemeral_pid {
+                (acc.rx_delta, acc.tx_delta)
+            } else {
+                let totals = self
+                    .session_app_totals
+                    .entry(app_key.clone())
+                    .or_insert((0, 0, now));
+                totals.0 = totals.0.saturating_add(acc.rx_delta);
+                totals.1 = totals.1.saturating_add(acc.tx_delta);
+                totals.2 = now;
+                (totals.0, totals.1)
+            };
 
             let rx_bps = (acc.rx_delta as f64 / elapsed_secs) as u64;
             let tx_bps = (acc.tx_delta as f64 / elapsed_secs) as u64;
-            let rule_action = app_rules.get(&app_path.to_lowercase()).copied();
+            let rule_action = app_rules.get(&app_key).copied();
             let sig = self.trust_cache.lookup(&app_path);
             let mut risk = evaluate_app_risk(&app_path, &acc.app_name, &sig, &acc.remote_endpoints);
 
             let is_signed = matches!(sig, SignatureStatus::Signed { .. });
-            let deep = self.deep_scanner.lookup_or_schedule(
-                acc.primary_pid,
-                &app_path,
-                &acc.app_name,
-                is_signed,
-            );
-            let parent_name = self.lineage.parent_name_of(acc.primary_pid);
             let has_external = acc
                 .remote_endpoints
                 .iter()
                 .any(|(ip, _)| !ip.is_unspecified() && !ip.is_loopback());
-            let suspicious_lineage = detect_suspicious_lineage(
-                &acc.app_name,
-                &app_path,
-                parent_name.as_deref(),
-                has_external,
-            );
+
+            // Inspect EVERY active PID of this executable (not just `primary_pid`) so multi-instance
+            // processes like powershell.exe / svchost.exe / cmd.exe cannot hide malicious instances.
+            let mut sha256: Option<String> = None;
+            let mut dll_sideload: Option<String> = None;
+            let mut unbacked_rwx: Option<String> = None;
+            let mut suspicious_cmdline: Option<String> = None;
+            let mut parent_name: Option<String> = None;
+            let mut suspicious_lineage: Option<String> = None;
+            let mut max_cpu_percent: f32 = 0.0;
+            let mut max_cpu_streak: u8 = 0;
+
+            for &(pid, create_time) in &acc.pid_ct_list {
+                if let Some(d) = self.deep_scanner.lookup_or_schedule(
+                    pid,
+                    create_time,
+                    &app_path,
+                    &acc.app_name,
+                    is_signed,
+                ) {
+                    if sha256.is_none() {
+                        sha256 = d.sha256;
+                    }
+                    if dll_sideload.is_none() {
+                        dll_sideload = d.dll_sideload;
+                    }
+                    if unbacked_rwx.is_none() {
+                        unbacked_rwx = d.unbacked_rwx;
+                    }
+                    if suspicious_cmdline.is_none() {
+                        suspicious_cmdline = d.suspicious_cmdline;
+                    }
+                }
+                let p_name = self.lineage.parent_name_of(pid);
+                if parent_name.is_none() {
+                    parent_name = p_name.clone();
+                }
+                if suspicious_lineage.is_none() {
+                    suspicious_lineage = detect_suspicious_lineage(
+                        &acc.app_name,
+                        &app_path,
+                        p_name.as_deref(),
+                        has_external,
+                    );
+                }
+                let (cpu_pct, streak) = self.cpu_tracker.sample_cpu(pid);
+                if cpu_pct > max_cpu_percent {
+                    max_cpu_percent = cpu_pct;
+                }
+                if streak > max_cpu_streak {
+                    max_cpu_streak = streak;
+                }
+            }
 
             let mut active_findings = Vec::new();
-            let (sha256, dll_sideload, unbacked_rwx, suspicious_cmdline) = match deep {
-                Some(d) => (
-                    d.sha256,
-                    d.dll_sideload,
-                    d.unbacked_rwx,
-                    d.suspicious_cmdline,
-                ),
-                None => (None, None, None, None),
-            };
-            let (cpu_percent, high_cpu_streak) = self.cpu_tracker.sample_cpu(acc.primary_pid);
             if let Some(ref reason) = suspicious_lineage {
                 active_findings.push(SecurityFindingKind::SuspiciousLineage);
                 risk.risk_score = risk.risk_score.saturating_add(70).min(100);
@@ -548,7 +720,9 @@ impl NetworkMonitor {
 
             let sha256_prefix = sha256.as_ref().map(|h| h.chars().take(16).collect());
 
-            if acc.rx_delta > 0 || acc.tx_delta > 0 || acc.active_connections > 0 {
+            if !is_ephemeral_pid
+                && (acc.rx_delta > 0 || acc.tx_delta > 0 || acc.active_connections > 0)
+            {
                 app_byte_deltas.push((
                     app_path.clone(),
                     acc.app_name.clone(),
@@ -558,6 +732,7 @@ impl NetworkMonitor {
                 ));
             }
 
+            let all_pids: Vec<u32> = acc.pids_accounted.into_iter().collect();
             app_forensics.push(AppForensicMeta {
                 app_path: app_path.clone(),
                 app_name: acc.app_name.clone(),
@@ -570,8 +745,8 @@ impl NetworkMonitor {
                 unbacked_rwx,
                 suspicious_lineage,
                 suspicious_cmdline,
-                cpu_percent,
-                high_cpu_streak,
+                cpu_percent: max_cpu_percent,
+                high_cpu_streak: max_cpu_streak,
                 remote_endpoints: acc.remote_endpoints,
                 unattributed_public_tcp: acc.unattributed_public_tcp,
                 resolved_hostnames: acc.resolved_hostnames,
@@ -580,6 +755,8 @@ impl NetworkMonitor {
                 tx_delta: acc.tx_delta,
                 rx_bps,
                 tx_bps,
+                all_pids,
+                signature_is_signed: is_signed,
             });
 
             active_apps.push(AppTrafficRow {
@@ -593,8 +770,8 @@ impl NetworkMonitor {
                 },
                 rx_bps,
                 tx_bps,
-                session_rx_bytes: totals.0,
-                session_tx_bytes: totals.1,
+                session_rx_bytes: session_rx,
+                session_tx_bytes: session_tx,
                 rule_action,
                 last_seen_unix: now_unix,
                 trust_level: risk.trust_level,
@@ -626,19 +803,22 @@ impl NetworkMonitor {
         }
     }
 
-    fn sample_nic_deltas(&mut self, now: Instant) -> (u64, u64) {
-        let Some((in_octets, out_octets)) = read_nic_octets() else {
+    /// Compute NIC RX/TX deltas per `InterfaceLuid` so hot-plugging/reconnecting an adapter
+    /// with prior boot octets never injects a multi-gigabyte phantom traffic spike.
+    fn sample_nic_deltas(&mut self) -> (u64, u64) {
+        let Some(cur) = read_nic_octets_by_luid() else {
             return (0, 0);
         };
-        let deltas = match self.last_nic_totals {
-            Some((prev_in, prev_out, _)) => (
-                in_octets.saturating_sub(prev_in),
-                out_octets.saturating_sub(prev_out),
-            ),
-            None => (0, 0),
-        };
-        self.last_nic_totals = Some((in_octets, out_octets, now));
-        deltas
+        let mut rx_sum = 0u64;
+        let mut tx_sum = 0u64;
+        for (&luid, &(in_oct, out_oct)) in &cur {
+            if let Some(&(prev_in, prev_out)) = self.last_nic_by_luid.get(&luid) {
+                rx_sum = rx_sum.saturating_add(in_oct.saturating_sub(prev_in));
+                tx_sum = tx_sum.saturating_add(out_oct.saturating_sub(prev_out));
+            }
+        }
+        self.last_nic_by_luid = cur;
+        (rx_sum, tx_sum)
     }
 }
 
@@ -648,8 +828,21 @@ impl Default for NetworkMonitor {
     }
 }
 
-/// Resolve `.exe` path for a PID using `OpenProcess` + `QueryFullProcessImageNameW`.
-pub fn query_process_image(pid: u32) -> Option<(String, String)> {
+fn query_process_create_time(pid: u32) -> Option<u64> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        ok.then_some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    }
+}
+
+/// Resolve `.exe` path, filename, and creation `FILETIME` for a PID.
+fn query_process_image_and_ct(pid: u32) -> Option<(String, String, u64)> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = vec![0u16; 1024];
@@ -660,6 +853,16 @@ pub fn query_process_image(pid: u32) -> Option<(String, String)> {
             PWSTR(buf.as_mut_ptr()),
             &mut len,
         );
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ct =
+            if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+                ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64)
+            } else {
+                0
+            };
         let _ = CloseHandle(handle);
         if ok.is_err() || len == 0 {
             return None;
@@ -670,12 +873,19 @@ pub fn query_process_image(pid: u32) -> Option<(String, String)> {
             .and_then(|n| n.to_str())
             .unwrap_or(&path)
             .to_string();
-        Some((path, name))
+        Some((path, name, ct))
     }
 }
 
-/// Read aggregate hardware NIC RX/TX octets via `GetIfTable2`.
-pub fn read_nic_octets() -> Option<(u64, u64)> {
+/// Resolve `.exe` path for a PID using `OpenProcess` + `QueryFullProcessImageNameW`.
+pub fn query_process_image(pid: u32) -> Option<(String, String)> {
+    query_process_image_and_ct(pid).map(|(p, n, _)| (p, n))
+}
+
+/// Read per-interface RX/TX octets keyed by `InterfaceLuid.Value` via `GetIfTable2`.
+/// Falls back to non-loopback `IfOperStatusUp` NDIS interfaces if no `HardwareInterface` NIC
+/// is present (e.g. certain virtualized adapters).
+pub fn read_nic_octets_by_luid() -> Option<HashMap<u64, (u64, u64)>> {
     unsafe {
         let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         let rc = GetIfTable2(&mut table_ptr);
@@ -685,23 +895,39 @@ pub fn read_nic_octets() -> Option<(u64, u64)> {
         let num = (*table_ptr).NumEntries as usize;
         let rows: &[MIB_IF_ROW2] = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), num);
 
-        let mut total_in: u64 = 0;
-        let mut total_out: u64 = 0;
+        let mut hw_map = HashMap::new();
+        let mut fallback_map = HashMap::new();
         for row in rows {
-            // Skip software loopback (24) and non-operational or filter interfaces.
             if row.OperStatus != IfOperStatusUp || row.Type == 24 {
                 continue;
             }
-            // HardwareInterface bit (bit 0) avoids double-counting NDIS filter miniports.
+            let luid = row.InterfaceLuid.Value;
             let is_hw = (row.InterfaceAndOperStatusFlags._bitfield & 0x01) != 0;
             if is_hw {
-                total_in = total_in.saturating_add(row.InOctets);
-                total_out = total_out.saturating_add(row.OutOctets);
+                hw_map.insert(luid, (row.InOctets, row.OutOctets));
+            } else if row.InOctets > 0 || row.OutOctets > 0 {
+                fallback_map.insert(luid, (row.InOctets, row.OutOctets));
             }
         }
         FreeMibTable(table_ptr as *const _);
-        Some((total_in, total_out))
+        Some(if !hw_map.is_empty() {
+            hw_map
+        } else {
+            fallback_map
+        })
     }
+}
+
+/// Read aggregate hardware NIC RX/TX octets via `GetIfTable2`.
+pub fn read_nic_octets() -> Option<(u64, u64)> {
+    let map = read_nic_octets_by_luid()?;
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    for (i, o) in map.values() {
+        total_in = total_in.saturating_add(*i);
+        total_out = total_out.saturating_add(*o);
+    }
+    Some((total_in, total_out))
 }
 
 /// Enumerate all active TCPv4, TCPv6, UDPv4, and UDPv6 sockets with owning PIDs via IP Helper API.
@@ -717,42 +943,43 @@ pub fn collect_all_sockets() -> Vec<RawSocket> {
 fn collect_tcp4(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size: u32 = 0;
-        let rc = GetExtendedTcpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if rc != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        size = buf.len() as u32;
-        if GetExtendedTcpTable(
-            Some(buf.as_mut_ptr() as *mut _),
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        ) != NO_ERROR.0
-        {
-            return;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        for row in rows {
-            out.push(RawSocket {
-                protocol: Protocol::TcpV4,
-                local_addr: IpAddr::V4(iphelper_u32_to_ipv4(row.dwLocalAddr)),
-                local_port: iphelper_u32_to_port(row.dwLocalPort),
-                remote_addr: IpAddr::V4(iphelper_u32_to_ipv4(row.dwRemoteAddr)),
-                remote_port: iphelper_u32_to_port(row.dwRemotePort),
-                state: tcp_state_label(row.dwState),
-                pid: row.dwOwningPid,
-            });
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let rc = GetExtendedTcpTable(
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(buf.as_mut_ptr() as *mut _)
+                },
+                &mut size,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc == NO_ERROR.0 && !buf.is_empty() {
+                let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                let rows =
+                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                for row in rows {
+                    out.push(RawSocket {
+                        protocol: Protocol::TcpV4,
+                        local_addr: IpAddr::V4(iphelper_u32_to_ipv4(row.dwLocalAddr)),
+                        local_port: iphelper_u32_to_port(row.dwLocalPort),
+                        remote_addr: IpAddr::V4(iphelper_u32_to_ipv4(row.dwRemoteAddr)),
+                        remote_port: iphelper_u32_to_port(row.dwRemotePort),
+                        state: tcp_state_label(row.dwState),
+                        pid: row.dwOwningPid,
+                    });
+                }
+                return;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 {
+                buf.resize(size as usize + 2048, 0);
+                size = buf.len() as u32;
+            } else {
+                return;
+            }
         }
     }
 }
@@ -760,42 +987,43 @@ fn collect_tcp4(out: &mut Vec<RawSocket>) {
 fn collect_tcp6(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size: u32 = 0;
-        let rc = GetExtendedTcpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if rc != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        size = buf.len() as u32;
-        if GetExtendedTcpTable(
-            Some(buf.as_mut_ptr() as *mut _),
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        ) != NO_ERROR.0
-        {
-            return;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        for row in rows {
-            out.push(RawSocket {
-                protocol: Protocol::TcpV6,
-                local_addr: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
-                local_port: iphelper_u32_to_port(row.dwLocalPort),
-                remote_addr: IpAddr::V6(Ipv6Addr::from(row.ucRemoteAddr)),
-                remote_port: iphelper_u32_to_port(row.dwRemotePort),
-                state: tcp_state_label(row.dwState),
-                pid: row.dwOwningPid,
-            });
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let rc = GetExtendedTcpTable(
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(buf.as_mut_ptr() as *mut _)
+                },
+                &mut size,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc == NO_ERROR.0 && !buf.is_empty() {
+                let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                let rows =
+                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                for row in rows {
+                    out.push(RawSocket {
+                        protocol: Protocol::TcpV6,
+                        local_addr: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
+                        local_port: iphelper_u32_to_port(row.dwLocalPort),
+                        remote_addr: IpAddr::V6(Ipv6Addr::from(row.ucRemoteAddr)),
+                        remote_port: iphelper_u32_to_port(row.dwRemotePort),
+                        state: tcp_state_label(row.dwState),
+                        pid: row.dwOwningPid,
+                    });
+                }
+                return;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 {
+                buf.resize(size as usize + 2048, 0);
+                size = buf.len() as u32;
+            } else {
+                return;
+            }
         }
     }
 }
@@ -803,42 +1031,43 @@ fn collect_tcp6(out: &mut Vec<RawSocket>) {
 fn collect_udp4(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size: u32 = 0;
-        let rc = GetExtendedUdpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if rc != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        size = buf.len() as u32;
-        if GetExtendedUdpTable(
-            Some(buf.as_mut_ptr() as *mut _),
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        ) != NO_ERROR.0
-        {
-            return;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        for row in rows {
-            out.push(RawSocket {
-                protocol: Protocol::UdpV4,
-                local_addr: IpAddr::V4(iphelper_u32_to_ipv4(row.dwLocalAddr)),
-                local_port: iphelper_u32_to_port(row.dwLocalPort),
-                remote_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                remote_port: 0,
-                state: "UDP",
-                pid: row.dwOwningPid,
-            });
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let rc = GetExtendedUdpTable(
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(buf.as_mut_ptr() as *mut _)
+                },
+                &mut size,
+                false,
+                AF_INET.0 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if rc == NO_ERROR.0 && !buf.is_empty() {
+                let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
+                let rows =
+                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                for row in rows {
+                    out.push(RawSocket {
+                        protocol: Protocol::UdpV4,
+                        local_addr: IpAddr::V4(iphelper_u32_to_ipv4(row.dwLocalAddr)),
+                        local_port: iphelper_u32_to_port(row.dwLocalPort),
+                        remote_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                        remote_port: 0,
+                        state: "UDP",
+                        pid: row.dwOwningPid,
+                    });
+                }
+                return;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 {
+                buf.resize(size as usize + 2048, 0);
+                size = buf.len() as u32;
+            } else {
+                return;
+            }
         }
     }
 }
@@ -846,57 +1075,58 @@ fn collect_udp4(out: &mut Vec<RawSocket>) {
 fn collect_udp6(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size: u32 = 0;
-        let rc = GetExtendedUdpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if rc != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        size = buf.len() as u32;
-        if GetExtendedUdpTable(
-            Some(buf.as_mut_ptr() as *mut _),
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        ) != NO_ERROR.0
-        {
-            return;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        for row in rows {
-            out.push(RawSocket {
-                protocol: Protocol::UdpV6,
-                local_addr: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
-                local_port: iphelper_u32_to_port(row.dwLocalPort),
-                remote_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                remote_port: 0,
-                state: "UDP6",
-                pid: row.dwOwningPid,
-            });
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let rc = GetExtendedUdpTable(
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(buf.as_mut_ptr() as *mut _)
+                },
+                &mut size,
+                false,
+                AF_INET6.0 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if rc == NO_ERROR.0 && !buf.is_empty() {
+                let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
+                let rows =
+                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                for row in rows {
+                    out.push(RawSocket {
+                        protocol: Protocol::UdpV6,
+                        local_addr: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
+                        local_port: iphelper_u32_to_port(row.dwLocalPort),
+                        remote_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                        remote_port: 0,
+                        state: "UDP6",
+                        pid: row.dwOwningPid,
+                    });
+                }
+                return;
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 {
+                buf.resize(size as usize + 2048, 0);
+                size = buf.len() as u32;
+            } else {
+                return;
+            }
         }
     }
 }
 
-/// Resolve a domain name to local IPv4/IPv6 addresses using the OS resolver.
+/// Resolve a domain name to local IPv4/IPv6 addresses using the OS resolver with a 3s timeout.
 pub async fn resolve_domain_ips(domain: &str) -> Vec<IpAddr> {
-    let target = format!("{}:443", domain.trim());
-    match tokio::net::lookup_host(target).await {
-        Ok(addrs) => {
+    let target = format!("{}:443", domain.trim().trim_start_matches("*."));
+    match tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(target)).await {
+        Ok(Ok(addrs)) => {
             let mut uniq: Vec<IpAddr> = addrs.map(|sa: SocketAddr| sa.ip()).collect();
             uniq.sort();
             uniq.dedup();
             uniq
         }
-        Err(_) => Vec::new(),
+        _ => Vec::new(),
     }
 }
 

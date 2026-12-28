@@ -59,12 +59,108 @@ pub enum UiAction {
 /// Last history query: (window, total rx, total tx, app count).
 pub type HistoryMeta = (HistoryWindow, u64, u64, usize);
 
+/// Stable 5-tuple identity for a connection row so selection survives 500ms table rebuilds.
+type ConnKey = (String, String, u16, String, u16);
+
+fn conn_key(c: &ConnectionSnapshot) -> ConnKey {
+    (
+        c.protocol.as_str().to_string(),
+        c.local_addr.clone(),
+        c.local_port,
+        c.remote_addr.clone(),
+        c.remote_port,
+    )
+}
+
+fn is_valid_app_rule_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower == "system"
+        || lower == "system idle process"
+        || lower == "lan / arp"
+        || lower == "<exited process>"
+        || lower.starts_with("pid:")
+    {
+        return false;
+    }
+    trimmed.contains('\\') || trimmed.contains('/') || lower.ends_with(".exe")
+}
+
+/// Extract an IP address from a finding target string (e.g. `"198.51.100.77"`,
+/// `"198.51.100.77:445"`, `"[2001:db8::1]:445"`, `"fe80::1%12"`, `"198.51.100.77 -> 445"`).
+fn extract_ip_from_target(target: &str) -> Option<std::net::IpAddr> {
+    let first = target
+        .split("->")
+        .next()
+        .unwrap_or(target)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if first.is_empty() {
+        return None;
+    }
+    // Strip CIDR suffix if present.
+    let no_cidr = first.split('/').next().unwrap_or(first);
+    // Handle bracketed IPv6 `[::1]:port` or `[fe80::1%12]:443`.
+    if let Some(rest) = no_cidr.strip_prefix('[') {
+        if let Some((inside, _)) = rest.split_once(']') {
+            let no_zone = inside.split('%').next().unwrap_or(inside);
+            return no_zone.parse::<std::net::IpAddr>().ok();
+        }
+    }
+    // Direct IPv4 or IPv6 (optionally with `%zone`).
+    let no_zone = no_cidr.split('%').next().unwrap_or(no_cidr);
+    if let Ok(ip) = no_zone.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    // IPv4:port
+    if let Some((host, _port)) = no_cidr.rsplit_once(':') {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+fn is_valid_domain_rule(domain: &str) -> bool {
+    let clean = domain.trim().trim_end_matches('.');
+    if clean.len() < 4 || clean.len() > 253 || !clean.contains('.') {
+        return false;
+    }
+    if clean.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    clean.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 /// Reactive state container for the entire Tete UI.
 #[derive(Clone)]
 pub struct UiState {
     pub lang: Signal<Lang>,
     pub lang_dropdown: Signal<String>,
     _lang_sub: Rc<RefCell<Option<SubscriptionHandle>>>,
+    _tab_sub: Rc<RefCell<Option<SubscriptionHandle>>>,
+    _conn_sel_sub: Rc<RefCell<Option<SubscriptionHandle>>>,
+
+    /// True while the desktop window is visible and not minimized (defaults `true` for headless tests).
+    ui_visible: Rc<Cell<bool>>,
+    apps_dirty: Rc<Cell<bool>>,
+    conns_dirty: Rc<Cell<bool>>,
+    procs_dirty: Rc<Cell<bool>>,
+    rebuilding_conns: Rc<Cell<bool>>,
+    selected_conn_key: Rc<RefCell<Option<ConnKey>>>,
 
     pub active_tab: Signal<i32>,
     pub service_mode: Signal<ServiceMode>,
@@ -157,6 +253,7 @@ pub struct UiState {
     pub proc_risky_only: Signal<bool>,
     pub proc_hogs_only: Signal<bool>,
     pub proc_sort: Signal<ProcSortCol>,
+    pub proc_sort_asc: Signal<bool>,
 
     pub raw_autoruns: Rc<RefCell<Vec<AutorunEntry>>>,
     pub autoruns_model: Signal<ModelRc<AutorunEntry>>,
@@ -177,6 +274,8 @@ impl UiState {
         let lang = Signal::new(initial_lang);
         let lang_dropdown = Signal::new(initial_lang.display_name().to_string());
         let lang_sub_slot = Rc::new(RefCell::new(None));
+        let tab_sub_slot = Rc::new(RefCell::new(None));
+        let conn_sel_sub_slot = Rc::new(RefCell::new(None));
         // Tests and the admin console never show the first-run card; `main` calls
         // `set_setup_context` for the real window.
         let is_installed = Signal::new(true);
@@ -186,6 +285,15 @@ impl UiState {
             lang: lang.clone(),
             lang_dropdown: lang_dropdown.clone(),
             _lang_sub: Rc::clone(&lang_sub_slot),
+            _tab_sub: Rc::clone(&tab_sub_slot),
+            _conn_sel_sub: Rc::clone(&conn_sel_sub_slot),
+
+            ui_visible: Rc::new(Cell::new(true)),
+            apps_dirty: Rc::new(Cell::new(false)),
+            conns_dirty: Rc::new(Cell::new(false)),
+            procs_dirty: Rc::new(Cell::new(false)),
+            rebuilding_conns: Rc::new(Cell::new(false)),
+            selected_conn_key: Rc::new(RefCell::new(None)),
 
             active_tab: Signal::new(0),
             service_mode: Signal::new(ServiceMode::UnprivilegedFallback),
@@ -279,6 +387,7 @@ impl UiState {
             proc_risky_only: Signal::new(false),
             proc_hogs_only: Signal::new(false),
             proc_sort: Signal::new(ProcSortCol::Cpu),
+            proc_sort_asc: Signal::new(false),
 
             raw_autoruns: Rc::new(RefCell::new(Vec::new())),
             autoruns_model: Signal::new(ModelRc::new(VecModel::default())),
@@ -303,7 +412,53 @@ impl UiState {
         });
         *lang_sub_slot.borrow_mut() = Some(handle);
 
+        // Flush deferred models when switching into Live Monitor (0) or Processes (4).
+        let st_tab = state.clone();
+        let tab_handle = state.active_tab.subscribe(move || {
+            let tab = *st_tab.active_tab.get();
+            if tab == 4 && st_tab.procs_dirty.replace(false) {
+                st_tab.rebuild_process_view();
+            } else if tab == 0
+                && (st_tab.apps_dirty.replace(false) || st_tab.conns_dirty.replace(false))
+            {
+                st_tab.refresh_active_summary();
+                st_tab.rebuild_filtered_views();
+            }
+        });
+        *tab_sub_slot.borrow_mut() = Some(tab_handle);
+
+        // Track selected connection 5-tuple across 500ms table rebuilds.
+        let st_conn = state.clone();
+        let conn_handle = state.selected_conn_row.subscribe(move || {
+            if st_conn.rebuilding_conns.get() {
+                return;
+            }
+            let idx = *st_conn.selected_conn_row.get();
+            if idx < 0 {
+                *st_conn.selected_conn_key.borrow_mut() = None;
+                return;
+            }
+            let model = st_conn.connections_model.get();
+            *st_conn.selected_conn_key.borrow_mut() = model.get(idx as usize).map(|c| conn_key(&c));
+        });
+        *conn_sel_sub_slot.borrow_mut() = Some(conn_handle);
+
         state
+    }
+
+    /// Notify UI state whether the window is actively visible (not hidden in tray or minimized).
+    /// While hidden, expensive model rebuilds are deferred until the window becomes visible again.
+    pub fn set_ui_visible(&self, visible: bool) {
+        let was = self.ui_visible.replace(visible);
+        if visible && !was {
+            if self.apps_dirty.replace(false) || self.conns_dirty.replace(false) {
+                self.refresh_active_summary();
+                self.rebuild_filtered_views();
+            }
+            if *self.active_tab.get() == 4 && self.procs_dirty.replace(false) {
+                self.rebuild_process_view();
+            }
+        }
     }
 
     pub fn current_lang(&self) -> Lang {
@@ -471,14 +626,21 @@ impl UiState {
                 self.ring
                     .borrow_mut()
                     .set_target(total_rx_bps, total_tx_bps);
-                self.total_rx_text
-                    .set(format!("↓ {}", format_rate(total_rx_bps)));
-                self.total_tx_text
-                    .set(format!("↑ {}", format_rate(total_tx_bps)));
                 *self.raw_apps.borrow_mut() = active_apps;
                 *self.raw_connections.borrow_mut() = connections;
-                self.refresh_active_summary();
-                self.rebuild_filtered_views();
+                if self.ui_visible.get() {
+                    self.total_rx_text
+                        .set(format!("↓ {}", format_rate(total_rx_bps)));
+                    self.total_tx_text
+                        .set(format!("↑ {}", format_rate(total_tx_bps)));
+                    self.apps_dirty.set(false);
+                    self.conns_dirty.set(false);
+                    self.refresh_active_summary();
+                    self.rebuild_filtered_views();
+                } else {
+                    self.apps_dirty.set(true);
+                    self.conns_dirty.set(true);
+                }
             }
             ServerEvent::RulesUpdated { rules } => {
                 self.rules_model.set(ModelRc::new(VecModel::from(rules)));
@@ -555,7 +717,12 @@ impl UiState {
             ServerEvent::ProcessTick { system, processes } => {
                 self.system_resources.set(system);
                 *self.raw_processes.borrow_mut() = processes;
-                self.rebuild_process_view();
+                if self.ui_visible.get() && *self.active_tab.get() == 4 {
+                    self.procs_dirty.set(false);
+                    self.rebuild_process_view();
+                } else {
+                    self.procs_dirty.set(true);
+                }
             }
             ServerEvent::AutorunsReport { entries } => {
                 *self.raw_autoruns.borrow_mut() = entries;
@@ -718,8 +885,28 @@ impl UiState {
             })
             .cloned()
             .collect();
+
+        // Re-locate previously selected connection by its 5-tuple so 500ms updates
+        // never silently shift selection onto a neighboring row.
+        self.rebuilding_conns.set(true);
+        let prev_key = self.selected_conn_key.borrow().clone();
+        let new_idx = match prev_key {
+            Some(ref key) => filtered
+                .iter()
+                .position(|c| conn_key(c) == *key)
+                .map(|i| i as i32)
+                .unwrap_or(-1),
+            None => -1,
+        };
+        if new_idx < 0 {
+            *self.selected_conn_key.borrow_mut() = None;
+        }
         self.connections_model
             .set(ModelRc::new(VecModel::from(filtered)));
+        if *self.selected_conn_row.get() != new_idx {
+            self.selected_conn_row.set(new_idx);
+        }
+        self.rebuilding_conns.set(false);
     }
 
     pub fn send_protection_settings(&self) {
@@ -736,17 +923,22 @@ impl UiState {
     }
 
     pub fn set_proc_sort(&self, col: ProcSortCol) {
-        self.proc_sort.set(col);
+        if *self.proc_sort.get() == col {
+            self.proc_sort_asc.update(|a| *a = !*a);
+        } else {
+            self.proc_sort.set(col);
+            self.proc_sort_asc.set(matches!(col, ProcSortCol::Name));
+        }
         self.rebuild_process_view();
     }
 
-    /// Filter + sort the process inventory into `processes_model` (always descending,
-    /// except by name).
+    /// Filter + sort the process inventory into `processes_model`.
     pub fn rebuild_process_view(&self) {
         let q = self.proc_search.get().trim().to_lowercase();
         let risky_only = *self.proc_risky_only.get();
         let hogs_only = *self.proc_hogs_only.get();
         let col = *self.proc_sort.get();
+        let asc = *self.proc_sort_asc.get();
         let all = self.raw_processes.borrow();
         let risky = all
             .iter()
@@ -777,17 +969,24 @@ impl UiState {
             .cloned()
             .collect();
         drop(all);
-        rows.sort_by(|a, b| match col {
-            ProcSortCol::Cpu => b.cpu_percent.total_cmp(&a.cpu_percent),
-            ProcSortCol::Memory => b.private_bytes.cmp(&a.private_bytes),
-            ProcSortCol::DiskIo => {
-                (b.io_read_bps + b.io_write_bps).cmp(&(a.io_read_bps + a.io_write_bps))
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                ProcSortCol::Cpu => a.cpu_percent.total_cmp(&b.cpu_percent),
+                ProcSortCol::Memory => a.private_bytes.cmp(&b.private_bytes),
+                ProcSortCol::DiskIo => {
+                    (a.io_read_bps + a.io_write_bps).cmp(&(b.io_read_bps + b.io_write_bps))
+                }
+                ProcSortCol::Risk => a
+                    .risk_score
+                    .cmp(&b.risk_score)
+                    .then_with(|| a.cpu_percent.total_cmp(&b.cpu_percent)),
+                ProcSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            };
+            if asc {
+                ord
+            } else {
+                ord.reverse()
             }
-            ProcSortCol::Risk => b
-                .risk_score
-                .cmp(&a.risk_score)
-                .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent)),
-            ProcSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         });
         let total = self.raw_processes.borrow().len();
         self.process_summary_text.set(format_process_summary(
@@ -848,6 +1047,24 @@ impl UiState {
 
     /// Block a process's network access with a one-way WFP app rule.
     pub fn block_process_network(&self, row: &ProcessRow) {
+        if !is_valid_app_rule_path(&row.path) {
+            let msg = match self.current_lang() {
+                Lang::En => format!(
+                    "Cannot create WFP rule for '{}': no executable path",
+                    row.name
+                ),
+                Lang::Vi => format!(
+                    "Không thể tạo luật WFP cho '{}': không có đường dẫn tệp .exe",
+                    row.name
+                ),
+            };
+            self.status_banner.set(msg.clone());
+            self.emit(UiAction::ShowToast {
+                message: msg,
+                kind: ToastKind::Warning,
+            });
+            return;
+        }
         self.emit(UiAction::SendRequest(ClientRequest::SetAppRule {
             app_path: row.path.clone(),
             app_name: row.name.clone(),
@@ -919,23 +1136,33 @@ impl UiState {
     }
 
     /// Context-aware 1-click threat response:
-    /// - `InboundAttack` -> blocks the remote attacker's IP (never the local victim process).
+    /// - `InboundAttack` -> blocks the remote attacker's IP (NEVER falls through to block the local victim process).
     /// - `ArpSpoofMitm` -> activates emergency WFP Lockdown.
-    /// - Process-level threat -> blocks the offending `.exe` path.
+    /// - Process-level threat -> validates filesystem path and blocks the offending `.exe`.
     pub fn block_finding(&self, finding: &SecurityFinding) {
         if finding.kind.is_inbound_ip_attack() {
-            let ip_candidate = finding.target.trim();
-            if ip_candidate.parse::<std::net::IpAddr>().is_ok() {
+            if let Some(ip) = extract_ip_from_target(&finding.target) {
                 self.emit(UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
-                    target: RuleTarget::Ip {
-                        ip: ip_candidate.to_string(),
-                    },
+                    target: RuleTarget::Ip { ip: ip.to_string() },
                     action: RuleAction::Block,
                     direction: RuleDirection::Both,
                     note: Some(format!("Blocked inbound attacker: {}", finding.detail)),
                 }));
-                return;
+            } else {
+                let msg = match self.current_lang() {
+                    Lang::En => format!("Could not parse attacker IP from '{}'", finding.target),
+                    Lang::Vi => format!(
+                        "Không tách được địa chỉ IP tấn công từ '{}'",
+                        finding.target
+                    ),
+                };
+                self.status_banner.set(msg.clone());
+                self.emit(UiAction::ShowToast {
+                    message: msg,
+                    kind: ToastKind::Warning,
+                });
             }
+            return;
         }
         if finding.kind.is_l2_network_attack()
             || finding.app_path.eq_ignore_ascii_case("System")
@@ -948,6 +1175,24 @@ impl UiState {
                     enabled: true,
                 }));
             }
+            return;
+        }
+        if !is_valid_app_rule_path(&finding.app_path) {
+            let msg = match self.current_lang() {
+                Lang::En => format!(
+                    "Cannot block '{}': no valid executable path",
+                    finding.app_name
+                ),
+                Lang::Vi => format!(
+                    "Không thể chặn '{}': đường dẫn tệp thực thi không hợp lệ",
+                    finding.app_name
+                ),
+            };
+            self.status_banner.set(msg.clone());
+            self.emit(UiAction::ShowToast {
+                message: msg,
+                kind: ToastKind::Warning,
+            });
             return;
         }
         self.emit(UiAction::SendRequest(ClientRequest::SetAppRule {
@@ -1002,10 +1247,17 @@ impl UiState {
     }
 
     pub fn submit_new_rule(&self, action: RuleAction) {
-        let target_raw = self.new_rule_target.get().trim().to_string();
+        let lang = self.current_lang();
+        let target_raw = self
+            .new_rule_target
+            .get()
+            .trim()
+            .trim_matches('"')
+            .trim()
+            .to_string();
         if target_raw.is_empty() {
             self.emit(UiAction::ShowToast {
-                message: tr(self.current_lang()).toast_enter_rule_target.into(),
+                message: tr(lang).toast_enter_rule_target.into(),
                 kind: ToastKind::Warning,
             });
             return;
@@ -1016,19 +1268,76 @@ impl UiState {
             "Inbound" | "Chiều đến" => RuleDirection::Inbound,
             _ => RuleDirection::Both,
         };
-        let target = match kind.as_str() {
-            "IP / CIDR" => RuleTarget::Ip { ip: target_raw },
-            "App (.exe)" | "Ứng dụng (.exe)" => RuleTarget::App {
-                app_path: target_raw,
-            },
-            _ => RuleTarget::Domain { domain: target_raw },
-        };
-        self.emit(UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
-            target,
-            action,
-            direction: dir,
-            note: None,
-        }));
+        match kind.as_str() {
+            "IP / CIDR" => {
+                if !firewall_service::wfp::is_valid_ip_or_cidr(&target_raw) {
+                    let msg = match lang {
+                        Lang::En => format!("Invalid IP or CIDR: '{target_raw}'"),
+                        Lang::Vi => {
+                            format!("Địa chỉ IP hoặc dải CIDR không hợp lệ: '{target_raw}'")
+                        }
+                    };
+                    self.status_banner.set(msg.clone());
+                    self.emit(UiAction::ShowToast {
+                        message: msg,
+                        kind: ToastKind::Warning,
+                    });
+                    return;
+                }
+                self.emit(UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
+                    target: RuleTarget::Ip { ip: target_raw },
+                    action,
+                    direction: dir,
+                    note: None,
+                }));
+            }
+            "App (.exe)" | "Ứng dụng (.exe)" => {
+                if !is_valid_app_rule_path(&target_raw) {
+                    let msg = match lang {
+                        Lang::En => format!("Invalid executable path: '{target_raw}'"),
+                        Lang::Vi => format!("Đường dẫn tệp .exe không hợp lệ: '{target_raw}'"),
+                    };
+                    self.status_banner.set(msg.clone());
+                    self.emit(UiAction::ShowToast {
+                        message: msg,
+                        kind: ToastKind::Warning,
+                    });
+                    return;
+                }
+                let app_name = std::path::Path::new(&target_raw)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&target_raw)
+                    .to_string();
+                self.emit(UiAction::SendRequest(ClientRequest::SetAppRule {
+                    app_path: target_raw,
+                    app_name,
+                    action,
+                    direction: dir,
+                }));
+            }
+            _ => {
+                let dom = target_raw.trim_end_matches('.').to_lowercase();
+                if !is_valid_domain_rule(&dom) {
+                    let msg = match lang {
+                        Lang::En => format!("Invalid domain name: '{target_raw}'"),
+                        Lang::Vi => format!("Tên miền không hợp lệ: '{target_raw}'"),
+                    };
+                    self.status_banner.set(msg.clone());
+                    self.emit(UiAction::ShowToast {
+                        message: msg,
+                        kind: ToastKind::Warning,
+                    });
+                    return;
+                }
+                self.emit(UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
+                    target: RuleTarget::Domain { domain: dom },
+                    action,
+                    direction: dir,
+                    note: None,
+                }));
+            }
+        }
         self.new_rule_target.set(String::new());
     }
 

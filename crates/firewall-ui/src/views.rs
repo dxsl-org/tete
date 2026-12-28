@@ -954,6 +954,14 @@ fn build_rules_tab(state: &UiState) -> impl IntoNode {
             let can_manage = state_rules.is_managed_restricted.map(|r| !*r);
 
             let enabled_sig = Signal::new(rule.get().enabled);
+            let en_sync = enabled_sig.clone();
+            let r_sync = rule.clone();
+            let rule_sync_sub = rule.subscribe(move || {
+                let next = r_sync.get().enabled;
+                if *en_sync.get() != next {
+                    en_sync.set(next);
+                }
+            });
 
             Decoration::new(
                 FlexBox::row()
@@ -1013,7 +1021,12 @@ fn build_rules_tab(state: &UiState) -> impl IntoNode {
                             .align_items(AlignItems::Center)
                             .gap(8.0)
                             .child(Switch::new(enabled_sig).on_toggled(move |on| {
-                                let id = r_toggle.get().id;
+                                let _keep_sync = &rule_sync_sub;
+                                let current = r_toggle.get();
+                                if current.enabled == on {
+                                    return;
+                                }
+                                let id = current.id;
                                 s_toggle.emit(UiAction::SendRequest(ClientRequest::ToggleRule {
                                     rule_id: id,
                                     enabled: on,

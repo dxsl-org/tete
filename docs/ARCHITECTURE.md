@@ -1,4 +1,4 @@
-# Tete — Visual Firewall & Real-Time Network Monitor — Architecture
+# Tete Security — Visual Firewall & Real-Time Network Monitor — Architecture
 
 ## 1. Design Philosophy & Stack
 - **100% User-Mode Windows Implementation (Zero Kernel Drivers):** Avoids WHQL / EV code-signing overhead and BSOD risks by relying exclusively on Microsoft's official User-Mode APIs:
@@ -30,9 +30,12 @@
 +--------------------------------+--------------------------------------+
                                  |
           Local Named Pipe: \\.\pipe\TeteV1
-          Transport: Async Tokio NDJSON (ClientRequest / ServerEvent)
+          Transport: Bounded Async Tokio NDJSON (1 MiB client / 16 MiB server cap)
           DACL: D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)
-          Flag: PIPE_REJECT_REMOTE_CLIENTS (local desktop only)
+          Flags: PIPE_REJECT_REMOTE_CLIENTS + FILE_FLAG_FIRST_PIPE_INSTANCE
+          Mutual Auth: Client opens with SECURITY_IDENTIFICATION + verifies server PID
+                       is elevated Admin/SYSTEM; server authenticates client via
+                       ImpersonateNamedPipeClient + OpenThreadToken on first frame
                                  |
 +--------------------------------+--------------------------------------+
 |  Privileged Background Service (LocalSystem SCM or Elevated --daemon) |
@@ -76,12 +79,20 @@ Orphaned persistent WFP filters are the #1 failure mode of third-party Windows f
      - The UI's **Clean Teardown & Reset All WFP Filters** button.
 
 ### Filter Layer & Weight Layout
+All filters live in `SUBLAYER_KEY` with a strict fail-closed priority hierarchy (`15 > 14 > 13 > 12 > 10 > 9 > 4 > 3`) so emergency Lockdown, Quarantine, and Explicit Block rules always override Explicit Allow rules:
+
 | Rule Type | WFP Layers | Condition | Weight (`FWP_UINT8`) |
 |---|---|---|---|
-| Explicit Allow | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | `FWPM_CONDITION_ALE_APP_ID` / `IP_REMOTE_ADDRESS` | `14` |
-| Alert Quarantine | `ALE_AUTH_CONNECT_V4/V6` | `FWPM_CONDITION_ALE_APP_ID` | `13` |
+| Loopback Permit | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | `FWPM_CONDITION_FLAGS` (`FWP_CONDITION_FLAG_IS_LOOPBACK`) | `15` |
+| Lockdown (Kill-Switch) | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | All non-loopback traffic | `14` |
+| Quarantine / Auto-Block | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | `ALE_APP_ID` / `IP_REMOTE_ADDRESS` (incremental `sync_dynamic_blocks`) | `13` |
 | Explicit Block | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | `FWPM_CONDITION_ALE_APP_ID` / `IP_REMOTE_ADDRESS` | `12` |
-| Lockdown (Kill-Switch) | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | All non-loopback traffic (loopback allowed at weight `15`) | `2` |
+| Explicit Allow | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | `FWPM_CONDITION_ALE_APP_ID` / `IP_REMOTE_ADDRESS` | `10` |
+| DoH Bypass Shield | `ALE_AUTH_CONNECT_V4/V6` | Public DoH/DoT resolver IPs on ports `443`/`853` | `9` |
+| Zero-Leak Bootstrap | `ALE_AUTH_CONNECT_V4/V6` | `svchost.exe` UDP DNS/DHCP (`53`/`67`/`68`/`546`/`547`) & ICMPv6 (`58`) | `4` |
+| Zero-Leak Default Block | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | Catch-all default block (`FwpmNetEventSubscribe4` drop alerts) | `3` |
+
+In Managed Mode (`persistent == true`), `WfpEngine::open(true)` preserves pre-existing persistent filters across service restarts via `enumerate_tagged_filter_ids` until the first `sync_rules` atomically replaces them inside a single WFP transaction (eliminating boot/restart open windows), and retries transient BFE boot RPC errors (`1722`/`1753`/`FWP_E_BFE_NOT_RUNNING`). Runtime quarantine/auto-IP updates use incremental `sync_dynamic_blocks` deltas without rebuilding static rules.
 
 ---
 
@@ -95,7 +106,7 @@ Orphaned persistent WFP filters are the #1 failure mode of third-party Windows f
 ---
 
 ## 5. 100% Offline Trust & Risk Verification Pipeline (`trust.rs`)
-- **Authenticode + Windows System Catalog Verification:** Runs on a non-blocking background worker thread (`AppTrustCache`) using `WinVerifyTrust` (`WTD_CHOICE_FILE` + `WTD_CHOICE_CATALOG` via `CryptCATAdmin*`) with `WTD_CACHE_ONLY_URL_RETRIEVAL` and `WTD_REVOKE_NONE` so zero network requests are made. Signer names are extracted from the certificate chain via `WTHelperProvDataFromStateData` + `CertGetNameStringW`.
+- **Authenticode + Windows System Catalog Verification:** Runs on a non-blocking background worker thread (`AppTrustCache`, invalidated on `(size, mtime)` file changes) opening a shared handle (`FILE_SHARE_READ | WRITE | DELETE`) into `WinVerifyTrust` (`WTD_CHOICE_FILE` + multi-catalog `WTD_CHOICE_CATALOG` via `CryptCATAdmin*`) with `WTD_CACHE_ONLY_URL_RETRIEVAL` and `WTD_REVOKE_NONE` so zero network requests are made. Microsoft system trust is verified cryptographically via `CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT)` (never string-matching on subject names), and both leaf and root certificate SHA-256 thumbprints are recorded (`<leaf>|root:<root>`) so clean vendor certificate renewals are recognized safely.
 - **Heuristic Risk Scoring (`0..=100`):** Classifies every detected process into `SYSTEM`, `SIGNED`, `UNSIGNED`, `SUSPICIOUS`, or `HIGH RISK` by checking invalid/tampered signatures, system binary masquerading (`svchost.exe`, `lsass.exe`, etc. outside `C:\Windows\`), unsigned binaries in `Temp`/`Downloads`/`Public`, LOLBin external network calls (`powershell.exe`, `cmd.exe`, `mshta.exe`, `certutil.exe`, `rundll32.exe`), and high-risk C2/RAT/miner/WAN-SMB ports (`4444`, `1337`, `3333`, `445`, etc.).
 - **UI Controls:** Dedicated 1-click **`Active (>0 B/s)`** and **`Risky / Unsigned`** filter switches plus a **`Risk`** sort column in the Lipos `Live Monitor` tab.
 
@@ -110,7 +121,7 @@ Orphaned persistent WFP filters are the #1 failure mode of third-party Windows f
 ---
 
 ## 7. Package 2 — Real-Time DNS-Client ETW & Behavioral Threat Analytics (`etw.rs`, `behavior.rs`)
-- **DGA & DNS Tunneling (`Microsoft-Windows-DNS-Client` ETW `{1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}`):** Captures per-PID DNS queries before packets leave the host; scores labels via Shannon Entropy $H(X)$ + 2nd-order Bigram Markov plausibility and 60s sliding-window subdomain/`TXT`/`NULL` tunneling detection.
+- **DGA, DNS Tunneling & Domain Rule Harvesting (`Microsoft-Windows-DNS-Client` ETW `{1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}`):** Consumes authoritative Event `3008` (query completed with `QueryStatus == 0` in the requesting process's PID, avoiding `svchost.exe` Dnscache misattribution); scores labels via Shannon Entropy $H(X)$ + 2nd-order Bigram Markov plausibility and 60s sliding-window subdomain/`TXT`/`NULL` tunneling detection, while harvesting resolved IPs into a 30-minute TTL `DomainIpCache` (refreshed asynchronously with bounded concurrency so transient DNS failures never clear active WFP domain blocks).
 - **RITA C2 Beaconing (`BeaconAnalyzer`):** Evaluates Bowley Skewness + Median Absolute Deviation (`MADM`) over inter-arrival time deltas $\Delta t$ and payload sizes to catch encrypted periodic C2 heartbeats.
 - **Data Exfiltration & LAN Lateral Movement (`TrafficAnomalyAnalyzer`):** Uses Producer-Consumer Ratio ($\text{PCR} = \frac{TX-RX}{TX+RX}$) vs. per-app EWMA upload baseline and a 10s rolling RFC1918 multi-host/SMB/RDP sweep detector.
 
@@ -118,8 +129,8 @@ Orphaned persistent WFP filters are the #1 failure mode of third-party Windows f
 
 ## 8. Package 3 — Zero-Leak WFP Whitelist, DoH Shield & Service Self-Defense (`wfp.rs`, `service_scm.rs`)
 - **Zero-Leak Strict Whitelist (`FwpmNetEventSubscribe4`):** Installs a low-weight (`3`) outbound default-block filter and subscribes to kernel `FWPM_NET_EVENT_TYPE_CLASSIFY_DROP` events (`FWPM_NET_EVENT5`), blocking the very first packet of any unapproved `.exe` with 0 bytes leaked and translating NT device paths via `QueryDosDeviceW`.
-- **DoH Bypass Shield:** Blocks ports `443` & `853` to public DoH/DoT resolver IPs at weight `11` (explicitly Allowed browsers at weight `14` still pass) to prevent background malware from bypassing local DNS inspection.
-- **Self-Defense & Anti-Tampering:** Hardens WFP Provider/Sublayer DACLs (`FwpmProviderSetSecurityInfoByKey0`, `FwpmSubLayerSetSecurityInfoByKey0`), hardens the service process DACL (`SetSecurityInfo`), and configures SCM 1000ms auto-restart recovery (`SERVICE_CONFIG_FAILURE_ACTIONS`).
+- **DoH Bypass Shield:** Blocks ports `443` & `853` to public DoH/DoT resolver IPs at weight `9` (explicitly Allowed browsers at weight `10` still pass, while Lockdown `14`, Quarantine `13`, and Explicit Block `12` override Allow) to prevent background malware from bypassing local DNS inspection.
+- **Self-Defense & Anti-Tampering:** Hardens WFP Provider/Sublayer DACLs with `PROTECTED_DACL_SECURITY_INFORMATION` (`FwpmProviderSetSecurityInfoByKey0`, `FwpmSubLayerSetSecurityInfoByKey0`), hardens the elevated service process DACL (`SetSecurityInfo`), and configures SCM 1000ms auto-restart recovery (`SERVICE_CONFIG_FAILURE_ACTIONS`).
 
 ---
 
@@ -149,8 +160,8 @@ Orphaned persistent WFP filters are the #1 failure mode of third-party Windows f
 - **SCM Hardening & Persistent WFP Mode:**
   - Hardens the `TeteService` SCM object DACL (`SetServiceObjectSecurity`) so Interactive Users have query-only rights (no Stop/Delete/Reconfigure), enables `SERVICE_FAILURE_ACTIONS_FLAG` (`fFailureActionsOnNonCrashFailures = TRUE`) for 1000ms auto-restart, and switches `WfpEngine::open(true)` to `FWPM_*_FLAG_PERSISTENT` filters so blocking rules stay enforced across reboots and restarts until explicit Admin uninstall/teardown.
 - **Kernel-Verified Named Pipe RBAC (Option B — One-Way Self-Defense):**
-  - `ipc_server.rs` inspects every connecting client's PID via `GetNamedPipeClientProcessId` and verifies elevated Administrator/LocalSystem token membership (`OpenProcessToken` + `TokenElevation` + `CheckTokenMembership`).
-  - Under `managed_mode == true`, `StandardUser` clients can monitor traffic, view history, import offline threat indicators, and add **one-way `Block` rules** on new threats, while `Allow`, `DeleteRule`, `ToggleRule`, `RemoveAppRule`, shield weakening, `PurgeAllWfpFilters`, and `ShutdownDaemon` are authoritatively denied by `engine.rs`.
+  - `ipc_server.rs` creates the initial pipe instance with `FILE_FLAG_FIRST_PIPE_INSTANCE` (preventing pipe-squatting) and authenticates every client on its first received frame via `ImpersonateNamedPipeClient` + `OpenThreadToken` (`RevertToSelf` RAII guard, eliminating PID-reuse races) checking `TokenElevation` + `CheckTokenMembership` (`Administrators`/`SYSTEM`), defaulting fail-closed to `ClientRole::StandardUser`. Meanwhile `tete.exe` opens the pipe with `SECURITY_IDENTIFICATION` QoS and verifies via `GetNamedPipeServerProcessId` that the server is an elevated Admin/SYSTEM process.
+  - Under `managed_mode == true`, `StandardUser` clients can monitor traffic, view history, import offline network threat indicators, and add **one-way `Block` rules** on new non-critical threats, while modifying any Admin-locked rule (Allow or Block), broad/loopback CIDRs, YARA rule imports, `auth_key` overwrites, `DeleteRule`, `ToggleRule`, `RemoveAppRule`, shield weakening, `PurgeAllWfpFilters`, and `ShutdownDaemon` are authoritatively denied by `engine.rs` and guarded at the SQLite layer (`locked_by_admin`).
 - **Session-0 Anti-Kill UI Watchdog & 1-Click Admin Console (`--admin-console`):**
   - In Managed Service Mode, a 3-second watchdog spawns `tete.exe --minimized` into the active desktop session via `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken` + `CreateProcessAsUserW`, sets process object **Owner = `SYSTEM`** and a Protected DACL stripping `PROCESS_TERMINATE`/`WRITE_DAC` (`Task Manager` -> `Access Denied`), and hides `"Quit"` from the System Tray.
   - Administrators can click **Unlock Admin (UAC)** to launch an elevated `tete.exe --admin-console` window that exits cleanly on close so no elevated console lingers in the Standard User's tray.
@@ -175,6 +186,6 @@ Ideas adapted from the open-source Argus task manager (no code copied).
 - **Launch-time scan**: the ETW session also enables `Microsoft-Windows-Kernel-Process` (ProcessStart, keyword 0x10). New PIDs are resolved to image paths and pushed to the *front* of the scanner queue (`scan_new_image`, signature verified by the worker); hits raise `KnownMalware` immediately (auto-quarantined when "auto block threats" is on). Without ETW, processes first seen after the initial sample still jump the queue via `lookup_priority`.
 - **Seed hash pack**: `crates/firewall-service/data/seed_hashes.bin` (XOR 0xA5 of `seed_hashes.txt`, embedded with `include_bytes!` so tool names are not plain strings in Tete's exe — Defender blocked the test binary otherwise). Built by `python -I tools/build_seed_hashes.py` from the official GitHub releases of mimikatz, kekeo, LaZagne, XMRig and SharpHound (latest 25 releases each; hashed in memory, nothing written to disk). These binaries keep their hashes for years, unlike daily malware feeds. Hash tags are interned (`Arc<str>`) so large feeds cost ~1 pointer per hash for the tag.
 - **YARA-lite engine** (`crates/firewall-service/src/yara/`): own parser + evaluator on top of `aho-corasick` (no libyara / wasmtime). Supports text strings (`ascii`, `wide`, `nocase`, `fullword`), hex strings (`??`, nibbles, `~XX`, `[n]`, `[n-m]`, `[n-]`, alternatives), full condition language (arithmetic, bitwise, `#`/`@`/`!`, `at`/`in`, `of`/`for`, `none`, `%`, rule references, `global`/`private`, `defined`), LOKI externals `filename`/`filepath`/`extension`, and a `pe` subset (headers, sections, imports, exports, `imphash()`, unsigned check). Regex / `xor` / `base64` strings are rejected; other module fields evaluate to *undefined* (Kleene logic), so unsupported parts can only cause a miss, never a false hit. Atoms must be selective (uncommon bytes); verification has a per-pattern budget (a string that exceeds it becomes undefined) and a per-file cap. Accepts ~95 % of signature-base (`cargo run --release -p firewall-service --example yara_compat -- <dir>`).
-- **Rule pack**: `tete-rules.pack`, published in the separate repository `dxsl-org/tete-rules` (DRL 1.1 is not an OSI license, so the rules are kept out of Tete's source and release zip). `ClientRequest::UpdateRulePack` → `feeds::update_rule_pack` downloads `releases/latest/download/tete-rules.pack` over WinHTTP, rejects packs compiling to < 100 rules, writes `<data dir>/threat_feeds/tete-rules.pack` atomically and recompiles (`FileScanner::reload_rules`). Lookup order: data dir, beside the exe, then `crates/firewall-service/data/yara_pack.bin` (git-ignored, development). The managed installer removes a pack left beside the exe by older versions. It is a separate data file, encrypted with the xorshift keystream `filescan::pack_cipher`, because embedding 6 MB of malware signatures in the exe got it flagged by Defender's ML (`!AMTB`). Built by `examples/yara_pack.rs` from signature-base (DRL 1.1): PE-relevant files only, rules with a foreign `license` meta dropped, then every rule firing on — or too slow for — a clean corpus (System32 + Program Files) dropped; report in tete-rules' `REPORT.txt`. Match reasons keep the rule author (`YARA rule match: X (by Author)`), as DRL 1.1 requires.
-- **Packaging**: `python -I tools/package_release.py` builds release and assembles `dist/Tete/` (`tete-service.exe`, `tete.exe`, `THIRD_PARTY_NOTICES.txt`, `SHA256SUMS.txt`); no rule pack. CI downloads the pack from tete-rules before `cargo test` so the pack test still runs.
+- **Rule pack**: `tete-rules.pack`, published in the separate repository `dxsl-org/tete-rules` (DRL 1.1 is not an OSI license, so the rules are kept out of Tete's source and release zip). `ClientRequest::UpdateRulePack` → `feeds::update_rule_pack` downloads `releases/latest/download/tete-rules.pack` over WinHTTP, rejects packs compiling to < 100 rules or failing a **clean-PE canary check** (synthetic clean PE + `ntdll.dll`), writes `<data dir>/threat_feeds/tete-rules.pack` atomically and recompiles lock-free (`FileScanner::reload_rules`). Lookup order: ACL-protected data dir, then `crates/firewall-service/data/yara_pack.bin` (git-ignored, development; `beside_exe` is intentionally never loaded to prevent untrusted side-loading). The managed installer removes any pack left beside the exe by older versions. It is a separate data file, encrypted with the xorshift keystream `filescan::pack_cipher`, because embedding 6 MB of malware signatures in the exe got it flagged by Defender's ML (`!AMTB`). Built by `examples/yara_pack.rs` from signature-base (DRL 1.1): PE-relevant files only, rules with a foreign `license` meta dropped, then every rule firing on — or too slow for — a clean corpus (System32 + Program Files) dropped; report in tete-rules' `REPORT.txt`. Match reasons keep the rule author (`YARA rule match: X (by Author)`), as DRL 1.1 requires.
+- **Binary Hardening & Packaging**: Release builds enable thin LTO, single codegen unit, symbol stripping, `panic = "abort"` (`Cargo.toml`), and Windows MSVC exploit mitigations (`-C control-flow-guard=checks`, `/CETCOMPAT`, `/HIGHENTROPYVA` via `.cargo/config.toml`), plus a deterministically generated multi-size shield `.ico` embedded by `crates/firewall-ui/build.rs`. `python -I tools/package_release.py` builds with `--locked` and assembles `dist/Tete/` (`tete-service.exe`, `tete.exe`, `THIRD_PARTY_NOTICES.txt`, `SHA256SUMS.txt`); no rule pack. CI downloads the pack from tete-rules before `cargo test --locked` so the pack test still runs.
 - **`math` module**: `entropy`, `mean`, `deviation`, `count`, `percentage`, `mode` (file ranges ≤ 64 MiB or strings; histograms cached per scan), `in_range`, `min`, `max`, `abs`, `to_number`. Ranges outside the file are undefined, as in YARA.

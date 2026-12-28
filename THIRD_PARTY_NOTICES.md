@@ -1,6 +1,6 @@
 # Third-party notices
 
-Tete itself is licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
+Tete Security itself is licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
 
 ## Rust dependencies
 
@@ -17,12 +17,12 @@ executables:
 
 ## signature-base (YARA rules) — not included
 
-Tete's source and releases contain no third-party detection rules. The optional rule pack
+Tete Security's source and releases contain no third-party detection rules. The optional rule pack
 `tete-rules.pack` is published separately in <https://github.com/dxsl-org/tete-rules> and
 downloaded only when the user asks for it. It holds rules from **signature-base** by Florian
 Roth and contributors (<https://github.com/Neo23x0/signature-base>), licensed under the
 **Detection Rule License (DRL) 1.1**; see that repository for the license and the selection
-report. Tete names the rule and its author in every match ("YARA rule match: <rule> (by
+report. Tete Security names the rule and its author in every match ("YARA rule match: <rule> (by
 <author>)"), as the DRL requires.
 
 ## Seed hash list
@@ -34,4 +34,4 @@ hashes are included, no binaries.
 ## MalwareBazaar
 
 The optional MalwareBazaar feed is downloaded at run time with the user's own abuse.ch Auth-Key
-and is not redistributed with Tete.
+and is not redistributed with Tete Security.

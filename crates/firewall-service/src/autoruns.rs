@@ -129,7 +129,7 @@ impl RegKey {
         out
     }
 
-    /// All values as `(name, type, raw data)`; values larger than 64 KiB are skipped.
+    /// All values as `(name, type, raw data)`; resizes dynamically up to 1 MiB on `ERROR_MORE_DATA`.
     fn values(&self) -> Vec<(String, REG_VALUE_TYPE, Vec<u8>)> {
         let mut out = Vec::new();
         let mut name = vec![0u16; 16_384];
@@ -139,7 +139,7 @@ impl RegKey {
             let mut data_len = data.len() as u32;
             let mut ty = 0u32;
             // SAFETY: all buffers are live, writable and sized by the passed lengths.
-            let rc = unsafe {
+            let mut rc = unsafe {
                 RegEnumValueW(
                     self.0,
                     index,
@@ -151,13 +151,29 @@ impl RegKey {
                     Some(&mut data_len),
                 )
             };
+            if rc.0 == 234 && data_len <= 1024 * 1024 {
+                data.resize(data_len as usize, 0);
+                name_len = name.len() as u32;
+                rc = unsafe {
+                    RegEnumValueW(
+                        self.0,
+                        index,
+                        Some(PWSTR(name.as_mut_ptr())),
+                        &mut name_len,
+                        None,
+                        Some(&mut ty),
+                        Some(data.as_mut_ptr()),
+                        Some(&mut data_len),
+                    )
+                };
+            }
             match rc.0 {
                 0 => out.push((
                     String::from_utf16_lossy(&name[..name_len as usize]),
                     REG_VALUE_TYPE(ty),
                     data[..data_len as usize].to_vec(),
                 )),
-                234 => continue, // ERROR_MORE_DATA: oversized value, skip it.
+                234 => continue,
                 _ => break,
             }
         }
@@ -223,18 +239,23 @@ fn utf16_bytes_to_string(data: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Decode `REG_SZ` / `REG_EXPAND_SZ` / `REG_MULTI_SZ` (joined by `,`) to a trimmed string.
+/// Decode `REG_SZ` / `REG_EXPAND_SZ` (stopping at the first NUL like Win32) or
+/// `REG_MULTI_SZ` (joining NUL-separated segments by `,`) to a trimmed string.
 fn reg_string(ty: REG_VALUE_TYPE, data: &[u8]) -> Option<String> {
     if ty != REG_SZ && ty != REG_EXPAND_SZ && ty != REG_MULTI_SZ {
         return None;
     }
     let s = utf16_bytes_to_string(data);
-    let parts: Vec<&str> = s
-        .split('\0')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    Some(parts.join(","))
+    if ty == REG_MULTI_SZ {
+        let parts: Vec<&str> = s
+            .split('\0')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        Some(parts.join(","))
+    } else {
+        Some(s.split('\0').next().unwrap_or("").trim().to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -434,7 +455,24 @@ fn read_u32(b: &[u8], at: usize) -> Option<u32> {
     ]))
 }
 
+/// Read a small persistence file (`.lnk` / Task XML) capped at 4 MiB to prevent OOM.
+fn read_bounded_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX_PERSIST_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_PERSIST_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_PERSIST_FILE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
 /// Parse a Shell Link (`.lnk`, MS-SHLLINK) offline: returns `(target_path, arguments)`.
+/// Bounds all LinkInfo reads within `pos..pos + info_size`, inspects `EnvironmentVariableDataBlock`
+/// (`0xA0000001`), and preserves `args` even when target comes from an `IDList`.
 pub fn parse_lnk(bytes: &[u8]) -> Option<(String, String)> {
     if read_u32(bytes, 0)? != 0x4C {
         return None;
@@ -442,21 +480,29 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<(String, String)> {
     let flags = read_u32(bytes, 0x14)?;
     let mut pos = 0x4Cusize;
     if flags & 0x1 != 0 {
-        pos += 2 + read_u16(bytes, pos)? as usize;
+        let idlist_len = read_u16(bytes, pos)? as usize;
+        pos = pos.checked_add(2)?.checked_add(idlist_len)?;
+        if pos > bytes.len() {
+            return None;
+        }
     }
     let mut target = String::new();
     if flags & 0x2 != 0 {
         let info_size = read_u32(bytes, pos)? as usize;
-        let header_size = read_u32(bytes, pos + 4)? as usize;
-        let info_flags = read_u32(bytes, pos + 8)?;
+        let header_size = read_u32(bytes, pos.checked_add(4)?)? as usize;
+        if info_size < 0x1C || header_size > info_size {
+            return None;
+        }
+        let block_end = pos.checked_add(info_size)?;
+        let info = bytes.get(pos..block_end)?;
+        let info_flags = read_u32(info, 8)?;
         if info_flags & 0x1 != 0 {
             if header_size >= 0x24 {
-                let off = read_u32(bytes, pos + 0x1C)? as usize;
-                if off > 0 {
-                    let start = pos + off;
+                let off = read_u32(info, 0x1C)? as usize;
+                if off > 0 && off < info.len() {
                     let mut units = Vec::new();
-                    let mut i = start;
-                    while let Some(u) = read_u16(bytes, i) {
+                    let mut i = off;
+                    while let Some(u) = read_u16(info, i) {
                         if u == 0 {
                             break;
                         }
@@ -467,33 +513,39 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<(String, String)> {
                 }
             }
             if target.is_empty() {
-                let off = read_u32(bytes, pos + 0x10)? as usize;
-                let start = pos + off;
-                let end = bytes.get(start..)?.iter().position(|&c| c == 0)? + start;
-                target = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+                let off = read_u32(info, 0x10)? as usize;
+                if off > 0 && off < info.len() {
+                    if let Some(rel_end) = info[off..].iter().position(|&c| c == 0) {
+                        target = String::from_utf8_lossy(&info[off..off + rel_end]).into_owned();
+                    }
+                }
             }
         }
-        pos += info_size;
+        pos = block_end;
     }
     let is_unicode = flags & 0x80 != 0;
     let read_string = |pos: &mut usize| -> Option<String> {
         let count = read_u16(bytes, *pos)? as usize;
-        *pos += 2;
+        *pos = pos.checked_add(2)?;
+        let byte_len = if is_unicode {
+            count.checked_mul(2)?
+        } else {
+            count
+        };
+        let end = pos.checked_add(byte_len)?;
+        let raw = bytes.get(*pos..end)?;
+        *pos = end;
         let s = if is_unicode {
-            let raw = bytes.get(*pos..*pos + count * 2)?;
-            *pos += count * 2;
             utf16_bytes_to_string(raw)
         } else {
-            let raw = bytes.get(*pos..*pos + count)?;
-            *pos += count;
             String::from_utf8_lossy(raw).into_owned()
         };
         Some(s)
     };
     let mut relative = String::new();
     let mut args = String::new();
-    // NAME, RELATIVE_PATH, WORKING_DIR, ARGUMENTS in this order.
-    for (bit, slot) in [(0x4u32, 0u8), (0x8, 1), (0x10, 2), (0x20, 3)] {
+    // NAME, RELATIVE_PATH, WORKING_DIR, ARGUMENTS, ICON_LOCATION in this order.
+    for (bit, slot) in [(0x4u32, 0u8), (0x8, 1), (0x10, 2), (0x20, 3), (0x40, 4)] {
         if flags & bit != 0 {
             let s = read_string(&mut pos)?;
             match slot {
@@ -503,26 +555,147 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<(String, String)> {
             }
         }
     }
+    // Walk ExtraData blocks for EnvironmentVariableDataBlock (0xA0000001) when target is still empty.
+    if target.is_empty() {
+        let mut ep = pos;
+        for _ in 0..32 {
+            let Some(blk_size) = read_u32(bytes, ep).map(|v| v as usize) else {
+                break;
+            };
+            if blk_size < 8 {
+                break;
+            }
+            let Some(blk_end) = ep.checked_add(blk_size) else {
+                break;
+            };
+            let Some(blk) = bytes.get(ep..blk_end) else {
+                break;
+            };
+            if read_u32(blk, 4) == Some(0xA000_0001) {
+                if let Some(u_slice) = blk.get(268..788.min(blk.len())) {
+                    let s = utf16_bytes_to_string(u_slice);
+                    let t = s.split('\0').next().unwrap_or("").trim();
+                    if !t.is_empty() {
+                        target = t.to_string();
+                        break;
+                    }
+                }
+                if let Some(a_slice) = blk.get(8..268.min(blk.len())) {
+                    let end = a_slice
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(a_slice.len());
+                    let t = String::from_utf8_lossy(&a_slice[..end]).trim().to_string();
+                    if !t.is_empty() {
+                        target = t;
+                        break;
+                    }
+                }
+            }
+            ep = blk_end;
+        }
+    }
     if target.is_empty() {
         target = relative;
     }
-    (!target.is_empty()).then_some((target, args))
+    (!target.is_empty() || !args.is_empty()).then_some((target, args))
+}
+
+fn strip_xml_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start + 4..].find("-->") {
+            Some(end) => rest = &rest[start + 4 + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
+    let s = s
+        .trim()
+        .strip_prefix("<![CDATA[")
+        .and_then(|r| r.strip_suffix("]]>"))
+        .unwrap_or(s);
+    let mut decoded = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find("&#") {
+        decoded.push_str(&rest[..amp]);
+        let after = &rest[amp + 2..];
+        if let Some(semi) = after.find(';') {
+            let num_str = &after[..semi];
+            let cp = if let Some(hex) = num_str
+                .strip_prefix('x')
+                .or_else(|| num_str.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num_str.parse::<u32>().ok()
+            };
+            if let Some(ch) = cp.and_then(char::from_u32) {
+                decoded.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        decoded.push_str("&#");
+        rest = after;
+    }
+    decoded.push_str(rest);
+    decoded
+        .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
 }
 
+/// Find the inner text of `<tag ...>...</tag>`, tolerating XML attributes and whitespace.
 fn xml_tag<'a>(hay: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
+    let prefix = format!("<{tag}");
     let close = format!("</{tag}>");
-    let start = hay.find(&open)? + open.len();
-    let end = hay[start..].find(&close)? + start;
-    Some(hay[start..end].trim())
+    let mut search_from = 0usize;
+    while let Some(rel) = hay[search_from..].find(&prefix) {
+        let start = search_from + rel;
+        let after_name = start + prefix.len();
+        let next_ch = hay[after_name..].chars().next();
+        if matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
+            let open_end = hay[after_name..].find('>')? + after_name + 1;
+            let close_start = hay[open_end..].find(&close)? + open_end;
+            return Some(hay[open_end..close_start].trim());
+        }
+        search_from = after_name;
+    }
+    None
+}
+
+/// Extract all blocks delimited by `<tag ...>...</tag>`.
+fn xml_all_blocks<'a>(hay: &'a str, tag: &str) -> Vec<&'a str> {
+    let prefix = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = hay[pos..].find(&prefix) {
+        let start = pos + rel;
+        let after_name = start + prefix.len();
+        let next_ch = hay[after_name..].chars().next();
+        if matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
+            if let Some(gt) = hay[after_name..].find('>') {
+                let open_end = after_name + gt + 1;
+                if let Some(ce) = hay[open_end..].find(&close) {
+                    out.push(&hay[open_end..open_end + ce]);
+                    pos = open_end + ce + close.len();
+                    continue;
+                }
+            }
+        }
+        pos = after_name;
+    }
+    out
 }
 
 /// Parsed scheduled task definition.
@@ -534,13 +707,23 @@ pub struct TaskDefinition {
     pub hidden: bool,
 }
 
-/// Parse Task Scheduler XML (UTF-16 LE with BOM or UTF-8).
+/// Parse Task Scheduler XML (UTF-16 LE/BE with BOM or UTF-8), stripping XML comments
+/// and handling attributes, CDATA, numeric character references, and ComHandler actions.
 pub fn parse_task_xml(bytes: &[u8]) -> Option<TaskDefinition> {
-    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+    let raw_text = if bytes.starts_with(&[0xFF, 0xFE]) {
         utf16_bytes_to_string(&bytes[2..])
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     };
+    let text = strip_xml_comments(&raw_text);
     if !text.contains("<Task") {
         return None;
     }
@@ -548,11 +731,16 @@ pub fn parse_task_xml(bytes: &[u8]) -> Option<TaskDefinition> {
     let enabled = xml_tag(settings, "Enabled").is_none_or(|v| !v.eq_ignore_ascii_case("false"));
     let hidden = xml_tag(settings, "Hidden").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let mut actions = Vec::new();
-    for block in text.split("<Exec>").skip(1) {
-        let block = block.split("</Exec>").next().unwrap_or("");
+    for block in xml_all_blocks(&text, "Exec") {
         if let Some(cmd) = xml_tag(block, "Command") {
             let args = xml_tag(block, "Arguments").unwrap_or("");
             actions.push((xml_unescape(cmd), xml_unescape(args)));
+        }
+    }
+    for block in xml_all_blocks(&text, "ComHandler") {
+        if let Some(clsid) = xml_tag(block, "ClassId") {
+            let data = xml_tag(block, "Data").unwrap_or("");
+            actions.push((format!("COM:{}", xml_unescape(clsid)), xml_unescape(data)));
         }
     }
     Some(TaskDefinition {
@@ -803,11 +991,8 @@ fn collect_run_keys(out: &mut Vec<(AutorunCandidate, HashMap<String, String>)>) 
     for hive in &hives {
         let approved_run = approved_disabled(hive.root, &hive.prefix, "Run");
         let approved_run32 = approved_disabled(hive.root, &hive.prefix, "Run32");
-        let views: &[(REG_SAM_FLAGS, &str)] = if hive.root == HKEY_LOCAL_MACHINE {
-            &[(KEY_WOW64_64KEY, ""), (KEY_WOW64_32KEY, r" (WOW64)")]
-        } else {
-            &[(KEY_WOW64_64KEY, "")]
-        };
+        let views: &[(REG_SAM_FLAGS, &str)] =
+            &[(KEY_WOW64_64KEY, ""), (KEY_WOW64_32KEY, r" (WOW64)")];
         for (sub, loc) in RUN_SUBKEYS {
             for (view, suffix) in views {
                 let path = format!("{}{sub}", hive.prefix);
@@ -849,19 +1034,23 @@ fn collect_run_keys(out: &mut Vec<(AutorunCandidate, HashMap<String, String>)>) 
     }
 }
 
+type StartupFolderScan = (PathBuf, HashMap<String, bool>, HashMap<String, String>);
+
 fn collect_startup_folders(out: &mut Vec<(AutorunCandidate, HashMap<String, String>)>) {
     let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-    let mut folders: Vec<(PathBuf, HashMap<String, bool>)> = vec![(
+    let mut folders: Vec<StartupFolderScan> = vec![(
         PathBuf::from(format!(
             r"{program_data}\Microsoft\Windows\Start Menu\Programs\StartUp"
         )),
         approved_disabled(HKEY_LOCAL_MACHINE, "", "StartupFolder"),
+        HashMap::new(),
     )];
     for hive in loaded_user_hives() {
         if let Some(profile) = &hive.profile {
             folders.push((
                 profile.join(STARTUP_FOLDER_SUFFIX),
                 approved_disabled(hive.root, &hive.prefix, "StartupFolder"),
+                hive.env.clone(),
             ));
         }
     }
@@ -870,12 +1059,13 @@ fn collect_startup_folders(out: &mut Vec<(AutorunCandidate, HashMap<String, Stri
     if let Ok(rd) = std::fs::read_dir(format!(r"{drive}\Users")) {
         for e in rd.flatten() {
             let p = e.path().join(STARTUP_FOLDER_SUFFIX);
-            if !folders.iter().any(|(f, _)| f.eq(&p)) {
-                folders.push((p, HashMap::new()));
+            if !folders.iter().any(|(f, _, _)| f.eq(&p)) {
+                let env = user_env(&e.path().to_string_lossy());
+                folders.push((p, HashMap::new(), env));
             }
         }
     }
-    for (folder, approved) in folders {
+    for (folder, approved, env) in folders {
         let Ok(rd) = std::fs::read_dir(&folder) else {
             continue;
         };
@@ -886,7 +1076,10 @@ fn collect_startup_folders(out: &mut Vec<(AutorunCandidate, HashMap<String, Stri
                 continue;
             }
             let command = if file_name.to_lowercase().ends_with(".lnk") {
-                match std::fs::read(&path).ok().as_deref().and_then(parse_lnk) {
+                match read_bounded_file(&path).as_deref().and_then(parse_lnk) {
+                    Some((target, args)) if target.is_empty() && !args.is_empty() => {
+                        format!("\"{}\" {args}", path.display())
+                    }
                     Some((target, args)) if args.is_empty() => format!("\"{target}\""),
                     Some((target, args)) => format!("\"{target}\" {args}"),
                     None => format!("\"{}\"", path.display()),
@@ -908,7 +1101,7 @@ fn collect_startup_folders(out: &mut Vec<(AutorunCandidate, HashMap<String, Stri
                     hidden_task: false,
                     location_flag: None,
                 },
-                HashMap::new(),
+                env.clone(),
             ));
         }
     }
@@ -989,11 +1182,7 @@ fn collect_tasks(
             collect_tasks(&path, &task_path, out, depth + 1);
             continue;
         }
-        let Some(def) = std::fs::read(&path)
-            .ok()
-            .as_deref()
-            .and_then(parse_task_xml)
-        else {
+        let Some(def) = read_bounded_file(&path).as_deref().and_then(parse_task_xml) else {
             continue;
         };
         for (cmd, args) in def.actions {
@@ -1025,6 +1214,33 @@ fn collect_tasks(
 
 fn collect_winlogon_ifeo_appinit(out: &mut Vec<(AutorunCandidate, HashMap<String, String>)>) {
     let root = system_root();
+    // Per-user Winlogon persistence (HKU\<sid>\...\Winlogon\Shell & Userinit) requires no admin rights.
+    for hive in loaded_user_hives() {
+        let sub = format!("{}{WINLOGON_KEY}", hive.prefix);
+        if let Some(k) = open_key(hive.root, &sub, KEY_WOW64_64KEY) {
+            for val_name in ["Shell", "Userinit"] {
+                if let Some(cmd) = k.query_string(val_name) {
+                    if !cmd.trim().is_empty() {
+                        out.push((
+                            AutorunCandidate {
+                                location: AutorunLocation::Winlogon,
+                                name: format!("{val_name} (User)"),
+                                source: format!(r"{}\{WINLOGON_KEY}", hive.label),
+                                command: cmd,
+                                enabled: true,
+                                hidden_task: false,
+                                location_flag: Some((
+                                    90,
+                                    format!("Per-user Winlogon {val_name} hijacking entry"),
+                                )),
+                            },
+                            hive.env.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     if let Some(k) = open_key(HKEY_LOCAL_MACHINE, WINLOGON_KEY, KEY_WOW64_64KEY) {
         if let Some(shell) = k.query_string("Shell") {
             let norm = shell.trim().trim_end_matches(',').to_lowercase();

@@ -18,7 +18,7 @@ pub struct IpPrefixTrie {
 }
 
 impl IpPrefixTrie {
-    pub fn insert_v4(&mut self, addr: Ipv4Addr, prefix_len: u8, tag: String) {
+    pub fn insert_v4(&mut self, addr: Ipv4Addr, prefix_len: u8, tag: String) -> bool {
         let bits = u32::from(addr);
         let len = prefix_len.min(32);
         let mut node = &mut self.v4_root;
@@ -30,13 +30,15 @@ impl IpPrefixTrie {
                 node.one.get_or_insert_with(Default::default)
             };
         }
+        let changed = node.tag.as_deref() != Some(tag.as_str());
         if node.tag.is_none() {
             self.count += 1;
         }
         node.tag = Some(tag);
+        changed
     }
 
-    pub fn insert_v6(&mut self, addr: Ipv6Addr, prefix_len: u8, tag: String) {
+    pub fn insert_v6(&mut self, addr: Ipv6Addr, prefix_len: u8, tag: String) -> bool {
         let bits = u128::from(addr);
         let len = prefix_len.min(128);
         let mut node = &mut self.v6_root;
@@ -48,10 +50,12 @@ impl IpPrefixTrie {
                 node.one.get_or_insert_with(Default::default)
             };
         }
+        let changed = node.tag.as_deref() != Some(tag.as_str());
         if node.tag.is_none() {
             self.count += 1;
         }
         node.tag = Some(tag);
+        changed
     }
 
     pub fn lookup(&self, ip: IpAddr) -> Option<&str> {
@@ -120,10 +124,10 @@ pub struct DomainSuffixTrie {
 }
 
 impl DomainSuffixTrie {
-    pub fn insert(&mut self, domain: &str, tag: String) {
+    pub fn insert(&mut self, domain: &str, tag: String) -> bool {
         let clean = domain.trim().trim_matches('.').to_lowercase();
         if clean.is_empty() || !clean.contains('.') {
-            return;
+            return false;
         }
         let mut node = &mut self.root;
         for label in clean.split('.').rev() {
@@ -132,10 +136,12 @@ impl DomainSuffixTrie {
             }
             node = node.children.entry(label.to_string()).or_default();
         }
+        let changed = node.tag.as_deref() != Some(tag.as_str());
         if node.tag.is_none() {
             self.count += 1;
         }
         node.tag = Some(tag);
+        changed
     }
 
     pub fn lookup(&self, domain: &str) -> Option<&str> {
@@ -236,24 +242,31 @@ impl ThreatIntelStore {
                 first
             };
 
-            if self.insert_indicator(indicator, tag) {
+            if self.insert_indicator(indicator, tag, persist) {
                 added += 1;
                 persisted_lines.push(line.to_string());
             }
         }
 
         if persist && !persisted_lines.is_empty() {
-            if let Some(parent) = self.custom_feed_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.custom_feed_path)
-            {
-                use std::io::Write;
-                for l in persisted_lines {
-                    let _ = writeln!(file, "{l}");
+            // Cap custom_blocklist.txt at 8 MiB to prevent disk exhaustion.
+            const MAX_CUSTOM_BLOCKLIST_BYTES: u64 = 8 * 1024 * 1024;
+            let cur_len = std::fs::metadata(&self.custom_feed_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if cur_len < MAX_CUSTOM_BLOCKLIST_BYTES {
+                if let Some(parent) = self.custom_feed_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.custom_feed_path)
+                {
+                    use std::io::Write;
+                    for l in persisted_lines {
+                        let _ = writeln!(file, "{l}");
+                    }
                 }
             }
         }
@@ -261,20 +274,35 @@ impl ThreatIntelStore {
         added
     }
 
-    fn insert_indicator(&mut self, indicator: &str, tag: String) -> bool {
+    fn insert_indicator(&mut self, indicator: &str, tag: String, strict_user_import: bool) -> bool {
+        let min_v4_prefix = if strict_user_import { 16 } else { 8 };
+        let min_v6_prefix = if strict_user_import { 32 } else { 16 };
+
         if let Some((ip_part, prefix_part)) = indicator.split_once('/') {
             if let Ok(v4) = ip_part.parse::<Ipv4Addr>() {
                 if let Ok(p) = prefix_part.parse::<u8>() {
-                    if p <= 32 {
-                        self.ips.insert_v4(v4, p, tag);
-                        return true;
+                    if p >= min_v4_prefix
+                        && p <= 32
+                        && !v4.is_loopback()
+                        && !v4.is_unspecified()
+                        && !v4.is_link_local()
+                        && !v4.is_multicast()
+                        && (!strict_user_import || !v4.is_private())
+                    {
+                        return self.ips.insert_v4(v4, p, tag);
                     }
                 }
             } else if let Ok(v6) = ip_part.parse::<Ipv6Addr>() {
                 if let Ok(p) = prefix_part.parse::<u8>() {
-                    if p <= 128 {
-                        self.ips.insert_v6(v6, p, tag);
-                        return true;
+                    let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+                    if p >= min_v6_prefix
+                        && p <= 128
+                        && !v6.is_loopback()
+                        && !v6.is_unspecified()
+                        && !v6.is_multicast()
+                        && !is_link_local
+                    {
+                        return self.ips.insert_v6(v6, p, tag);
                     }
                 }
             }
@@ -282,22 +310,34 @@ impl ThreatIntelStore {
         }
 
         if let Ok(v4) = indicator.parse::<Ipv4Addr>() {
-            self.ips.insert_v4(v4, 32, tag);
-            return true;
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || (strict_user_import && v4.is_private())
+            {
+                return false;
+            }
+            return self.ips.insert_v4(v4, 32, tag);
         }
         if let Ok(v6) = indicator.parse::<Ipv6Addr>() {
-            self.ips.insert_v6(v6, 128, tag);
-            return true;
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_link_local {
+                return false;
+            }
+            return self.ips.insert_v6(v6, 128, tag);
         }
 
-        // Otherwise treat as domain suffix if valid hostname syntax.
-        if indicator.contains('.')
-            && indicator
+        // Otherwise treat as domain suffix if valid hostname syntax (reject bare 2-level ccTLDs).
+        let clean = indicator.trim().trim_matches('.').to_lowercase();
+        if clean.len() >= 4
+            && clean.contains('.')
+            && !crate::intrusion::is_multi_part_tld(&clean)
+            && clean
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         {
-            self.domains.insert(indicator, tag);
-            return true;
+            return self.domains.insert(&clean, tag);
         }
         false
     }

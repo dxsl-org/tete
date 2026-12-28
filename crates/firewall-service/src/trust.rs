@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::IpAddr;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use firewall_ipc::TrustLevel;
 use sha2::{Digest, Sha256};
@@ -14,13 +16,17 @@ use windows::Win32::Security::Cryptography::Catalog::{
     CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
     CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CATALOG_INFO,
 };
-use windows::Win32::Security::Cryptography::{CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE};
+use windows::Win32::Security::Cryptography::{
+    CertGetNameStringW, CertVerifyCertificateChainPolicy, CERT_CHAIN_POLICY_MICROSOFT_ROOT,
+    CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_STATUS, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+};
 use windows::Win32::Security::WinTrust::{
     WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
     WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
     WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG,
     WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 /// `TRUST_E_NOSIGNATURE` (0x800B0100)
 const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
@@ -100,19 +106,32 @@ pub fn verify_file_signature(path: &Path) -> SignatureStatus {
     }
 
     let wide_path = to_wide(&path_str);
-    let embedded = verify_embedded_authenticode(&wide_path);
+    let embedded = verify_embedded_authenticode(path, &wide_path);
     match embedded {
         SignatureStatus::Unsigned => verify_catalog_signature(path, &wide_path),
         other => other,
     }
 }
 
-fn verify_embedded_authenticode(wide_path: &[u16]) -> SignatureStatus {
+fn verify_embedded_authenticode(path: &Path, wide_path: &[u16]) -> SignatureStatus {
+    // Open with full share mode (READ | WRITE | DELETE) so WinVerifyTrust never locks
+    // binaries with ERROR_SHARING_VIOLATION while legitimate auto-updaters or uninstallers run.
+    let share_all = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share_all)
+        .open(path)
+        .ok();
+    let h_file = opened
+        .as_ref()
+        .map(|f| HANDLE(f.as_raw_handle()))
+        .unwrap_or_default();
+
     unsafe {
         let mut file_info = WINTRUST_FILE_INFO {
             cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
             pcwszFilePath: PCWSTR(wide_path.as_ptr()),
-            hFile: HANDLE::default(),
+            hFile: h_file,
             pgKnownSubject: std::ptr::null_mut(),
         };
 
@@ -134,9 +153,9 @@ fn verify_embedded_authenticode(wide_path: &[u16]) -> SignatureStatus {
         let status = WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
 
         let result = if status == 0 {
-            let (publisher, thumbprint) = extract_publisher_from_state(wvt_data.hWVTStateData)
-                .unwrap_or_else(|| ("Verified Publisher".into(), None));
-            let is_microsoft = publisher.to_lowercase().contains("microsoft");
+            let (publisher, is_microsoft, thumbprint) =
+                extract_signer_info_from_state(wvt_data.hWVTStateData)
+                    .unwrap_or_else(|| ("Verified Publisher".into(), false, None));
             SignatureStatus::Signed {
                 publisher,
                 is_microsoft,
@@ -150,15 +169,21 @@ fn verify_embedded_authenticode(wide_path: &[u16]) -> SignatureStatus {
             }
         };
 
-        // Always close WinTrust state to avoid native memory leaks.
+        // Always close WinTrust state to avoid native memory leaks (while `opened` is still alive).
         wvt_data.dwStateAction = WTD_STATEACTION_CLOSE;
         let _ = WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
+        drop(opened);
         result
     }
 }
 
 fn verify_catalog_signature(path: &Path, wide_path: &[u16]) -> SignatureStatus {
-    let Ok(file) = std::fs::File::open(path) else {
+    let share_all = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share_all)
+        .open(path)
+    else {
         return SignatureStatus::Unsigned;
     };
     let file_handle = HANDLE(file.as_raw_handle());
@@ -194,26 +219,36 @@ fn verify_catalog_signature(path: &Path, wide_path: &[u16]) -> SignatureStatus {
                 return SignatureStatus::Unsigned;
             }
 
-            let cat_ctx = CryptCATAdminEnumCatalogFromHash(
-                cat_admin,
-                &hash_buf[..hash_len as usize],
-                None,
-                None,
-            );
-            if cat_ctx == 0 {
-                return SignatureStatus::Unsigned;
-            }
+            let tag_str: String = hash_buf[..hash_len as usize]
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect();
+            let wide_tag = to_wide(&tag_str);
 
-            let mut cat_info = CATALOG_INFO {
-                cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
-                ..Default::default()
-            };
-            let res = if CryptCATCatalogInfoFromContext(cat_ctx, &mut cat_info, 0).is_ok() {
-                let tag_str: String = hash_buf[..hash_len as usize]
-                    .iter()
-                    .map(|b| format!("{b:02X}"))
-                    .collect();
-                let wide_tag = to_wide(&tag_str);
+            // Iterate all matching catalogs until one verifies cleanly (prevents an older/expired
+            // catalog from shadowing a newer valid Windows cumulative update catalog).
+            let mut prev_ctx: Option<isize> = None;
+            let mut last_invalid: Option<u32> = None;
+            for _ in 0..32 {
+                let cat_ctx = CryptCATAdminEnumCatalogFromHash(
+                    cat_admin,
+                    &hash_buf[..hash_len as usize],
+                    None,
+                    prev_ctx.as_mut().map(|p| p as *mut isize),
+                );
+                if cat_ctx == 0 {
+                    break;
+                }
+                // `CryptCATAdminEnumCatalogFromHash` releases the previous context when passing it back.
+                prev_ctx = Some(cat_ctx);
+
+                let mut cat_info = CATALOG_INFO {
+                    cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
+                    ..Default::default()
+                };
+                if CryptCATCatalogInfoFromContext(cat_ctx, &mut cat_info, 0).is_err() {
+                    continue;
+                }
 
                 let mut wvt_cat = WINTRUST_CATALOG_INFO {
                     cbStruct: std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32,
@@ -246,33 +281,37 @@ fn verify_catalog_signature(path: &Path, wide_path: &[u16]) -> SignatureStatus {
                 let status =
                     WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
 
-                let sig = if status == 0 {
-                    let (publisher, thumbprint) =
-                        extract_publisher_from_state(wvt_data.hWVTStateData)
-                            .unwrap_or_else(|| ("Microsoft Windows".into(), None));
-                    let is_microsoft = publisher.to_lowercase().contains("microsoft");
-                    SignatureStatus::Signed {
+                let verified = if status == 0 {
+                    let (publisher, is_microsoft, thumbprint) =
+                        extract_signer_info_from_state(wvt_data.hWVTStateData)
+                            .unwrap_or_else(|| ("Catalog Verified Publisher".into(), false, None));
+                    Some(SignatureStatus::Signed {
                         publisher,
                         is_microsoft,
                         thumbprint,
-                    }
-                } else if status == TRUST_E_NOSIGNATURE {
-                    SignatureStatus::Unsigned
+                    })
                 } else {
-                    SignatureStatus::Invalid {
-                        code: status as u32,
+                    if status != TRUST_E_NOSIGNATURE {
+                        last_invalid = Some(status as u32);
                     }
+                    None
                 };
 
                 wvt_data.dwStateAction = WTD_STATEACTION_CLOSE;
                 let _ = WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
-                sig
-            } else {
-                SignatureStatus::Unsigned
-            };
 
-            let _ = CryptCATAdminReleaseCatalogContext(cat_admin, cat_ctx, 0);
-            res
+                if let Some(sig) = verified {
+                    let _ = CryptCATAdminReleaseCatalogContext(cat_admin, cat_ctx, 0);
+                    return sig;
+                }
+            }
+            if let Some(ctx) = prev_ctx {
+                let _ = CryptCATAdminReleaseCatalogContext(cat_admin, ctx, 0);
+            }
+            match last_invalid {
+                Some(code) => SignatureStatus::Invalid { code },
+                None => SignatureStatus::Unsigned,
+            }
         })();
 
         let _ = CryptCATAdminReleaseContext(cat_admin, 0);
@@ -280,7 +319,19 @@ fn verify_catalog_signature(path: &Path, wide_path: &[u16]) -> SignatureStatus {
     }
 }
 
-unsafe fn extract_publisher_from_state(state_data: HANDLE) -> Option<(String, Option<String>)> {
+/// Extract `(publisher_name, is_genuine_microsoft_root, composite_thumbprint)` from WinTrust state.
+///
+/// `is_genuine_microsoft_root` is determined cryptographically via
+/// `CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT)` rather than naive string
+/// matching, preventing third-party certificates with `"Microsoft"` in their CN from bypassing
+/// FileScanner/YARA.
+///
+/// The returned `thumbprint` encodes `"<leaf_sha256>|root:<root_sha256>"` when a chain root is
+/// available so `check_binary_mutation` recognizes legitimate vendor leaf-certificate renewals
+/// chaining to the same Root CA and Publisher.
+unsafe fn extract_signer_info_from_state(
+    state_data: HANDLE,
+) -> Option<(String, bool, Option<String>)> {
     if state_data.is_invalid() {
         return None;
     }
@@ -297,14 +348,61 @@ unsafe fn extract_publisher_from_state(state_data: HANDLE) -> Option<(String, Op
         return None;
     }
 
-    let pcert = &*(*cert).pCert;
-    let thumbprint = if !pcert.pbCertEncoded.is_null() && pcert.cbCertEncoded > 0 {
-        let encoded = std::slice::from_raw_parts(pcert.pbCertEncoded, pcert.cbCertEncoded as usize);
-        let digest = Sha256::digest(encoded);
-        Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+    let hash_cert =
+        |pcert_ctx: *const windows::Win32::Security::Cryptography::CERT_CONTEXT| -> Option<String> {
+            if pcert_ctx.is_null() {
+                return None;
+            }
+            let pcert = &*pcert_ctx;
+            if pcert.pbCertEncoded.is_null() || pcert.cbCertEncoded == 0 {
+                return None;
+            }
+            let encoded =
+                std::slice::from_raw_parts(pcert.pbCertEncoded, pcert.cbCertEncoded as usize);
+            let digest = Sha256::digest(encoded);
+            Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+        };
+
+    let leaf_tp = hash_cert((*cert).pCert);
+    let root_tp = if (*signer).csCertChain > 1 {
+        let root_cert = WTHelperGetProvCertFromChain(signer, (*signer).csCertChain - 1);
+        if !root_cert.is_null() {
+            hash_cert((*root_cert).pCert)
+        } else {
+            None
+        }
     } else {
         None
     };
+
+    let thumbprint = match (leaf_tp, root_tp) {
+        (Some(leaf), Some(root)) => Some(format!("{leaf}|root:{root}")),
+        (Some(leaf), None) => Some(leaf),
+        _ => None,
+    };
+
+    let mut is_microsoft = false;
+    if !(*signer).pChainContext.is_null() {
+        let policy_para = CERT_CHAIN_POLICY_PARA {
+            cbSize: std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() as u32,
+            ..Default::default()
+        };
+        let mut policy_status = CERT_CHAIN_POLICY_STATUS {
+            cbSize: std::mem::size_of::<CERT_CHAIN_POLICY_STATUS>() as u32,
+            ..Default::default()
+        };
+        if CertVerifyCertificateChainPolicy(
+            CERT_CHAIN_POLICY_MICROSOFT_ROOT,
+            (*signer).pChainContext,
+            &policy_para,
+            &mut policy_status,
+        )
+        .as_bool()
+            && policy_status.dwError == 0
+        {
+            is_microsoft = true;
+        }
+    }
 
     let mut name_buf = [0u16; 256];
     let len = CertGetNameStringW(
@@ -314,23 +412,45 @@ unsafe fn extract_publisher_from_state(state_data: HANDLE) -> Option<(String, Op
         None,
         Some(&mut name_buf),
     );
-    if len <= 1 {
-        return None;
-    }
-    let name = String::from_utf16_lossy(&name_buf[..(len as usize - 1)])
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        None
+    let name = if len > 1 {
+        String::from_utf16_lossy(&name_buf[..(len as usize - 1)])
+            .trim()
+            .to_string()
     } else {
-        Some((name, thumbprint))
-    }
+        String::new()
+    };
+    let publisher = if name.is_empty() {
+        "Verified Publisher".to_string()
+    } else {
+        name
+    };
+    Some((publisher, is_microsoft, thumbprint))
+}
+
+/// Read `(file_size, modified_ns)` stamp for invalidating cached signatures/hashes on disk mutation.
+pub fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((md.len(), mtime))
+}
+
+#[derive(Clone)]
+struct CachedTrustEntry {
+    stamp: Option<(u64, u64)>,
+    checked_at: Instant,
+    status: SignatureStatus,
 }
 
 /// Non-blocking cache that runs `WinVerifyTrust` on a background OS thread so
-/// 250ms network monitoring ticks never block on disk hashing.
+/// 250ms network monitoring ticks never block on disk hashing, while re-validating
+/// `(size, mtime)` periodically so in-place binary replacement cannot reuse stale verdicts.
 pub struct AppTrustCache {
-    cache: Arc<Mutex<HashMap<String, SignatureStatus>>>,
+    cache: Arc<Mutex<HashMap<String, CachedTrustEntry>>>,
     inflight: Arc<Mutex<HashSet<String>>>,
     tx: std::sync::mpsc::SyncSender<String>,
 }
@@ -348,12 +468,21 @@ impl AppTrustCache {
             .spawn(move || {
                 while let Ok(path_str) = rx.recv() {
                     let key = path_str.to_lowercase();
-                    let status = verify_file_signature(Path::new(&path_str));
+                    let p = Path::new(&path_str);
+                    let stamp = file_stamp(p);
+                    let status = verify_file_signature(p);
                     if let Ok(mut c) = cache_bg.lock() {
                         if c.len() > 2048 {
                             c.clear();
                         }
-                        c.insert(key.clone(), status);
+                        c.insert(
+                            key.clone(),
+                            CachedTrustEntry {
+                                stamp,
+                                checked_at: Instant::now(),
+                                status,
+                            },
+                        );
                     }
                     if let Ok(mut inf) = inflight_bg.lock() {
                         inf.remove(&key);
@@ -380,9 +509,28 @@ impl AppTrustCache {
         if key.starts_with("pid:") {
             return SignatureStatus::Unsigned;
         }
-        if let Ok(c) = self.cache.lock() {
-            if let Some(found) = c.get(&key) {
-                return found.clone();
+        let mut needs_refresh = false;
+        let cached_status = if let Ok(mut c) = self.cache.lock() {
+            if let Some(entry) = c.get_mut(&key) {
+                if entry.checked_at.elapsed() >= Duration::from_secs(30) {
+                    let cur_stamp = file_stamp(Path::new(app_path));
+                    if cur_stamp != entry.stamp {
+                        needs_refresh = true;
+                    } else {
+                        entry.checked_at = Instant::now();
+                    }
+                }
+                Some(entry.status.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(status) = cached_status {
+            if !needs_refresh {
+                return status;
             }
         }
         if let Ok(mut inf) = self.inflight.lock() {
@@ -474,10 +622,16 @@ pub fn evaluate_app_risk(
         SignatureStatus::Pending => {}
     }
 
-    // 1. System binary masquerading check
+    // 1. System binary masquerading check (exclude user-writable C:\Windows subdirs like \Temp\, \Tasks\)
     let is_sys_name = SYSTEM_PROCESS_NAMES.iter().any(|&n| n == name_lower);
     if is_sys_name {
-        let in_windows_dir = path_lower.starts_with(r"c:\windows\");
+        let in_writable_win_subdir = path_lower.contains(r"\windows\temp\")
+            || path_lower.contains(r"\windows\tasks\")
+            || path_lower.contains(r"\windows\tracing\")
+            || path_lower.contains(r"\windows\registration\crmlog\")
+            || path_lower.contains(r"\spool\drivers\color\")
+            || path_lower.contains(r"\syswow64\tasks\");
+        let in_windows_dir = path_lower.starts_with(r"c:\windows\") && !in_writable_win_subdir;
         let bad_sig = matches!(
             sig,
             SignatureStatus::Unsigned | SignatureStatus::Invalid { .. }

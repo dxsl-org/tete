@@ -345,3 +345,56 @@ fn math_module_byte_distribution() {
     // A range outside the file is undefined: neither the test nor its negation matches.
     assert!(!got.iter().any(|n| n.contains("OutOfFile")), "{got:?}");
 }
+
+#[test]
+fn regression_quantifier_overflow_global_deps_and_per_pattern_budget() {
+    // 1. Negative / overflowing quantifiers and i64::MIN string offset must never panic or false-match.
+    let set = rules(
+        r#"
+        rule NegCount { strings: $a = "never-here" condition: (-1) of ($a) }
+        rule HugePct { strings: $a = "never-here" condition: (9223372036854775807)% of ($a) }
+        rule NegPct { strings: $a = "never-here" condition: (-10)% of ($a) }
+        rule MinIdx { strings: $a = "hello-world" condition: @a[-9223372036854775807 - 1] >= 0 }
+        "#,
+    );
+    assert!(run(&set, b"hello-world", 16).is_empty());
+
+    // 2. Global rule depending on an earlier non-global private rule must evaluate properly.
+    let gset = rules(
+        r#"
+        private rule Helper { strings: $m = "magic-hdr" condition: $m }
+        global rule Gate { condition: Helper }
+        rule Target { strings: $p = "payload-xyz" condition: $p }
+        "#,
+    );
+    assert_eq!(
+        run(&gset, b"magic-hdr ... payload-xyz", 32),
+        names(&["Target"])
+    );
+    assert!(run(&gset, b"no-hdr ... payload-xyz", 32).is_empty());
+
+    // 3. One pathological jump pattern must hit PATTERN_BUDGET without aborting sibling rules.
+    let pset = rules(
+        r#"
+        rule BadJump { strings: $s = { 61 62 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 61 [0-2] 62 63 62 } condition: $s }
+        rule Sibling { strings: $k = "clean-sibling-hit" condition: $k }
+        "#,
+    );
+    let mut data: Vec<u8> = b"aba".iter().copied().cycle().take(30_000).collect();
+    data.extend_from_slice(b"clean-sibling-hit");
+    let src = Bytes(&data);
+    let mut scan = pset.begin();
+    for c in data.chunks(1 << 16) {
+        scan.feed(c, &src);
+    }
+    assert!(
+        !scan.aborted(),
+        "single bad pattern must not abort whole file"
+    );
+    let hits: Vec<String> = scan
+        .finish(&src, None)
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(hits, names(&["Sibling"]));
+}

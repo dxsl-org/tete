@@ -9,7 +9,7 @@ receives fixes.
 
 Please report vulnerabilities privately through
 [GitHub private vulnerability reporting](https://github.com/dxsl-org/tete/security/advisories/new),
-not in public issues. Include the Tete version, Windows version and steps to reproduce.
+not in public issues. Include the Tete Security version, Windows version and steps to reproduce.
 
 We acknowledge reports within 7 days and aim to release a fix within 30 days for confirmed
 issues, crediting the reporter unless asked not to.

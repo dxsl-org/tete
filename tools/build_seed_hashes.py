@@ -29,6 +29,7 @@ import io
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -49,10 +50,11 @@ SEED_MASK = 0xA5  # must match `SEED_MASK` in crates/firewall-service/src/filesc
 
 def http_get(url: str, accept: str = "*/*") -> bytes:
     headers = {"User-Agent": USER_AGENT, "Accept": accept}
-    token = os.environ.get("GITHUB_TOKEN")
-    if token and "api.github.com" in url:
-        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and urllib.parse.urlparse(url).hostname == "api.github.com":
+        # Unredirected header prevents leaking GITHUB_TOKEN on cross-host redirects.
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=120) as resp:
         data = resp.read(MAX_ASSET_BYTES + 1)
     if len(data) > MAX_ASSET_BYTES:
@@ -60,14 +62,14 @@ def http_get(url: str, accept: str = "*/*") -> bytes:
     return data
 
 
-def releases(repo: str, limit: int) -> list[dict]:
+def releases(repo: str, limit: int) -> tuple[list[dict], bool]:
     url = f"https://api.github.com/repos/{repo}/releases?per_page={min(limit, 100)}"
     try:
         data = json.loads(http_get(url, "application/vnd.github+json"))
-    except Exception as e:  # noqa: BLE001 - report and continue with other repos
+    except Exception as e:  # noqa: BLE001 - report and mark repo failed
         print(f"  ! {repo}: {e}", file=sys.stderr)
-        return []
-    return [r for r in data if not r.get("draft")][:limit]
+        return [], False
+    return [r for r in data if not r.get("draft")][:limit], True
 
 
 def is_pe(blob: bytes) -> bool:
@@ -91,25 +93,34 @@ def members(name: str, blob: bytes, wanted: tuple[str, ...]):
             if not info.filename.lower().endswith(wanted):
                 continue
             try:
-                data = zf.read(info)
+                with zf.open(info) as stream:
+                    data = stream.read(MAX_ASSET_BYTES + 1)
             except RuntimeError:  # encrypted member
+                continue
+            if len(data) > MAX_ASSET_BYTES:
                 continue
             if is_pe(data):
                 yield info.filename, data
     elif lname.endswith(".gz"):
-        data = gzip.decompress(blob)
-        if is_pe(data):
+        with gzip.GzipFile(fileobj=io.BytesIO(blob)) as gz:
+            data = gz.read(MAX_ASSET_BYTES + 1)
+        if len(data) <= MAX_ASSET_BYTES and is_pe(data):
             yield name[:-3], data
     elif is_pe(blob):
         yield name, blob
 
 
-def build(limit: int) -> tuple[list[str], dict[str, int]]:
+def build(limit: int) -> tuple[list[str], dict[str, int], list[str]]:
     lines: dict[str, str] = {}
     stats: dict[str, int] = {}
+    failed_repos: list[str] = []
     for repo, tag, asset_filter, wanted in SOURCES:
         print(f"* {repo}", file=sys.stderr)
-        for rel in releases(repo, limit):
+        rels, ok = releases(repo, limit)
+        if not ok:
+            failed_repos.append(repo)
+            continue
+        for rel in rels:
             version = rel.get("tag_name") or rel.get("name") or "?"
             for asset in rel.get("assets", []):
                 aname = asset.get("name", "")
@@ -130,8 +141,11 @@ def build(limit: int) -> tuple[list[str], dict[str, int]]:
                         lines[digest] = f"{digest};{tag} {version} ({short})"
                         stats[repo] = stats.get(repo, 0) + 1
                 del blob
-        print(f"  {stats.get(repo, 0)} binaries", file=sys.stderr)
-    return sorted(lines.values(), key=lambda l: l.split(";", 1)[1].lower()), stats
+        count = stats.get(repo, 0)
+        print(f"  {count} binaries", file=sys.stderr)
+        if count == 0:
+            failed_repos.append(repo)
+    return sorted(lines.values(), key=lambda l: l.split(";", 1)[1].lower()), stats, failed_repos
 
 
 def main() -> int:
@@ -143,7 +157,13 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    body, stats = build(args.releases)
+    body, stats, failed_repos = build(args.releases)
+    if failed_repos:
+        print(
+            f"error: failed or empty source repo(s): {', '.join(failed_repos)}; output left unchanged",
+            file=sys.stderr,
+        )
+        return 1
     if not body:
         print("no hashes collected; output left unchanged", file=sys.stderr)
         return 1

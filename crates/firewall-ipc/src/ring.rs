@@ -94,7 +94,7 @@ impl BandwidthRing {
 
     /// Map a normalized horizontal cursor ratio `t` in `[0.0, 1.0]` to a sample.
     pub fn sample_at_ratio(&self, t: f32) -> Option<(usize, BandwidthSample)> {
-        if self.samples.is_empty() {
+        if !t.is_finite() || self.samples.is_empty() {
             return None;
         }
         let clamped = t.clamp(0.0, 1.0);
@@ -127,5 +127,7 @@ mod tests {
         let (idx, hovered) = ring.sample_at_ratio(1.0).unwrap();
         assert_eq!(idx, 59);
         assert_eq!(hovered, last);
+        assert_eq!(ring.sample_at_ratio(f32::NAN), None);
+        assert_eq!(ring.sample_at_ratio(f32::INFINITY), None);
     }
 }

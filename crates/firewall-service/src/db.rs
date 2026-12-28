@@ -7,6 +7,9 @@ use firewall_ipc::{
     RuleTarget, StorageMode,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+
+use crate::managed::normalize_rule_path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceSettings {
@@ -68,9 +71,10 @@ impl UsageAccumulator {
             return;
         }
         let bucket = (now_unix / 3600) * 3600;
+        let norm_path = normalize_rule_path(app_path);
         let entry = self
             .entries
-            .entry((bucket, app_path.to_string()))
+            .entry((bucket, norm_path))
             .or_insert_with(|| (app_name.to_string(), 0, 0, 0));
         entry.1 = entry.1.saturating_add(rx_delta);
         entry.2 = entry.2.saturating_add(tx_delta);
@@ -103,6 +107,7 @@ impl FirewallDb {
         let conn = Connection::open(path)?;
         let db = Self { conn };
         db.configure_and_migrate()?;
+        db.prune_old_history(now_unix());
         Ok(db)
     }
 
@@ -184,7 +189,50 @@ impl FirewallDb {
             "ALTER TABLE firewall_rules ADD COLUMN locked_by_admin INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Deduplicate any legacy case-colliding rule / known_app rows so case-insensitive
+        // Windows paths cannot create conflicting Allow/Block entries.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "
+            DELETE FROM firewall_rules
+            WHERE id NOT IN (
+                SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (
+                        PARTITION BY target_kind, LOWER(target_value)
+                        ORDER BY locked_by_admin DESC, id DESC
+                    ) AS rn
+                    FROM firewall_rules
+                ) WHERE rn = 1
+            );
+            DELETE FROM known_apps
+            WHERE rowid NOT IN (
+                SELECT rowid FROM (
+                    SELECT rowid, ROW_NUMBER() OVER (
+                        PARTITION BY LOWER(app_path)
+                        ORDER BY last_seen DESC, rowid DESC
+                    ) AS rn
+                    FROM known_apps
+                ) WHERE rn = 1
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_firewall_rules_target_nocase
+                ON firewall_rules(target_kind, target_value COLLATE NOCASE);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_known_apps_path_nocase
+                ON known_apps(app_path COLLATE NOCASE);
+            ",
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Delete hourly usage rows older than 90 days and trigger a passive WAL checkpoint
+    /// so `firewall.db` and `firewall.db-wal` remain bounded over months of uptime.
+    pub fn prune_old_history(&self, now_unix: i64) {
+        let cutoff = now_unix.saturating_sub(90 * 86_400);
+        let _ = self.conn.execute(
+            "DELETE FROM traffic_hourly WHERE bucket_hour_utc < ?1",
+            params![cutoff],
+        );
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
 
     pub fn journal_mode(&self) -> rusqlite::Result<String> {
@@ -210,24 +258,29 @@ impl FirewallDb {
         direction: RuleDirection,
         locked_by_admin: bool,
     ) -> rusqlite::Result<FirewallRule> {
+        let norm_path = normalize_rule_path(app_path);
         let target = RuleTarget::App {
-            app_path: app_path.to_string(),
+            app_path: norm_path.clone(),
         };
-        let rule = self.add_rule_with_lock(
+        let tx = self.conn.unchecked_transaction()?;
+        let rule = add_rule_with_lock_in_conn(
+            &tx,
             &target,
             action,
             direction,
             Some(app_name.to_string()),
             locked_by_admin,
         )?;
-        self.set_known_app_decision(app_path, app_name, action.as_str())?;
+        set_known_app_decision_in_conn(&tx, &norm_path, app_name, action.as_str())?;
+        tx.commit()?;
         Ok(rule)
     }
 
     pub fn remove_app_rule(&self, app_path: &str) -> rusqlite::Result<()> {
+        let norm_path = normalize_rule_path(app_path);
         self.conn.execute(
-            "DELETE FROM firewall_rules WHERE target_kind = 'app' AND target_value = ?1",
-            params![app_path],
+            "DELETE FROM firewall_rules WHERE target_kind = 'app' AND target_value = ?1 COLLATE NOCASE",
+            params![norm_path],
         )?;
         Ok(())
     }
@@ -250,39 +303,11 @@ impl FirewallDb {
         note: Option<String>,
         locked_by_admin: bool,
     ) -> rusqlite::Result<FirewallRule> {
-        let now = now_unix();
-        let locked_i: i64 = if locked_by_admin { 1 } else { 0 };
-        self.conn.execute(
-            "
-            INSERT INTO firewall_rules (target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin)
-            VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
-            ON CONFLICT(target_kind, target_value) DO UPDATE SET
-                action = excluded.action,
-                direction = excluded.direction,
-                enabled = 1,
-                note = COALESCE(excluded.note, firewall_rules.note),
-                locked_by_admin = CASE WHEN excluded.locked_by_admin = 1 THEN 1 ELSE firewall_rules.locked_by_admin END
-            ",
-            params![
-                target.kind_str(),
-                target.value_str(),
-                action.as_str(),
-                direction.as_str(),
-                now,
-                note,
-                locked_i
-            ],
-        )?;
-
-        self.conn.query_row(
-            "
-            SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin
-            FROM firewall_rules
-            WHERE target_kind = ?1 AND target_value = ?2
-            ",
-            params![target.kind_str(), target.value_str()],
-            row_to_rule,
-        )
+        let tx = self.conn.unchecked_transaction()?;
+        let rule =
+            add_rule_with_lock_in_conn(&tx, target, action, direction, note, locked_by_admin)?;
+        tx.commit()?;
+        Ok(rule)
     }
 
     pub fn lock_all_existing_rules_as_admin(&self) -> rusqlite::Result<()> {
@@ -311,7 +336,7 @@ impl FirewallDb {
     }
 
     pub fn list_rules(&self) -> rusqlite::Result<Vec<FirewallRule>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "
             SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin
             FROM firewall_rules
@@ -334,61 +359,61 @@ impl FirewallDb {
         app_name: &str,
     ) -> rusqlite::Result<KnownAppState> {
         let now = now_unix();
-        let existing: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT decision FROM known_apps WHERE app_path = ?1",
-                params![app_path],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let norm_path = normalize_rule_path(app_path);
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<(String, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT app_path, decision FROM known_apps WHERE app_path = ?1 COLLATE NOCASE",
+            )?;
+            stmt.query_row(params![norm_path], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?
+        };
 
-        match existing.as_deref() {
-            Some("allow") => {
-                let _ = self.conn.execute(
-                    "UPDATE known_apps SET last_seen = ?1 WHERE app_path = ?2",
-                    params![now, app_path],
-                );
-                Ok(KnownAppState::Allowed)
+        let state = match existing.as_ref().map(|(p, d)| (p.as_str(), d.as_str())) {
+            Some((stored_path, "allow")) => {
+                let mut stmt =
+                    tx.prepare_cached("UPDATE known_apps SET last_seen = ?1 WHERE app_path = ?2")?;
+                let _ = stmt.execute(params![now, stored_path]);
+                KnownAppState::Allowed
             }
-            Some("block") => {
-                let _ = self.conn.execute(
-                    "UPDATE known_apps SET last_seen = ?1 WHERE app_path = ?2",
-                    params![now, app_path],
-                );
-                Ok(KnownAppState::Blocked)
+            Some((stored_path, "block")) => {
+                let mut stmt =
+                    tx.prepare_cached("UPDATE known_apps SET last_seen = ?1 WHERE app_path = ?2")?;
+                let _ = stmt.execute(params![now, stored_path]);
+                KnownAppState::Blocked
             }
-            Some(_) => Ok(KnownAppState::Pending),
+            Some(_) => KnownAppState::Pending,
             None => {
-                self.conn.execute(
+                let mut stmt = tx.prepare_cached(
                     "
                     INSERT INTO known_apps (app_path, app_name, first_seen, last_seen, decision)
                     VALUES (?1, ?2, ?3, ?3, 'pending')
                     ",
-                    params![app_path, app_name, now],
                 )?;
-                Ok(KnownAppState::NewApp)
+                stmt.execute(params![norm_path, app_name, now])?;
+                KnownAppState::NewApp
             }
-        }
+        };
+        tx.commit()?;
+        Ok(state)
     }
 
     pub fn get_known_app_identity(
         &self,
         app_path: &str,
     ) -> rusqlite::Result<Option<KnownAppIdentity>> {
-        self.conn
-            .query_row(
-                "SELECT decision, sha256, signer_thumbprint FROM known_apps WHERE app_path = ?1",
-                params![app_path],
-                |row| {
-                    Ok(KnownAppIdentity {
-                        decision: row.get(0)?,
-                        sha256: row.get(1)?,
-                        signer_thumbprint: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
+        let norm_path = normalize_rule_path(app_path);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT decision, sha256, signer_thumbprint FROM known_apps WHERE app_path = ?1 COLLATE NOCASE",
+        )?;
+        stmt.query_row(params![norm_path], |row| {
+            Ok(KnownAppIdentity {
+                decision: row.get(0)?,
+                sha256: row.get(1)?,
+                signer_thumbprint: row.get(2)?,
+            })
+        })
+        .optional()
     }
 
     pub fn update_known_app_identity(
@@ -400,19 +425,38 @@ impl FirewallDb {
         signer_thumbprint: Option<&str>,
     ) -> rusqlite::Result<()> {
         let now = now_unix();
-        self.conn.execute(
-            "
-            INSERT INTO known_apps (app_path, app_name, first_seen, last_seen, decision, sha256, signer_thumbprint)
-            VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)
-            ON CONFLICT(app_path) DO UPDATE SET
-                app_name = excluded.app_name,
-                last_seen = excluded.last_seen,
-                decision = excluded.decision,
-                sha256 = COALESCE(excluded.sha256, known_apps.sha256),
-                signer_thumbprint = COALESCE(excluded.signer_thumbprint, known_apps.signer_thumbprint)
-            ",
-            params![app_path, app_name, now, decision, sha256, signer_thumbprint],
-        )?;
+        let norm_path = normalize_rule_path(app_path);
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT app_path FROM known_apps WHERE app_path = ?1 COLLATE NOCASE",
+                params![norm_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(stored) = existing {
+            tx.execute(
+                "
+                UPDATE known_apps SET
+                    app_name = ?1,
+                    last_seen = ?2,
+                    decision = ?3,
+                    sha256 = COALESCE(?4, sha256),
+                    signer_thumbprint = COALESCE(?5, signer_thumbprint)
+                WHERE app_path = ?6
+                ",
+                params![app_name, now, decision, sha256, signer_thumbprint, stored],
+            )?;
+        } else {
+            tx.execute(
+                "
+                INSERT INTO known_apps (app_path, app_name, first_seen, last_seen, decision, sha256, signer_thumbprint)
+                VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)
+                ",
+                params![norm_path, app_name, now, decision, sha256, signer_thumbprint],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -422,18 +466,10 @@ impl FirewallDb {
         app_name: &str,
         decision: &str,
     ) -> rusqlite::Result<()> {
-        let now = now_unix();
-        self.conn.execute(
-            "
-            INSERT INTO known_apps (app_path, app_name, first_seen, last_seen, decision)
-            VALUES (?1, ?2, ?3, ?3, ?4)
-            ON CONFLICT(app_path) DO UPDATE SET
-                app_name = excluded.app_name,
-                last_seen = excluded.last_seen,
-                decision = excluded.decision
-            ",
-            params![app_path, app_name, now, decision],
-        )?;
+        let norm_path = normalize_rule_path(app_path);
+        let tx = self.conn.unchecked_transaction()?;
+        set_known_app_decision_in_conn(&tx, &norm_path, app_name, decision)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -470,15 +506,19 @@ impl FirewallDb {
             ("auto_block_threats", settings.auto_block_threats),
             ("managed_mode", settings.managed_mode),
         ];
-        for (k, v) in pairs {
-            self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
                 "
                 INSERT INTO settings (key, value) VALUES (?1, ?2)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 ",
-                params![k, if v { "1" } else { "0" }],
             )?;
+            for (k, v) in pairs {
+                stmt.execute(params![k, if v { "1" } else { "0" }])?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -491,7 +531,7 @@ impl FirewallDb {
         }
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "
                 INSERT INTO traffic_hourly (bucket_hour_utc, app_path, app_name, rx_bytes, tx_bytes, conn_count)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -503,13 +543,14 @@ impl FirewallDb {
                 ",
             )?;
             for (bucket, path, name, rx, tx_bytes, conns) in batch {
+                let norm_path = normalize_rule_path(path);
                 stmt.execute(params![
                     bucket,
-                    path,
+                    norm_path,
                     name,
-                    *rx as i64,
-                    *tx_bytes as i64,
-                    *conns as i64
+                    (*rx).min(i64::MAX as u64) as i64,
+                    (*tx_bytes).min(i64::MAX as u64) as i64,
+                    (*conns).min(i64::MAX as u64) as i64
                 ])?;
             }
         }
@@ -522,28 +563,32 @@ impl FirewallDb {
         window: HistoryWindow,
         now_unix: i64,
     ) -> rusqlite::Result<(Vec<AppUsageSummary>, Vec<HourlyBucketPoint>)> {
+        let tz_offset = local_utc_offset_secs();
         let cutoff = match window {
-            HistoryWindow::Today => (now_unix / 86_400) * 86_400,
+            HistoryWindow::Today => (now_unix + tz_offset).div_euclid(86_400) * 86_400 - tz_offset,
             HistoryWindow::Days7 => now_unix - 7 * 86_400,
             HistoryWindow::Days30 => now_unix - 30 * 86_400,
         };
 
-        // Load enabled app rules for badge display.
+        // Load enabled app rules for badge display; `list_rules` is ordered by `id DESC`
+        // so `.entry(...).or_insert(...)` ensures the newest rule wins on any legacy duplicates.
         let mut app_rules: HashMap<String, RuleAction> = HashMap::new();
         for rule in self.list_rules()? {
             if rule.enabled {
                 if let RuleTarget::App { app_path } = rule.target {
-                    app_rules.insert(app_path.to_lowercase(), rule.action);
+                    app_rules
+                        .entry(normalize_rule_path(&app_path).to_lowercase())
+                        .or_insert(rule.action);
                 }
             }
         }
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "
-            SELECT app_path, app_name, SUM(rx_bytes), SUM(tx_bytes), SUM(conn_count)
+            SELECT app_path, app_name, SUM(rx_bytes), SUM(tx_bytes), MAX(conn_count)
             FROM traffic_hourly
             WHERE bucket_hour_utc >= ?1
-            GROUP BY app_path
+            GROUP BY LOWER(app_path)
             ORDER BY (SUM(rx_bytes) + SUM(tx_bytes)) DESC
             LIMIT 200
             ",
@@ -566,7 +611,9 @@ impl FirewallDb {
         })?;
         for r in rows {
             let (app_path, app_name, rx_bytes, tx_bytes, conn_count) = r?;
-            let rule_action = app_rules.get(&app_path.to_lowercase()).copied();
+            let rule_action = app_rules
+                .get(&normalize_rule_path(&app_path).to_lowercase())
+                .copied();
             apps.push(AppUsageSummary {
                 app_path,
                 app_name,
@@ -578,14 +625,14 @@ impl FirewallDb {
             });
         }
 
-        // Aggregate timeline buckets (hourly for Today, daily for 7d / 30d).
+        // Aggregate timeline buckets (local hourly for Today, local daily for 7d / 30d).
         let bucket_span: i64 = match window {
             HistoryWindow::Today => 3600,
             HistoryWindow::Days7 | HistoryWindow::Days30 => 86_400,
         };
-        let mut bstmt = self.conn.prepare(
+        let mut bstmt = self.conn.prepare_cached(
             "
-            SELECT (bucket_hour_utc / ?2) * ?2 AS slot, SUM(rx_bytes), SUM(tx_bytes)
+            SELECT ((bucket_hour_utc + ?3) / ?2) * ?2 - ?3 AS slot, SUM(rx_bytes), SUM(tx_bytes)
             FROM traffic_hourly
             WHERE bucket_hour_utc >= ?1
             GROUP BY slot
@@ -593,21 +640,23 @@ impl FirewallDb {
             ",
         )?;
         let mut buckets = Vec::new();
-        let brows = bstmt.query_map(params![cutoff, bucket_span], |row| {
+        let brows = bstmt.query_map(params![cutoff, bucket_span, tz_offset], |row| {
             let slot: i64 = row.get(0)?;
             let rx: i64 = row.get(1)?;
             let tx: i64 = row.get(2)?;
             Ok((slot, rx.max(0) as u64, tx.max(0) as u64))
         })?;
+        let local_now_day = (now_unix + tz_offset).div_euclid(86_400);
         for b in brows {
             let (slot, rx_bytes, tx_bytes) = b?;
             let label = match window {
                 HistoryWindow::Today => {
-                    let hour = (slot.rem_euclid(86_400)) / 3600;
+                    let hour = (slot + tz_offset).rem_euclid(86_400) / 3600;
                     format!("{hour:02}:00")
                 }
                 HistoryWindow::Days7 | HistoryWindow::Days30 => {
-                    let days_ago = ((now_unix / 86_400) - (slot / 86_400)).max(0);
+                    let local_slot_day = (slot + tz_offset).div_euclid(86_400);
+                    let days_ago = (local_now_day - local_slot_day).max(0);
                     if days_ago == 0 {
                         "Today".to_string()
                     } else {
@@ -624,6 +673,133 @@ impl FirewallDb {
         }
 
         Ok((apps, buckets))
+    }
+}
+
+fn normalize_target(target: &RuleTarget) -> (&'static str, String) {
+    match target {
+        RuleTarget::App { app_path } => ("app", normalize_rule_path(app_path)),
+        RuleTarget::Domain { domain } => {
+            ("domain", domain.trim().trim_end_matches('.').to_lowercase())
+        }
+        RuleTarget::Ip { ip } => ("ip", ip.trim().to_string()),
+    }
+}
+
+fn add_rule_with_lock_in_conn(
+    conn: &Connection,
+    target: &RuleTarget,
+    action: RuleAction,
+    direction: RuleDirection,
+    note: Option<String>,
+    locked_by_admin: bool,
+) -> rusqlite::Result<FirewallRule> {
+    let now = now_unix();
+    let locked_i: i64 = if locked_by_admin { 1 } else { 0 };
+    let (kind, value) = normalize_target(target);
+
+    let existing: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id, locked_by_admin FROM firewall_rules WHERE target_kind = ?1 AND target_value = ?2 COLLATE NOCASE",
+            params![kind, value],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let rule_id = if let Some((id, existing_locked)) = existing {
+        if existing_locked != 0 && !locked_by_admin {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_AUTH),
+                Some("Rule is locked by Administrator".into()),
+            ));
+        }
+        conn.execute(
+            "
+            UPDATE firewall_rules SET
+                target_value = ?1,
+                action = ?2,
+                direction = ?3,
+                enabled = 1,
+                note = COALESCE(?4, note),
+                locked_by_admin = CASE WHEN ?5 = 1 THEN 1 ELSE locked_by_admin END
+            WHERE id = ?6
+            ",
+            params![
+                value,
+                action.as_str(),
+                direction.as_str(),
+                note,
+                locked_i,
+                id
+            ],
+        )?;
+        id
+    } else {
+        conn.execute(
+            "
+            INSERT INTO firewall_rules (target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin)
+            VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+            ",
+            params![kind, value, action.as_str(), direction.as_str(), now, note, locked_i],
+        )?;
+        conn.last_insert_rowid()
+    };
+
+    conn.query_row(
+        "
+        SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin
+        FROM firewall_rules
+        WHERE id = ?1
+        ",
+        params![rule_id],
+        row_to_rule,
+    )
+}
+
+fn set_known_app_decision_in_conn(
+    conn: &Connection,
+    norm_path: &str,
+    app_name: &str,
+    decision: &str,
+) -> rusqlite::Result<()> {
+    let now = now_unix();
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT app_path FROM known_apps WHERE app_path = ?1 COLLATE NOCASE",
+            params![norm_path],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(stored) = existing {
+        conn.execute(
+            "UPDATE known_apps SET app_name = ?1, last_seen = ?2, decision = ?3 WHERE app_path = ?4",
+            params![app_name, now, decision, stored],
+        )?;
+    } else {
+        conn.execute(
+            "
+            INSERT INTO known_apps (app_path, app_name, first_seen, last_seen, decision)
+            VALUES (?1, ?2, ?3, ?3, ?4)
+            ",
+            params![norm_path, app_name, now, decision],
+        )?;
+    }
+    Ok(())
+}
+
+fn local_utc_offset_secs() -> i64 {
+    unsafe {
+        let mut tzi = TIME_ZONE_INFORMATION::default();
+        let mode = GetTimeZoneInformation(&mut tzi);
+        if mode == u32::MAX {
+            return 0;
+        }
+        let extra = match mode {
+            2 => tzi.DaylightBias,
+            1 => tzi.StandardBias,
+            _ => 0,
+        };
+        -((tzi.Bias.saturating_add(extra)) as i64) * 60
     }
 }
 
@@ -668,11 +844,18 @@ pub fn now_unix() -> i64 {
 /// True when `dir` is located inside a protected Windows system installation root
 /// (`Program Files`, `Program Files (x86)`, or `Windows`) where portable `./data` must not be written.
 pub fn is_system_install_dir(dir: &Path) -> bool {
-    let norm = dir
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase();
+    let strip_prefix = |p: &Path| {
+        let s = p
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let mut candidates = vec![strip_prefix(dir)];
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        candidates.push(strip_prefix(&canon));
+    }
     let mut roots: Vec<String> = vec![
         r"c:\program files".into(),
         r"c:\program files (x86)".into(),
@@ -691,34 +874,40 @@ pub fn is_system_install_dir(dir: &Path) -> bool {
             }
         }
     }
-    roots
-        .iter()
-        .any(|root| norm == *root || norm.starts_with(&format!("{root}\\")))
+    candidates.iter().any(|norm| {
+        roots
+            .iter()
+            .any(|root| norm == root || norm.starts_with(&format!("{root}\\")))
+    })
 }
 
 /// Verify that `dir` can be created and written to (creating, flushing, and removing a unique
-/// probe file) AND that `dir.join(target_filename)` is not read-only if it already exists.
+/// probe file) AND that `dir.join(target_filename)` (plus any existing SQLite `-wal`/`-shm`
+/// sidecars) is not read-only if it already exists.
 pub fn probe_dir_and_file_writable(dir: &Path, target_filename: &str) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let target = dir.join(target_filename);
-    if target.exists() {
-        if !target.is_file() {
-            return false;
-        }
-        let is_ro = std::fs::metadata(&target)
-            .map(|m| m.permissions().readonly())
-            .unwrap_or(true);
-        if is_ro {
-            return false;
-        }
-        if std::fs::OpenOptions::new()
-            .write(true)
-            .open(&target)
-            .is_err()
-        {
-            return false;
+    for suffix in ["", "-wal", "-shm"] {
+        let target = dir.join(format!("{target_filename}{suffix}"));
+        if target.exists() {
+            if !target.is_file() {
+                return false;
+            }
+            let is_ro = std::fs::metadata(&target)
+                .map(|m| m.permissions().readonly())
+                .unwrap_or(true);
+            if is_ro {
+                return false;
+            }
+            if std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&target)
+                .is_err()
+            {
+                return false;
+            }
         }
     }
     let nanos = SystemTime::now()
@@ -864,7 +1053,7 @@ mod tests {
 
         // 3. Hourly usage batching & Today / 7d / 30d queries
         let now: i64 = 1_750_000_000;
-        let today_bucket = (now / 86_400) * 86_400 + 3600;
+        let today_bucket = (now / 3600) * 3600;
         let three_days_ago = now - 3 * 86_400;
         let twenty_days_ago = now - 20 * 86_400;
 
@@ -1004,5 +1193,70 @@ mod tests {
             let _ = std::fs::set_permissions(&iso_db_path, p);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn case_insensitive_dedup_max_conn_and_history_retention() {
+        let (path, mut db) = temp_db("phase3_sqlite");
+
+        // 1. Case-insensitive path deduplication across rules & known_apps
+        db.upsert_app_rule(
+            r"C:\Apps\Demo.exe",
+            "Demo.exe",
+            RuleAction::Allow,
+            RuleDirection::Both,
+        )
+        .unwrap();
+        db.upsert_app_rule(
+            r"c:/apps/demo.exe",
+            "Demo.exe",
+            RuleAction::Block,
+            RuleDirection::Both,
+        )
+        .unwrap();
+        let rules = db.list_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].action, RuleAction::Block);
+        assert_eq!(
+            db.check_or_register_known_app(r"C:\APPS\DEMO.EXE", "Demo.exe")
+                .unwrap(),
+            KnownAppState::Blocked
+        );
+
+        // 2. MAX(conn_count) across multiple hours & 90-day retention pruning
+        let now = now_unix();
+        let h1 = (now / 3600) * 3600 - 3600;
+        let h2 = (now / 3600) * 3600;
+        let ancient = now - 100 * 86_400;
+        let mut acc = UsageAccumulator::default();
+        acc.record(h1, r"C:\Apps\Demo.exe", "Demo.exe", 100, 50, 7);
+        acc.record(h2, r"c:\apps\demo.exe", "Demo.exe", 200, 60, 3);
+        acc.record(ancient, r"C:\Apps\Ancient.exe", "Ancient.exe", 999, 999, 1);
+        db.flush_usage_batch(&acc.drain()).unwrap();
+
+        let (apps_7d, _) = db.query_history(HistoryWindow::Days7, now).unwrap();
+        assert_eq!(apps_7d.len(), 1);
+        assert_eq!(apps_7d[0].total_bytes, 410);
+        assert_eq!(
+            apps_7d[0].conn_count, 7,
+            "expected MAX(conn_count), not SUM"
+        );
+        assert_eq!(apps_7d[0].rule_action, Some(RuleAction::Block));
+
+        db.prune_old_history(now);
+        let remaining_ancient: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM traffic_hourly WHERE bucket_hour_utc < ?1",
+                params![now - 90 * 86_400],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_ancient, 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }

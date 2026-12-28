@@ -5,7 +5,9 @@ use std::sync::OnceLock;
 use firewall_ipc::{StorageMode, DEFAULT_PIPE_NAME};
 use tokio::sync::watch;
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{LocalFree, HLOCAL, NO_ERROR};
+use windows::Win32::Foundation::{
+    LocalFree, ERROR_GEN_FAILURE, ERROR_SERVICE_ALREADY_RUNNING, HLOCAL, NO_ERROR,
+};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
     SE_KERNEL_OBJECT,
@@ -16,14 +18,15 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, RegisterServiceCtrlHandlerExW, SetServiceObjectSecurity,
-    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART,
-    SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_RUNNING,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
+    SetServiceObjectSecurity, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -32,7 +35,7 @@ use crate::engine::{run_engine, ServiceConfig};
 use crate::wfp::WfpEngine;
 
 pub const SERVICE_NAME: &str = "TeteService";
-pub const SERVICE_DISPLAY_NAME: &str = "Tete Service";
+pub const SERVICE_DISPLAY_NAME: &str = "Tete Security Service";
 
 static SHUTDOWN_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
 static STATUS_HANDLE: OnceLock<usize> = OnceLock::new();
@@ -100,6 +103,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         .enable_all()
         .build();
 
+    let mut final_exit_code: u32 = 0;
     if let Ok(rt) = rt {
         report_status(SERVICE_RUNNING.0, 0);
         let managed_db = FirewallDb::managed_db_path();
@@ -108,6 +112,12 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
             .and_then(|e| e.parent().map(is_system_install_dir))
             .unwrap_or(false);
         let (db_path, storage_mode) = if managed_db.exists() || in_system_dir {
+            let data_dir = Path::new(crate::managed::MANAGED_DATA_DIR);
+            if std::fs::create_dir_all(data_dir).is_ok() {
+                if let Err(e) = crate::managed::harden_directory_dacl(data_dir, false) {
+                    tracing::error!(error = %e, "Failed to harden Managed ProgramData directory");
+                }
+            }
             (managed_db, StorageMode::ManagedProgramData)
         } else {
             FirewallDb::default_db_location()
@@ -118,10 +128,16 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
             enable_ui_watchdog: true,
             storage_mode,
         };
-        let _ = rt.block_on(run_engine(cfg, rx, tx));
+        if let Err(e) = rt.block_on(run_engine(cfg, rx, tx)) {
+            tracing::error!(error = %e, "TeteService engine exited with fatal error");
+            // Non-zero exit code ensures SCM SERVICE_FAILURE_ACTIONS triggers auto-restart.
+            final_exit_code = ERROR_GEN_FAILURE.0;
+        }
+    } else {
+        final_exit_code = ERROR_GEN_FAILURE.0;
     }
 
-    report_status(SERVICE_STOPPED.0, 0);
+    report_status(SERVICE_STOPPED.0, final_exit_code);
 }
 
 /// Harden the current service process DACL so non-Admin / non-System processes
@@ -352,15 +368,25 @@ pub fn install_windows_service_with_path(exe_path: &Path) -> Result<(), String> 
                 )
                 .is_ok()
                 {
-                    let _ = SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, sd);
+                    let dacl_res = SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, sd);
                     if !sd.0.is_null() {
                         let _ = LocalFree(Some(HLOCAL(sd.0)));
                     }
+                    if let Err(e) = dacl_res {
+                        let _ = CloseServiceHandle(service);
+                        let _ = CloseServiceHandle(scm);
+                        return Err(format!("SetServiceObjectSecurity failed: {e}"));
+                    }
                 }
 
-                let _ = StartServiceW(service, None);
+                let start_res = StartServiceW(service, None);
                 let _ = CloseServiceHandle(service);
                 let _ = CloseServiceHandle(scm);
+                if let Err(e) = start_res {
+                    if e.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult() {
+                        return Err(format!("StartServiceW failed: {e}"));
+                    }
+                }
                 Ok(())
             }
             Err(e) => {
@@ -372,6 +398,8 @@ pub fn install_windows_service_with_path(exe_path: &Path) -> Result<(), String> 
 }
 
 /// Stop and remove `TeteService` from Windows SCM without purging WFP (used during upgrades).
+/// Polls `QueryServiceStatus` until `SERVICE_STOPPED` (up to ~7.5s) so binary replacement and
+/// service re-creation never race against `ERROR_SHARING_VIOLATION` / `ERROR_SERVICE_MARKED_FOR_DELETE`.
 pub fn stop_and_delete_service_only() {
     let name_w = to_wide(SERVICE_NAME);
     unsafe {
@@ -379,6 +407,14 @@ pub fn stop_and_delete_service_only() {
             if let Ok(service) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
                 let mut status = SERVICE_STATUS::default();
                 let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+                for _ in 0..30 {
+                    if QueryServiceStatus(service, &mut status).is_ok()
+                        && status.dwCurrentState == SERVICE_STOPPED
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
                 let _ = DeleteService(service);
                 let _ = CloseServiceHandle(service);
             }
@@ -395,6 +431,7 @@ pub fn uninstall_windows_service() -> Result<(), String> {
         );
     }
     stop_and_delete_service_only();
+    crate::etw::EtwNetworkCollector::stop_orphaned_session();
     match WfpEngine::purge_all_tagged_artifacts() {
         Ok(n) => {
             println!("Uninstalled service and cleanly purged {n} WFP filters.");

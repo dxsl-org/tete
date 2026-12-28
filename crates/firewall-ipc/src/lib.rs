@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 pub use ring::{BandwidthRing, BandwidthSample};
 
 /// Default local Windows Named Pipe exposed by `tete-service`.
+/// Default local Named Pipe endpoint shared by `tete-service` and `tete`.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\TeteV1";
+
+/// Maximum NDJSON IPC frame length accepted from a client (1 MiB) to prevent OOM DoS.
+pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Protocol {
@@ -103,8 +107,8 @@ impl RuleTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ClientRole {
-    #[default]
     Admin,
+    #[default]
     StandardUser,
 }
 
@@ -866,5 +870,11 @@ mod tests {
         assert_eq!(format_rate(0), "0 B/s");
         assert_eq!(format_rate(1024), "1.0 KB/s");
         assert_eq!(format_rate(2 * 1024 * 1024), "2.00 MB/s");
+    }
+
+    #[test]
+    fn client_role_defaults_fail_closed() {
+        assert_eq!(ClientRole::default(), ClientRole::StandardUser);
+        assert!(!ClientRole::default().is_admin());
     }
 }

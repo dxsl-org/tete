@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use firewall_ipc::{
     format_bytes, format_rate, AlertPrompt, AutorunLocation, HistoryWindow, ResourceHogKind,
@@ -6,6 +7,7 @@ use firewall_ipc::{
     StorageMode, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 /// Supported UI languages. Adding a new language requires only adding a variant here
 /// and defining its `const Strings` table — the Rust compiler enforces 100% key coverage.
@@ -87,17 +89,16 @@ struct UiPrefs {
     setup_choice: Option<SetupChoice>,
 }
 
-fn prefs_path() -> PathBuf {
-    let (dir, _) = firewall_service::db::resolve_portable_data_dir("ui_prefs.json");
-    dir.join("ui_prefs.json")
+fn prefs_path() -> &'static PathBuf {
+    static PREFS_PATH: OnceLock<PathBuf> = OnceLock::new();
+    PREFS_PATH.get_or_init(|| {
+        let (dir, _) = firewall_service::db::resolve_portable_data_dir("ui_prefs.json");
+        dir.join("ui_prefs.json")
+    })
 }
 
 /// Detect the current Windows user UI language (`LANG_VIETNAMESE = 0x2A`).
 pub fn detect_system_lang() -> Lang {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetUserDefaultUILanguage() -> u16;
-    }
     let lang_id = unsafe { GetUserDefaultUILanguage() };
     if (lang_id & 0x03FF) == 0x2A {
         Lang::Vi
@@ -119,7 +120,11 @@ fn save_prefs(prefs: &UiPrefs) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = std::fs::write(path, json);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::write(path, json);
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -301,8 +306,8 @@ pub struct Strings {
 }
 
 pub const EN: Strings = Strings {
-    window_title: "Tete — Real-Time Network Monitor",
-    brand_title: "TETE",
+    window_title: "Tete Security — Real-Time Network Monitor",
+    brand_title: "TETE SECURITY",
     btn_elevate_wfp: "Elevate WFP Service",
     btn_unlock_admin: "Unlock Admin (UAC)",
     btn_install_managed: "Install Managed PC Lock (Program Files)",
@@ -412,25 +417,25 @@ pub const EN: Strings = Strings {
         "Managed Mode: Administrator privilege required — click 'Unlock Admin (UAC)'",
     toast_launching_admin_console: "Opening elevated Administrator Firewall Console...",
     toast_installing_managed: "Installing Managed PC Protection into Program Files...",
-    setup_title: "Install Tete to keep this PC protected?",
-    setup_body: "Installed: Tete runs as a Windows service from Program Files, starts with Windows and keeps your rules even when this window is closed. Run temporarily: protection stops when Tete closes, you sign out or restart.",
+    setup_title: "Install Tete Security to keep this PC protected?",
+    setup_body: "Installed: Tete Security runs as a Windows service from Program Files, starts with Windows and keeps your rules even when this window is closed. Run temporarily: protection stops when Tete Security closes, you sign out or restart.",
     btn_setup_install: "Install (recommended)",
     btn_setup_temporary: "Run temporarily",
-    temporary_run_banner: "Running temporarily: protection stops when Tete closes or Windows restarts.",
+    temporary_run_banner: "Running temporarily: protection stops when Tete Security closes or Windows restarts.",
     btn_install_now: "Install",
 
-    tray_tip: "Tete — User-Mode WFP",
-    tray_minimized_title: "Tete",
+    tray_tip: "Tete Security — User-Mode WFP",
+    tray_minimized_title: "Tete Security",
     tray_minimized_body: "Minimized to System Tray. Right-click the shield icon to open or quit.",
-    tray_alert_title: "Tete — New Outbound Connection",
-    tray_threat_title: "Tete — Security Threat Warning",
-    tray_menu_open: "Open Tete",
+    tray_alert_title: "Tete Security — New Outbound Connection",
+    tray_threat_title: "Tete Security — Threat Warning",
+    tray_menu_open: "Open Tete Security",
     tray_menu_alert: "Toggle Alert Mode",
     tray_menu_lockdown: "Toggle Lockdown (Block All)",
     tray_menu_lang: "Language: English → Tiếng Việt",
     tray_menu_elevate: "Start Elevated WFP Service",
     tray_menu_unlock_admin: "Unlock Admin Console (UAC)",
-    tray_menu_quit: "Quit Tete",
+    tray_menu_quit: "Quit Tete Security",
 
     tab_processes: "Processes & Resources",
     tab_startup: "Startup & Persistence",
@@ -457,8 +462,8 @@ pub const EN: Strings = Strings {
 };
 
 pub const VI: Strings = Strings {
-    window_title: "Tete — Giám sát Mạng Thời gian thực",
-    brand_title: "TETE",
+    window_title: "Tete Security — Giám sát Mạng Thời gian thực",
+    brand_title: "TETE SECURITY",
     btn_elevate_wfp: "Bật Dịch vụ WFP (Admin)",
     btn_unlock_admin: "Mở khóa Quản trị (Admin)",
     btn_install_managed: "Cài Khóa Bảo vệ Máy cố định (Program Files)",
@@ -568,26 +573,26 @@ pub const VI: Strings = Strings {
         "Chế độ Quản lý: Cần quyền Quản trị (Admin) — bấm 'Mở khóa Quản trị (Admin)'",
     toast_launching_admin_console: "Đang mở Bảng điều khiển Quản trị (Admin)...",
     toast_installing_managed: "Đang cài đặt Bảo vệ Máy cố định vào Program Files...",
-    setup_title: "Cài đặt Tete để luôn bảo vệ máy?",
-    setup_body: "Cài đặt: Tete chạy như dịch vụ Windows từ Program Files, tự khởi động cùng Windows và giữ luật kể cả khi đóng cửa sổ này. Chạy tạm: bảo vệ dừng khi đóng Tete, đăng xuất hoặc khởi động lại máy.",
+    setup_title: "Cài đặt Tete Security để luôn bảo vệ máy?",
+    setup_body: "Cài đặt: Tete Security chạy như dịch vụ Windows từ Program Files, tự khởi động cùng Windows và giữ luật kể cả khi đóng cửa sổ này. Chạy tạm: bảo vệ dừng khi đóng Tete Security, đăng xuất hoặc khởi động lại máy.",
     btn_setup_install: "Cài đặt (khuyên dùng)",
     btn_setup_temporary: "Chạy tạm",
-    temporary_run_banner: "Đang chạy tạm: bảo vệ sẽ dừng khi đóng Tete hoặc khởi động lại Windows.",
+    temporary_run_banner: "Đang chạy tạm: bảo vệ sẽ dừng khi đóng Tete Security hoặc khởi động lại Windows.",
     btn_install_now: "Cài đặt",
 
-    tray_tip: "Tete — Tường lửa User-Mode WFP",
-    tray_minimized_title: "Tete",
+    tray_tip: "Tete Security — Tường lửa User-Mode WFP",
+    tray_minimized_title: "Tete Security",
     tray_minimized_body:
         "Đã thu nhỏ xuống khay hệ thống. Nhấp chuột phải vào biểu tượng khiên để mở hoặc thoát.",
-    tray_alert_title: "Tete — Phát hiện Kết nối ra Mới",
-    tray_threat_title: "Tete — Cảnh báo Nguy cơ Tấn công",
-    tray_menu_open: "Mở Tete",
+    tray_alert_title: "Tete Security — Phát hiện Kết nối ra Mới",
+    tray_threat_title: "Tete Security — Cảnh báo Nguy cơ Tấn công",
+    tray_menu_open: "Mở Tete Security",
     tray_menu_alert: "Bật/Tắt Chế độ Cảnh báo",
     tray_menu_lockdown: "Bật/Tắt Khóa toàn bộ (Lockdown)",
     tray_menu_lang: "Ngôn ngữ: Tiếng Việt → English",
     tray_menu_elevate: "Khởi chạy Dịch vụ WFP (Admin)",
     tray_menu_unlock_admin: "Mở khóa Quản trị (Admin)",
-    tray_menu_quit: "Thoát Tete",
+    tray_menu_quit: "Thoát Tete Security",
 
     tab_processes: "Tiến trình & Tài nguyên",
     tab_startup: "Khởi động & Bám trụ",
@@ -930,12 +935,38 @@ pub fn translate_backend_reason(lang: Lang, reason: &str) -> String {
     } else if let Some(rest) = reason.strip_prefix("Terminated ") {
         format!("Đã kết thúc {rest}")
     } else if reason.starts_with("Refusing to terminate a protected") {
-        "Từ chối kết thúc tiến trình được bảo vệ của Windows/Tete".to_string()
+        "Từ chối kết thúc tiến trình được bảo vệ của Windows/Tete Security".to_string()
     } else if reason.contains("has exited or its PID was reused") {
         "Tiến trình đã thoát hoặc PID đã bị dùng lại — làm mới rồi thử lại".to_string()
     } else if reason.starts_with("Managed Mode:") {
-        "Chế độ Quản lý: Cần quyền Quản trị (Admin) cho thao tác này — bấm Mở khóa Quản trị"
-            .to_string()
+        let detail = reason.trim_start_matches("Managed Mode:").trim();
+        format!("Chế độ Quản lý (cần quyền Quản trị): {detail}")
+    } else if let Some(rest) = reason.strip_prefix("Rule added for ") {
+        format!("Đã thêm luật cho {rest}")
+    } else if let Some(rest) = reason.strip_prefix("Removed rule ") {
+        format!("Đã gỡ luật {rest}")
+    } else if let Some(rest) = reason.strip_prefix("Rule updated ") {
+        format!("Đã cập nhật luật {rest}")
+    } else if let Some(rest) = reason.strip_prefix("Rule deleted ") {
+        format!("Đã xóa luật {rest}")
+    } else if let Some(rest) = reason.strip_prefix("Protection settings updated ") {
+        format!("Đã cập nhật thiết lập bảo vệ {rest}")
+    } else if let Some(rest) = reason.strip_prefix("Managed User Lock ") {
+        format!("Khóa Người dùng Quản lý {rest}")
+    } else if let Some(rest) = reason.strip_prefix("Alert Mode ") {
+        format!("Chế độ Cảnh báo {rest}")
+    } else if let Some(rest) = reason.strip_prefix("Lockdown ") {
+        format!("Khóa mạng khẩn cấp {rest}")
+    } else if let Some(rest) = reason.strip_prefix("Clean WFP teardown complete ") {
+        format!("Đã dọn sạch bộ lọc WFP {rest}")
+    } else if reason.starts_with("Cleared security findings") {
+        "Đã xóa nhật ký phát hiện bảo mật".to_string()
+    } else if reason.starts_with("UAC elevation cancelled") {
+        "Đã hủy hoặc từ chối hộp thoại nâng quyền UAC".to_string()
+    } else if reason.starts_with("Rule saved locally") {
+        "Đã lưu luật cục bộ — bấm 'Nâng quyền Dịch vụ WFP' để thực thi ở tầng nhân".to_string()
+    } else if reason.contains("elevate service for WFP") || reason.contains("Elevate WFP Service") {
+        format!("Đã lưu cục bộ (cần nâng quyền dịch vụ WFP để thực thi): {reason}")
     } else {
         reason.to_string()
     }

@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve Tete.
+Thanks for helping improve Tete Security.
 
 ## Pull requests
 
@@ -15,7 +15,7 @@ Thanks for helping improve Tete.
 ## License
 
 Unless you state otherwise, contributions are dual-licensed under MIT OR Apache-2.0, like the
-rest of Tete.
+rest of Tete Security.
 
 ## Security issues
 

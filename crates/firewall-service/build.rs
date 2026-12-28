@@ -6,7 +6,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    stamp_version("Tete firewall service");
+    stamp_version("Tete Security service");
 }
 
 /// Embed the Windows version resource. Code signing (SignPath) requires every signed binary to
@@ -18,7 +18,7 @@ fn stamp_version(description: &str) {
     }
     let version = env!("CARGO_PKG_VERSION");
     let mut res = winresource::WindowsResource::new();
-    res.set("ProductName", "Tete")
+    res.set("ProductName", "Tete Security")
         .set("FileDescription", description)
         .set("CompanyName", "DXSL")
         .set(

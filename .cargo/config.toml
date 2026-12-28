@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "control-flow-guard=checks",
+    "-C", "link-arg=/CETCOMPAT",
+    "-C", "link-arg=/HIGHENTROPYVA",
+]

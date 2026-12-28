@@ -20,6 +20,9 @@ pub fn build_realtime_bandwidth_graph(
     let lang_paint = lang.clone();
 
     Drawing::new(move |cx, bounds| {
+        if bounds.w <= 2.0 || bounds.h <= 2.0 {
+            return;
+        }
         let l = *lang_paint.get();
         let s = tr(l);
         let r = ring.borrow();
@@ -77,7 +80,7 @@ pub fn build_realtime_bandwidth_graph(
             let lw = cx.measure(lbl);
             cx.draw_text(
                 Point::new(
-                    (gx - lw * 0.5).clamp(plot.x, plot.x + plot.w - lw),
+                    (gx - lw * 0.5).clamp(plot.x, (plot.x + plot.w - lw).max(plot.x)),
                     plot.y + plot.h + 4.0,
                 ),
                 lbl,
@@ -209,6 +212,9 @@ pub fn build_history_bar_chart(
 ) -> Drawing {
     let lang_paint = lang.clone();
     Drawing::new(move |cx, bounds| {
+        if bounds.w <= 2.0 || bounds.h <= 2.0 {
+            return;
+        }
         let l = *lang_paint.get();
         let s = tr(l);
         let data = buckets.borrow();
@@ -312,7 +318,8 @@ pub fn build_history_bar_chart(
                 let lw = cx.measure(lbl);
                 cx.draw_text(
                     Point::new(
-                        (x + bar_w * 0.5 - lw * 0.5).clamp(plot.x, plot.x + plot.w - lw),
+                        (x + bar_w * 0.5 - lw * 0.5)
+                            .clamp(plot.x, (plot.x + plot.w - lw).max(plot.x)),
                         plot.y + plot.h + 4.0,
                     ),
                     lbl,

@@ -1,10 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use firewall_ipc::{Protocol, TrustLevel};
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetIpForwardTable, GetIpNetTable, MIB_IPFORWARDTABLE, MIB_IPNETTABLE,
+    GetAdaptersAddresses, GetIpForwardTable, GetIpNetTable, GAA_FLAG_SKIP_ANYCAST,
+    GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    MIB_IPFORWARDTABLE, MIB_IPNETTABLE,
+};
+use windows::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
 };
 
 use crate::monitor::{iphelper_u32_to_ipv4, RawSocket};
@@ -58,14 +63,95 @@ fn is_inspectable_arp_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_link_local()
 }
 
-/// Collect active IPv4 default gateways (`0.0.0.0/0`) and unicast ARP neighbour entries
-/// using 100% User-Mode Windows IP Helper API (`GetIpForwardTable` + `GetIpNetTable`).
+/// Collect host infrastructure IPs that must NEVER be automatically blocked in WFP:
+/// active default gateways (`GetIpForwardTable`), local interface unicast IPs, and configured
+/// DNS server IPs (`GetAdaptersAddresses`).
+pub fn collect_protected_infrastructure_ips() -> HashSet<IpAddr> {
+    let mut protected = HashSet::new();
+    let (gateways, _) = collect_system_arp_and_gateways();
+    for gw in gateways.values() {
+        protected.insert(IpAddr::V4(*gw));
+    }
+
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+        let mut size: u32 = 16 * 1024;
+        let mut buf = vec![0u8; size as usize];
+        let mut rc = GetAdaptersAddresses(
+            AF_UNSPEC.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut size,
+        );
+        if rc == ERROR_BUFFER_OVERFLOW.0 && size > 0 && size <= 8 * 1024 * 1024 {
+            buf.resize(size as usize + 512, 0);
+            size = buf.len() as u32;
+            rc = GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+        }
+        if rc == NO_ERROR.0 {
+            let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            while !cur.is_null() {
+                let adapter = &*cur;
+                let mut u = adapter.FirstUnicastAddress;
+                while !u.is_null() {
+                    if let Some(ip) = sockaddr_to_ip((*u).Address.lpSockaddr) {
+                        protected.insert(ip);
+                    }
+                    u = (*u).Next;
+                }
+                let mut d = adapter.FirstDnsServerAddress;
+                while !d.is_null() {
+                    if let Some(ip) = sockaddr_to_ip((*d).Address.lpSockaddr) {
+                        protected.insert(ip);
+                    }
+                    d = (*d).Next;
+                }
+                cur = adapter.Next;
+            }
+        }
+    }
+
+    protected
+}
+
+unsafe fn sockaddr_to_ip(
+    sa: *const windows::Win32::Networking::WinSock::SOCKADDR,
+) -> Option<IpAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    let family = (*sa).sa_family;
+    if family == AF_INET {
+        let sin = &*(sa as *const SOCKADDR_IN);
+        let addr = iphelper_u32_to_ipv4(sin.sin_addr.S_un.S_addr);
+        if !addr.is_unspecified() {
+            return Some(IpAddr::V4(addr));
+        }
+    } else if family == AF_INET6 {
+        let sin6 = &*(sa as *const SOCKADDR_IN6);
+        let addr = Ipv6Addr::from(sin6.sin6_addr.u.Byte);
+        if !addr.is_unspecified() {
+            return Some(IpAddr::V6(addr));
+        }
+    }
+    None
+}
+
+/// Collect active IPv4 default gateways (`0.0.0.0/0`, picking the lowest-metric route per interface)
+/// and unicast ARP neighbour entries using 100% User-Mode Windows IP Helper API.
 pub fn collect_system_arp_and_gateways() -> (HashMap<u32, Ipv4Addr>, Vec<ArpEntry>) {
-    let mut gateways: HashMap<u32, Ipv4Addr> = HashMap::new();
+    let mut gateways_with_metric: HashMap<u32, (u32, Ipv4Addr)> = HashMap::new();
     let mut entries: Vec<ArpEntry> = Vec::new();
 
     unsafe {
-        // 1. Default gateways via GetIpForwardTable
+        // 1. Default gateways via GetIpForwardTable (lowest dwForwardMetric1 wins per interface)
         let mut size: u32 = 0;
         let rc = GetIpForwardTable(None, &mut size, false);
         if (rc == ERROR_INSUFFICIENT_BUFFER.0 || rc == NO_ERROR.0) && size > 0 {
@@ -85,7 +171,15 @@ pub fn collect_system_arp_and_gateways() -> (HashMap<u32, Ipv4Addr>, Vec<ArpEntr
                     {
                         let gw = iphelper_u32_to_ipv4(row.dwForwardNextHop);
                         if is_inspectable_arp_ipv4(gw) {
-                            gateways.entry(row.dwForwardIfIndex).or_insert(gw);
+                            let metric = row.dwForwardMetric1;
+                            gateways_with_metric
+                                .entry(row.dwForwardIfIndex)
+                                .and_modify(|e| {
+                                    if metric < e.0 {
+                                        *e = (metric, gw);
+                                    }
+                                })
+                                .or_insert((metric, gw));
                         }
                     }
                 }
@@ -138,6 +232,10 @@ pub fn collect_system_arp_and_gateways() -> (HashMap<u32, Ipv4Addr>, Vec<ArpEntr
         }
     }
 
+    let gateways: HashMap<u32, Ipv4Addr> = gateways_with_metric
+        .into_iter()
+        .map(|(if_idx, (_, gw))| (if_idx, gw))
+        .collect();
     (gateways, entries)
 }
 
@@ -191,18 +289,19 @@ impl ArpSpoofDetector {
                 list.push(e.ip);
             }
 
-            // Rule A: Gateway MAC Flip detection
+            // Rule A: Gateway MAC Flip detection (only update baseline when emitting an alert so
+            // recovery back to the genuine router MAC during cooldown doesn't poison the baseline).
             if gateways.get(&e.if_index) == Some(&e.ip) {
                 let key = (e.if_index, e.ip);
                 if let Some(&prev_mac) = self.known_gateway_mac.get(&key) {
                     if prev_mac != e.mac {
-                        self.known_gateway_mac.insert(key, e.mac);
                         let last = self
                             .cooldown
                             .get(&(e.if_index, e.mac))
                             .copied()
                             .unwrap_or(0);
                         if now_unix.saturating_sub(last) >= 300 {
+                            self.known_gateway_mac.insert(key, e.mac);
                             self.cooldown.insert((e.if_index, e.mac), now_unix);
                             alerts.push((
                                 format!("Gateway {}", e.ip),
@@ -259,6 +358,15 @@ impl ArpSpoofDetector {
 
         alerts
     }
+
+    /// Periodic housekeeping to bound cooldown map over multi-day uptime.
+    pub fn prune(&mut self, now_unix: i64) {
+        self.cooldown
+            .retain(|_, &mut ts| now_unix.saturating_sub(ts) <= 900);
+        if self.cooldown.len() > 2048 {
+            self.cooldown.clear();
+        }
+    }
 }
 
 // ============================================================================
@@ -275,6 +383,9 @@ pub struct InboundAlert {
     pub victim_pid: u32,
     pub target_summary: String,
     pub detail: String,
+    /// `true` when triggered solely by unauthenticated half-open `SYN_RCVD` packets
+    /// (spoofable source IP — must raise a warning without blindly auto-blocking).
+    pub syn_only: bool,
 }
 
 #[derive(Default)]
@@ -308,7 +419,17 @@ impl InboundAttackDetector {
             if !matches!(s.protocol, Protocol::TcpV4 | Protocol::TcpV6)
                 || s.remote_addr.is_unspecified()
                 || s.remote_addr.is_loopback()
-                || s.state == "LISTEN"
+                || matches!(
+                    s.state,
+                    "LISTEN"
+                        | "TIME_WAIT"
+                        | "CLOSE_WAIT"
+                        | "FIN_WAIT1"
+                        | "FIN_WAIT2"
+                        | "CLOSING"
+                        | "LAST_ACK"
+                        | "CLOSED"
+                )
             {
                 continue;
             }
@@ -328,6 +449,15 @@ impl InboundAttackDetector {
                 entry.0 = entry.0.saturating_add(1);
             }
 
+            // Cap tracked remote IPs to prevent spoofed-SYN OOM on LocalSystem.
+            if !self.windows.contains_key(&s.remote_addr) && self.windows.len() >= 4096 {
+                self.windows
+                    .retain(|_, w| now_unix.saturating_sub(w.window_start) <= 120);
+                if self.windows.len() >= 4096 {
+                    continue;
+                }
+            }
+
             let win = self
                 .windows
                 .entry(s.remote_addr)
@@ -341,12 +471,16 @@ impl InboundAttackDetector {
                 win.sensitive_attempts.clear();
             }
 
-            win.probed_local_ports.insert(s.local_port);
-            if SENSITIVE_INBOUND_PORTS.contains(&s.local_port) && s.remote_port != 0 {
-                win.sensitive_attempts
-                    .entry(s.local_port)
-                    .or_default()
-                    .insert(s.remote_port);
+            // Only count completed handshakes (`!is_syn_rcvd`) toward port sweep & brute-force,
+            // preventing spoofed SYN packets from auto-blocking legitimate peers.
+            if !is_syn_rcvd {
+                win.probed_local_ports.insert(s.local_port);
+                if SENSITIVE_INBOUND_PORTS.contains(&s.local_port) && s.remote_port != 0 {
+                    win.sensitive_attempts
+                        .entry(s.local_port)
+                        .or_default()
+                        .insert(s.remote_port);
+                }
             }
         }
 
@@ -362,7 +496,8 @@ impl InboundAttackDetector {
                 continue;
             }
 
-            // 1. Half-open SYN_RCVD flood
+            // 1. Half-open SYN_RCVD flood (flagged as `syn_only: true` so engine alerts without
+            // auto-blocking a trivially spoofable gateway/DNS source IP).
             if let Some(&(syn_cnt, syn_pid, syn_port)) = syn_rcvd_counts.get(&ip) {
                 if syn_cnt >= 8 {
                     win.last_alert = now_unix;
@@ -373,6 +508,7 @@ impl InboundAttackDetector {
                         detail: format!(
                             "Inbound SYN flood from {ip}: {syn_cnt} half-open SYN_RCVD sockets on local port {syn_port}"
                         ),
+                        syn_only: true,
                     });
                     continue;
                 }
@@ -389,6 +525,7 @@ impl InboundAttackDetector {
                     detail: format!(
                         "Inbound port scan from {ip}: probed {count} local listening ports within 15s"
                     ),
+                    syn_only: false,
                 });
                 continue;
             }
@@ -408,11 +545,21 @@ impl InboundAttackDetector {
                     detail: format!(
                         "Inbound brute-force burst from {ip} on port {port}: {cnt} rapid sessions in 15s"
                     ),
+                    syn_only: false,
                 });
             }
         }
 
         alerts
+    }
+
+    /// Periodic housekeeping to evict stale remote IP windows.
+    pub fn prune(&mut self, now_unix: i64) {
+        self.windows
+            .retain(|_, w| now_unix.saturating_sub(w.window_start) <= 300);
+        if self.windows.len() > 4096 {
+            self.windows.clear();
+        }
     }
 }
 
@@ -520,6 +667,15 @@ impl ListenerExposureAnalyzer {
         }
         out
     }
+
+    /// Periodic housekeeping to bound listener cooldown map over multi-day uptime.
+    pub fn prune(&mut self, now_unix: i64) {
+        self.cooldown
+            .retain(|_, &mut ts| now_unix.saturating_sub(ts) <= 900);
+        if self.cooldown.len() > 2048 {
+            self.cooldown.clear();
+        }
+    }
 }
 
 // ============================================================================
@@ -527,8 +683,110 @@ impl ListenerExposureAnalyzer {
 // ============================================================================
 
 const MULTI_PART_TLDS: &[&str] = &[
-    "com.vn", "net.vn", "org.vn", "gov.vn", "edu.vn", "co.uk", "org.uk", "com.au", "co.jp",
-    "com.sg", "com.br",
+    "com.vn",
+    "net.vn",
+    "org.vn",
+    "gov.vn",
+    "edu.vn",
+    "int.vn",
+    "ac.vn",
+    "biz.vn",
+    "info.vn",
+    "name.vn",
+    "pro.vn",
+    "health.vn",
+    "co.uk",
+    "org.uk",
+    "me.uk",
+    "gov.uk",
+    "ac.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "edu.au",
+    "gov.au",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "ac.jp",
+    "go.jp",
+    "co.kr",
+    "or.kr",
+    "com.sg",
+    "edu.sg",
+    "gov.sg",
+    "com.my",
+    "co.id",
+    "ac.id",
+    "go.id",
+    "com.tw",
+    "org.tw",
+    "edu.tw",
+    "gov.tw",
+    "com.hk",
+    "edu.hk",
+    "gov.hk",
+    "com.cn",
+    "net.cn",
+    "org.cn",
+    "gov.cn",
+    "edu.cn",
+    "co.in",
+    "net.in",
+    "org.in",
+    "gov.in",
+    "ac.in",
+    "com.br",
+    "net.br",
+    "org.br",
+    "gov.br",
+    "com.mx",
+    "gob.mx",
+    "co.za",
+    "org.za",
+    "gov.za",
+    "co.nz",
+    "org.nz",
+    "govt.nz",
+    "com.tr",
+    "gov.tr",
+    "com.ph",
+    "co.th",
+    "in.th",
+    "ac.th",
+    "go.th",
+];
+
+/// True when `suffix` is a known 2-level public suffix (e.g. `"com.vn"`, `"co.uk"`).
+pub fn is_multi_part_tld(suffix: &str) -> bool {
+    let clean = suffix.trim().trim_matches('.').to_lowercase();
+    MULTI_PART_TLDS.contains(&clean.as_str())
+}
+
+/// Legitimate distinct SLDs that sit at edit distance 1 from a protected brand (e.g. real
+/// Vietnamese/regional banks or open-source projects) and must never trigger typosquatting FPs.
+const LEGITIMATE_DISTINCT_SLDS: &[&str] = &[
+    "abbank",
+    "lpbank",
+    "hdbank",
+    "ocbbank",
+    "seabank",
+    "vibbank",
+    "shinhanbank",
+    "baovietbank",
+    "vietabank",
+    "vietbank",
+    "pgbank",
+    "gpbank",
+    "pvcombank",
+    "namabank",
+    "bacabank",
+    "kienlongbank",
+    "saigonbank",
+    "upbank",
+    "mybank",
+    "openal",
+    "openui",
 ];
 
 const PROTECTED_BRANDS: &[(&str, &[&str])] = &[
@@ -788,11 +1046,14 @@ impl HomographAnalyzer {
     ) -> Option<(TrustLevel, String)> {
         let (reg, sld) = extract_registrable_and_sld(domain)?;
 
-        // Immediate pass for official brand domains.
+        // Immediate pass for official brand domains & known legitimate distinct SLDs.
         for &(_, officials) in PROTECTED_BRANDS {
             if officials.iter().any(|&o| reg == o) {
                 return None;
             }
+        }
+        if LEGITIMATE_DISTINCT_SLDS.contains(&sld.as_str()) {
+            return None;
         }
 
         let is_punycode = sld.starts_with("xn--");
@@ -802,6 +1063,11 @@ impl HomographAnalyzer {
             sld.clone()
         };
         let skeleton = confusable_skeleton(&decoded);
+        let has_confusable_cue = is_punycode
+            || sld.bytes().any(|b| matches!(b, b'0' | b'1' | b'|'))
+            || sld.contains("rn")
+            || sld.contains("vv")
+            || sld.contains("cl");
         let skeleton_l = skeleton.replace(['1', 'i'], "l");
 
         for &(brand, _) in PROTECTED_BRANDS {
@@ -826,7 +1092,11 @@ impl HomographAnalyzer {
             }
 
             // 2. Visual homoglyph / digraph match (e.g. `rnicrosoft.com`, `paypa1.com`, `micr0soft.com`)
-            if (skeleton == brand_skeleton || skeleton_l == brand_l) && sld != brand {
+            // Only fold plain ASCII `'l'` == `'i'` when a confusable cue (digit/digraph) is present,
+            // avoiding false positives on normal English words like `openal.org`.
+            let visual_match =
+                skeleton == brand_skeleton || (has_confusable_cue && skeleton_l == brand_l);
+            if visual_match && sld != brand {
                 return self.emit_if_cooled(
                     now_unix,
                     pid,
@@ -854,6 +1124,15 @@ impl HomographAnalyzer {
         }
 
         None
+    }
+
+    /// Periodic housekeeping to bound cooldown map over multi-day uptime.
+    pub fn prune(&mut self, now_unix: i64) {
+        self.cooldown
+            .retain(|_, &mut ts| now_unix.saturating_sub(ts) <= 900);
+        if self.cooldown.len() > 8192 {
+            self.cooldown.clear();
+        }
     }
 
     fn emit_if_cooled(
@@ -959,16 +1238,40 @@ pub struct C2EvasionAndMinerAnalyzer {
 }
 
 impl C2EvasionAndMinerAnalyzer {
-    /// Record IPs resolved legitimately via DNS-Client ETW or domain rules (TTL 3600s).
+    /// Record IPs resolved legitimately via DNS-Client ETW or domain rules (TTL 3600s, hard cap 8192).
     pub fn record_dns_resolution(&mut self, now_unix: i64, ips: &[IpAddr]) {
         if self.known_dns_ips.len() > 8192 {
             self.known_dns_ips
                 .retain(|_, &mut ts| now_unix.saturating_sub(ts) <= 3600);
+            if self.known_dns_ips.len() > 8192 {
+                self.known_dns_ips.clear();
+            }
         }
         for &ip in ips {
             if !ip.is_unspecified() {
                 self.known_dns_ips.insert(ip, now_unix);
             }
+        }
+    }
+
+    /// Periodic housekeeping across all maps to prevent unbounded growth over multi-day uptime.
+    pub fn prune(&mut self, now_unix: i64) {
+        self.known_dns_ips
+            .retain(|_, &mut ts| now_unix.saturating_sub(ts) <= 3600);
+        self.direct_ip_cooldown
+            .retain(|_, &mut ts| now_unix.saturating_sub(ts) <= 900);
+        self.fanout
+            .retain(|_, w| now_unix.saturating_sub(w.window_start) <= 300);
+        self.miner_cooldown
+            .retain(|_, &mut ts| now_unix.saturating_sub(ts) <= 900);
+        if self.direct_ip_cooldown.len() > 4096 {
+            self.direct_ip_cooldown.clear();
+        }
+        if self.fanout.len() > 4096 {
+            self.fanout.clear();
+        }
+        if self.miner_cooldown.len() > 2048 {
+            self.miner_cooldown.clear();
         }
     }
 
@@ -1051,7 +1354,7 @@ impl C2EvasionAndMinerAnalyzer {
         let is_browser =
             KNOWN_BROWSERS.iter().any(|&b| b == name_lower) && !trust_level.is_risky_or_unsigned();
 
-        if syn_sent_count >= 10 {
+        if !is_browser && syn_sent_count >= 10 {
             win.last_alert = now_unix;
             return Some(format!(
                 "Outbound SYN_SENT connection storm: {syn_sent_count} concurrent half-open attempts ({} public subnets in 20s)",

@@ -491,14 +491,21 @@ impl<'a> Cur<'a> {
     /// Skip a `/regex/flags` literal (used where an undefined value is acceptable).
     fn skip_regex(&mut self) -> Result<(), String> {
         self.expect(b'/')?;
+        let mut in_class = false;
         loop {
             let Some(&c) = self.s.get(self.i) else {
                 return Err(self.err("unterminated regex"));
             };
             self.i += 1;
             match c {
-                b'\\' => self.i += 1,
-                b'/' => break,
+                b'\\' => match self.s.get(self.i) {
+                    Some(b'\n') => return Err(self.err("newline in regex")),
+                    Some(_) => self.i += 1,
+                    None => return Err(self.err("unterminated regex escape")),
+                },
+                b'[' if !in_class => in_class = true,
+                b']' if in_class => in_class = false,
+                b'/' if !in_class => break,
                 b'\n' => return Err(self.err("newline in regex")),
                 _ => {}
             }

@@ -703,4 +703,136 @@ mod tests {
         assert!(!*state.show_temporary_banner.get());
         assert!(!harness.frame().is_empty());
     }
+
+    #[test]
+    fn phase4_ui_validation_inbound_block_safety_and_hidden_deferral() {
+        use firewall_ipc::{ProcessRow, SystemResources};
+
+        let dispatched: Rc<RefCell<Vec<UiAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&dispatched);
+        let state = UiState::new(move |act| sink.borrow_mut().push(act));
+
+        // 1. InboundAttack with IP:port and [IPv6]:port extracts attacker IP cleanly;
+        //    unparseable target NEVER falls through to blocking local victim svchost.exe.
+        let mk_inbound = |target: &str| SecurityFinding {
+            id: 1,
+            timestamp_unix: 1_750_000_000,
+            kind: SecurityFindingKind::InboundAttack,
+            severity: TrustLevel::HighRisk,
+            app_path: r"C:\Windows\System32\svchost.exe".into(),
+            app_name: "svchost.exe".into(),
+            pid: 900,
+            target: target.into(),
+            detail: "Inbound brute force".into(),
+            auto_blocked: false,
+        };
+        state.block_finding(&mk_inbound("198.51.100.77:445"));
+        state.block_finding(&mk_inbound("[2001:db8::9]:3389"));
+        state.block_finding(&mk_inbound("SYN flood"));
+        assert!(dispatched.borrow().iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
+                target: RuleTarget::Ip { ref ip },
+                ..
+            }) if ip == "198.51.100.77"
+        )));
+        assert!(dispatched.borrow().iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::AddDomainOrIpRule {
+                target: RuleTarget::Ip { ref ip },
+                ..
+            }) if ip == "2001:db8::9"
+        )));
+        assert!(
+            !dispatched
+                .borrow()
+                .iter()
+                .any(|a| matches!(a, UiAction::SendRequest(ClientRequest::SetAppRule { .. }))),
+            "InboundAttack must NEVER fall through to SetAppRule on the local victim"
+        );
+
+        // 2. submit_new_rule validates syntax without clearing invalid input, and dispatches SetAppRule for App (.exe).
+        dispatched.borrow_mut().clear();
+        state.new_rule_kind.set("IP / CIDR".into());
+        state.new_rule_target.set("not-an-ip".into());
+        state.submit_new_rule(RuleAction::Block);
+        assert_eq!(*state.new_rule_target.get(), "not-an-ip");
+        assert!(!dispatched
+            .borrow()
+            .iter()
+            .any(|a| matches!(a, UiAction::SendRequest(_))));
+
+        state.new_rule_kind.set("App (.exe)".into());
+        state.new_rule_target.set(r#""C:\Apps\demo.exe""#.into());
+        state.submit_new_rule(RuleAction::Block);
+        assert!(state.new_rule_target.get().is_empty());
+        assert!(dispatched.borrow().iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::SetAppRule {
+                ref app_path,
+                ref app_name,
+                action: RuleAction::Block,
+                ..
+            }) if app_path == r"C:\Apps\demo.exe" && app_name == "demo.exe"
+        )));
+
+        // 3. Hidden UI defers apps_model & processes_model rebuilds until set_ui_visible(true).
+        state.active_tab.set(4);
+        state.set_ui_visible(false);
+        state.apply_server_event(ServerEvent::TelemetryTick {
+            timestamp_ms: 1,
+            total_rx_bps: 100,
+            total_tx_bps: 50,
+            active_apps: vec![AppTrafficRow {
+                app_path: r"C:\Apps\demo.exe".into(),
+                app_name: "demo.exe".into(),
+                active_connections: 1,
+                primary_remote: "1.1.1.1:443".into(),
+                rx_bps: 100,
+                tx_bps: 50,
+                session_rx_bytes: 100,
+                session_tx_bytes: 50,
+                rule_action: None,
+                last_seen_unix: 1,
+                trust_level: TrustLevel::Unsigned,
+                publisher: None,
+                risk_score: 0,
+                risk_reasons: vec![],
+                sha256_prefix: None,
+                parent_name: None,
+                active_findings: vec![],
+            }],
+            connections: vec![],
+        });
+        state.apply_server_event(ServerEvent::ProcessTick {
+            system: SystemResources::default(),
+            processes: vec![ProcessRow {
+                pid: 42,
+                parent_pid: 4,
+                create_time: 100,
+                name: "demo.exe".into(),
+                path: r"C:\Apps\demo.exe".into(),
+                parent_name: None,
+                cpu_percent: 1.0,
+                working_set_bytes: 1024,
+                private_bytes: 1024,
+                io_read_bps: 0,
+                io_write_bps: 0,
+                handle_count: 10,
+                thread_count: 1,
+                net_connections: 0,
+                trust_level: TrustLevel::Unsigned,
+                publisher: None,
+                risk_score: 0,
+                risk_reasons: vec![],
+                hogs: vec![],
+            }],
+        });
+        assert_eq!(state.apps_model.get().len(), 0);
+        assert_eq!(state.processes_model.get().len(), 0);
+
+        state.set_ui_visible(true);
+        assert_eq!(state.apps_model.get().len(), 1);
+        assert_eq!(state.processes_model.get().len(), 1);
+    }
 }

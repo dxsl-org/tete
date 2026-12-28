@@ -1,6 +1,8 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::OnceLock;
+use std::thread::JoinHandle;
 
 use crate::i18n::{tr, Lang};
 use windows::core::{w, PCWSTR};
@@ -14,15 +16,18 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, ICONINFO, MF_CHECKED, MF_STRING, MSG,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
 const WM_TRAY_BALLOON: u32 = WM_APP + 102;
+const WM_TRAY_SHUTDOWN: u32 = WM_APP + 103;
+const WM_TRAY_REFRESH_TIP: u32 = WM_APP + 104;
 const TRAY_UID: u32 = 0x4C49_504F;
+const MAX_BALLOON_QUEUE: usize = 16;
 
 const MENU_OPEN: usize = 1001;
 const MENU_ALERT_MODE: usize = 1002;
@@ -34,9 +39,21 @@ const MENU_UNLOCK_ADMIN: usize = 1007;
 
 static TRAY_LANG: AtomicU8 = AtomicU8::new(0);
 static TRAY_MANAGED_LOCK: AtomicBool = AtomicBool::new(false);
+static TRAY_WFP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRAY_ALERT_MODE: AtomicBool = AtomicBool::new(false);
+static TRAY_LOCKDOWN: AtomicBool = AtomicBool::new(false);
+static TRAY_ICON_RAW: AtomicIsize = AtomicIsize::new(0);
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static WM_SHOW_EXISTING: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_tray_managed_lock(locked: bool) {
     TRAY_MANAGED_LOCK.store(locked, Ordering::Relaxed);
+}
+
+pub fn set_tray_status(wfp_active: bool, alert_mode: bool, lockdown: bool) {
+    TRAY_WFP_ACTIVE.store(wfp_active, Ordering::Relaxed);
+    TRAY_ALERT_MODE.store(alert_mode, Ordering::Relaxed);
+    TRAY_LOCKDOWN.store(lockdown, Ordering::Relaxed);
 }
 
 pub fn is_tray_managed_locked() -> bool {
@@ -81,10 +98,11 @@ struct BalloonPayload {
 type TrayCallback = Box<dyn Fn(TrayEvent) + Send + Sync>;
 
 static TRAY_TX: OnceLock<std::sync::Mutex<Option<TrayCallback>>> = OnceLock::new();
-static BALLOON_QUEUE: OnceLock<std::sync::Mutex<Vec<BalloonPayload>>> = OnceLock::new();
+static BALLOON_QUEUE: OnceLock<std::sync::Mutex<VecDeque<BalloonPayload>>> = OnceLock::new();
 
 pub struct TrayHandle {
     hwnd_raw: isize,
+    join: Option<JoinHandle<()>>,
 }
 
 impl TrayHandle {
@@ -96,9 +114,18 @@ impl TrayHandle {
         }
 
         let (ready_tx, ready_rx) = mpsc::channel::<Option<isize>>();
-        let _ = std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("tete-win32-tray".into())
             .spawn(move || unsafe {
+                WM_TASKBAR_CREATED.store(
+                    RegisterWindowMessageW(w!("TaskbarCreated")),
+                    Ordering::Relaxed,
+                );
+                WM_SHOW_EXISTING.store(
+                    RegisterWindowMessageW(w!("TeteShowExistingWindow")),
+                    Ordering::Relaxed,
+                );
+
                 let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null())
                     .map(|m| HINSTANCE(m.0))
                     .unwrap_or_default();
@@ -131,44 +158,63 @@ impl TrayHandle {
                 };
 
                 let icon = create_shield_icon();
-                let mut nid = NOTIFYICONDATAW {
-                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: hwnd,
-                    uID: TRAY_UID,
-                    uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                    uCallbackMessage: WM_TRAY_CALLBACK,
-                    hIcon: icon,
-                    ..Default::default()
-                };
-                write_wide_buf(&mut nid.szTip, tr(current_tray_lang()).tray_tip);
-                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                TRAY_ICON_RAW.store(icon.0 as isize, Ordering::Relaxed);
+                add_tray_icon(hwnd, icon);
 
                 let _ = ready_tx.send(Some(hwnd.0 as isize));
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).into() {
+                loop {
+                    let r = GetMessageW(&mut msg, None, 0, 0);
+                    if r.0 <= 0 {
+                        break;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: TRAY_UID,
+                    ..Default::default()
+                };
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                TRAY_ICON_RAW.store(0, Ordering::Relaxed);
                 if !icon.is_invalid() {
                     let _ = DestroyIcon(icon);
                 }
-            });
+            })
+            .ok()?;
 
-        ready_rx
-            .recv()
-            .ok()
-            .flatten()
-            .map(|hwnd_raw| Self { hwnd_raw })
+        match ready_rx.recv().ok().flatten() {
+            Some(hwnd_raw) => Some(Self {
+                hwnd_raw,
+                join: Some(join),
+            }),
+            None => {
+                let _ = join.join();
+                None
+            }
+        }
+    }
+
+    /// Refresh the System Tray tooltip text after a live language switch.
+    pub fn refresh_tooltip(&self) {
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let _ = PostMessageW(Some(hwnd), WM_TRAY_REFRESH_TIP, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// Show a native Windows System Tray balloon/toast notification (100% offline, zero COM/AUMID setup).
     pub fn show_balloon(&self, title: &str, body: &str, warning: bool) {
-        let q = BALLOON_QUEUE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let q = BALLOON_QUEUE.get_or_init(|| std::sync::Mutex::new(VecDeque::new()));
         if let Ok(mut guard) = q.lock() {
-            guard.push(BalloonPayload {
+            while guard.len() >= MAX_BALLOON_QUEUE {
+                guard.pop_front();
+            }
+            guard.push_back(BalloonPayload {
                 title: title.to_string(),
                 body: body.to_string(),
                 warning,
@@ -185,9 +231,26 @@ impl Drop for TrayHandle {
     fn drop(&mut self) {
         unsafe {
             let hwnd = HWND(self.hwnd_raw as *mut _);
-            let _ = PostMessageW(Some(hwnd), WM_DESTROY, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
         }
     }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: icon,
+        ..Default::default()
+    };
+    write_wide_buf(&mut nid.szTip, tr(current_tray_lang()).tray_tip);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
 fn emit_tray(ev: TrayEvent) {
@@ -242,6 +305,29 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TRAY_REFRESH_TIP => {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_TIP,
+                ..Default::default()
+            };
+            write_wide_buf(&mut nid.szTip, tr(current_tray_lang()).tray_tip);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            LRESULT(0)
+        }
+        WM_TRAY_SHUTDOWN => {
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_UID,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             match id {
@@ -259,11 +345,25 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = DestroyWindow(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if tb_msg != 0 && msg == tb_msg {
+                let raw = TRAY_ICON_RAW.load(Ordering::Relaxed);
+                if raw != 0 {
+                    add_tray_icon(hwnd, HICON(raw as *mut _));
+                }
+                return LRESULT(0);
+            }
+            let show_msg = WM_SHOW_EXISTING.load(Ordering::Relaxed);
+            if show_msg != 0 && msg == show_msg {
+                emit_tray(TrayEvent::ShowWindow);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -277,25 +377,37 @@ unsafe fn show_context_menu(hwnd: HWND) {
     };
     let s = tr(current_tray_lang());
     let managed_locked = is_tray_managed_locked();
-    let items: Vec<(usize, &str)> = if managed_locked {
+    let wfp_active = TRAY_WFP_ACTIVE.load(Ordering::Relaxed);
+    let alert_on = TRAY_ALERT_MODE.load(Ordering::Relaxed);
+    let lockdown_on = TRAY_LOCKDOWN.load(Ordering::Relaxed);
+
+    let items: Vec<(usize, &str, bool)> = if managed_locked {
         vec![
-            (MENU_OPEN, s.tray_menu_open),
-            (MENU_LANG, s.tray_menu_lang),
-            (MENU_UNLOCK_ADMIN, s.tray_menu_unlock_admin),
+            (MENU_OPEN, s.tray_menu_open, false),
+            (MENU_LANG, s.tray_menu_lang, false),
+            (MENU_UNLOCK_ADMIN, s.tray_menu_unlock_admin, false),
         ]
     } else {
-        vec![
-            (MENU_OPEN, s.tray_menu_open),
-            (MENU_ALERT_MODE, s.tray_menu_alert),
-            (MENU_LOCKDOWN, s.tray_menu_lockdown),
-            (MENU_LANG, s.tray_menu_lang),
-            (MENU_ELEVATE, s.tray_menu_elevate),
-            (MENU_QUIT, s.tray_menu_quit),
-        ]
+        let mut list = vec![
+            (MENU_OPEN, s.tray_menu_open, false),
+            (MENU_ALERT_MODE, s.tray_menu_alert, alert_on),
+            (MENU_LOCKDOWN, s.tray_menu_lockdown, lockdown_on),
+            (MENU_LANG, s.tray_menu_lang, false),
+        ];
+        if !wfp_active {
+            list.push((MENU_ELEVATE, s.tray_menu_elevate, false));
+        }
+        list.push((MENU_QUIT, s.tray_menu_quit, false));
+        list
     };
-    for (id, label) in items {
+    for (id, label, checked) in items {
         let wide = to_wide(label);
-        let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide.as_ptr()));
+        let flags = if checked {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
     }
 
     let mut pt = POINT::default();
@@ -310,14 +422,22 @@ unsafe fn show_context_menu(hwnd: HWND) {
         hwnd,
         None,
     );
+    // Win32 KB135788: post WM_NULL so menu dismissal triggers immediate task switch.
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
 }
 
 fn write_wide_buf(dst: &mut [u16], text: &str) {
     dst.fill(0);
     let max_len = dst.len().saturating_sub(1);
-    for (slot, ch) in dst.iter_mut().zip(text.encode_utf16()).take(max_len) {
-        *slot = ch;
+    let mut written = 0usize;
+    for ch in text.encode_utf16().take(max_len) {
+        dst[written] = ch;
+        written += 1;
+    }
+    // Never terminate on an unpaired UTF-16 high surrogate.
+    if written > 0 && (0xD800..=0xDBFF).contains(&dst[written - 1]) {
+        dst[written - 1] = 0;
     }
 }
 

@@ -20,7 +20,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::db::KnownAppIdentity;
-use crate::trust::{verify_file_signature, SignatureStatus};
+use crate::trust::{file_stamp, verify_file_signature, SignatureStatus};
 
 const OFFICE_OR_READER_PARENTS: &[&str] = &[
     "winword.exe",
@@ -57,6 +57,15 @@ const KNOWN_JIT_HOSTS: &[&str] = &[
     "opera.exe",
     "vivaldi.exe",
     "code.exe",
+    "cursor.exe",
+    "discord.exe",
+    "slack.exe",
+    "teams.exe",
+    "ms-teams.exe",
+    "spotify.exe",
+    "steamwebhelper.exe",
+    "obsidian.exe",
+    "telegram.exe",
     "node.exe",
     "java.exe",
     "javaw.exe",
@@ -64,6 +73,29 @@ const KNOWN_JIT_HOSTS: &[&str] = &[
     "powershell.exe",
     "pwsh.exe",
 ];
+
+/// Runtime DLLs whose presence in a validly signed process proves it embeds a legitimate JIT engine
+/// (Chromium/CEF/Electron, WebView2, .NET CLR, JVM, SpiderMonkey, Flutter).
+const KNOWN_JIT_MODULES: &[&str] = &[
+    "libcef.dll",
+    "webview2loader.dll",
+    "clrjit.dll",
+    "coreclr.dll",
+    "jvm.dll",
+    "mozjs.dll",
+    "v8.dll",
+    "flutter_windows.dll",
+    "node.dll",
+];
+
+fn is_writable_windows_subdir(lower: &str) -> bool {
+    lower.contains(r"\windows\temp\")
+        || lower.contains(r"\windows\tasks\")
+        || lower.contains(r"\windows\tracing\")
+        || lower.contains(r"\windows\registration\crmlog\")
+        || lower.contains(r"\spool\drivers\color\")
+        || lower.contains(r"\syswow64\tasks\")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutationCheck {
@@ -89,7 +121,9 @@ pub fn compute_file_sha256(path: &Path) -> Option<String> {
 }
 
 /// Binary Mutation Guard: detect when a previously Allowed executable changes its
-/// SHA-256 hash without a matching valid vendor certificate thumbprint.
+/// SHA-256 hash without a matching valid vendor certificate thumbprint (either identical leaf
+/// thumbprint or matching verified Root CA thumbprint from `"<leaf>|root:<root>"` so vendor
+/// leaf-cert renewals like Azure Trusted Signing count as `TrustedVendorUpdate`).
 pub fn check_binary_mutation(
     prev: &KnownAppIdentity,
     current_sha256: &str,
@@ -104,8 +138,11 @@ pub fn check_binary_mutation(
     if old_hash.eq_ignore_ascii_case(current_sha256) {
         return MutationCheck::Unchanged;
     }
+    // Wait until signature verification finishes before accusing an app of tampering.
+    if matches!(current_sig, SignatureStatus::Pending) {
+        return MutationCheck::Unchanged;
+    }
 
-    // Legitimate vendor auto-update: both old and new binaries share the same valid cert thumbprint.
     if let (
         Some(prev_tp),
         SignatureStatus::Signed {
@@ -116,6 +153,21 @@ pub fn check_binary_mutation(
     {
         if prev_tp.eq_ignore_ascii_case(curr_tp) {
             return MutationCheck::TrustedVendorUpdate;
+        }
+        // Check leaf match or shared Root CA thumbprint when composite `"<leaf>|root:<root>"` is present.
+        let (prev_leaf, prev_root) = prev_tp
+            .split_once("|root:")
+            .map_or((prev_tp, None), |(l, r)| (l, Some(r)));
+        let (curr_leaf, curr_root) = curr_tp
+            .split_once("|root:")
+            .map_or((curr_tp.as_str(), None), |(l, r)| (l, Some(r)));
+        if prev_leaf.eq_ignore_ascii_case(curr_leaf) {
+            return MutationCheck::TrustedVendorUpdate;
+        }
+        if let (Some(pr), Some(cr)) = (prev_root, curr_root) {
+            if !pr.is_empty() && pr.eq_ignore_ascii_case(cr) {
+                return MutationCheck::TrustedVendorUpdate;
+            }
         }
     }
 
@@ -243,16 +295,18 @@ pub struct DeepScanResult {
 
 struct ScanJob {
     pid: u32,
+    create_time: u64,
     app_path: String,
     app_name: String,
     is_signed: bool,
 }
 
-/// Non-blocking background worker performing SHA-256 hashing, DLL Side-Loading
-/// inspection (`K32EnumProcessModulesEx`), and unbacked `RWX` memory scanning (`VirtualQueryEx`).
+/// Non-blocking background worker performing SHA-256 hashing (validated by `(size, mtime)`),
+/// DLL Side-Loading inspection (`K32EnumProcessModulesEx`), and unbacked `RWX` memory scanning
+/// (`VirtualQueryEx`), keyed by `(pid, create_time)` to defeat PID-reuse poisoning.
 pub struct DeepProcessScanner {
-    results: Arc<Mutex<HashMap<u32, DeepScanResult>>>,
-    inflight: Arc<Mutex<HashSet<u32>>>,
+    results: Arc<Mutex<HashMap<(u32, u64), DeepScanResult>>>,
+    inflight: Arc<Mutex<HashSet<(u32, u64)>>>,
     tx: std::sync::mpsc::SyncSender<ScanJob>,
 }
 
@@ -267,34 +321,49 @@ impl DeepProcessScanner {
         let _ = std::thread::Builder::new()
             .name("tete-forensics-worker".into())
             .spawn(move || {
-                let mut hash_cache: HashMap<String, String> = HashMap::new();
+                let mut hash_cache: HashMap<String, (Option<(u64, u64)>, String)> = HashMap::new();
                 while let Ok(job) = rx.recv() {
                     let path_key = job.app_path.to_lowercase();
-                    let sha256 = if let Some(cached) = hash_cache.get(&path_key) {
-                        Some(cached.clone())
+                    let cur_stamp = file_stamp(Path::new(&job.app_path));
+                    let sha256 = if let Some((cached_stamp, cached_hash)) =
+                        hash_cache.get(&path_key)
+                    {
+                        if *cached_stamp == cur_stamp && cur_stamp.is_some() {
+                            Some(cached_hash.clone())
+                        } else if let Some(computed) = compute_file_sha256(Path::new(&job.app_path))
+                        {
+                            hash_cache.insert(path_key.clone(), (cur_stamp, computed.clone()));
+                            Some(computed)
+                        } else {
+                            None
+                        }
                     } else if let Some(computed) = compute_file_sha256(Path::new(&job.app_path)) {
                         if hash_cache.len() > 1024 {
                             hash_cache.clear();
                         }
-                        hash_cache.insert(path_key, computed.clone());
+                        hash_cache.insert(path_key, (cur_stamp, computed.clone()));
                         Some(computed)
                     } else {
                         None
                     };
 
-                    let dll_sideload =
-                        scan_process_dll_sideloading(job.pid, &job.app_path, job.is_signed);
-                    let unbacked_rwx =
-                        scan_process_unbacked_rwx(job.pid, &job.app_name, job.is_signed);
+                    let (dll_sideload, has_jit_module) =
+                        scan_process_modules_info(job.pid, &job.app_path, job.is_signed);
+                    let unbacked_rwx = if job.is_signed && has_jit_module {
+                        None
+                    } else {
+                        scan_process_unbacked_rwx(job.pid, &job.app_name, job.is_signed)
+                    };
                     let suspicious_cmdline = query_process_command_line(job.pid)
                         .and_then(|cmd| analyze_command_line(&job.app_name, &cmd));
 
+                    let key = (job.pid, job.create_time);
                     if let Ok(mut map) = res_bg.lock() {
                         if map.len() > 1024 {
                             map.clear();
                         }
                         map.insert(
-                            job.pid,
+                            key,
                             DeepScanResult {
                                 sha256,
                                 dll_sideload,
@@ -304,7 +373,7 @@ impl DeepProcessScanner {
                         );
                     }
                     if let Ok(mut inf) = inf_bg.lock() {
-                        inf.remove(&job.pid);
+                        inf.remove(&key);
                     }
                 }
             });
@@ -319,6 +388,7 @@ impl DeepProcessScanner {
     pub fn lookup_or_schedule(
         &self,
         pid: u32,
+        create_time: u64,
         app_path: &str,
         app_name: &str,
         is_signed: bool,
@@ -326,24 +396,26 @@ impl DeepProcessScanner {
         if pid <= 4 || app_path.starts_with("PID:") {
             return None;
         }
+        let key = (pid, create_time);
         if let Ok(map) = self.results.lock() {
-            if let Some(found) = map.get(&pid) {
+            if let Some(found) = map.get(&key) {
                 return Some(found.clone());
             }
         }
         if let Ok(mut inf) = self.inflight.lock() {
-            if inf.insert(pid)
+            if inf.insert(key)
                 && self
                     .tx
                     .try_send(ScanJob {
                         pid,
+                        create_time,
                         app_path: app_path.to_string(),
                         app_name: app_name.to_string(),
                         is_signed,
                     })
                     .is_err()
             {
-                inf.remove(&pid);
+                inf.remove(&key);
             }
         }
         None
@@ -356,32 +428,53 @@ impl Default for DeepProcessScanner {
     }
 }
 
-/// Detect DLL Side-Loading: signed `.exe` loading an unsigned/invalid `.dll` from a user-writable folder.
+/// Detect DLL Side-Loading: signed `.exe` loading an unsigned/invalid `.dll` from a user-writable
+/// folder (including `C:\Windows\Temp\` / `Tasks\`).
 pub fn scan_process_dll_sideloading(
     pid: u32,
     main_exe_path: &str,
     main_is_signed: bool,
 ) -> Option<String> {
+    scan_process_modules_info(pid, main_exe_path, main_is_signed).0
+}
+
+fn scan_process_modules_info(
+    pid: u32,
+    main_exe_path: &str,
+    main_is_signed: bool,
+) -> (Option<String>, bool) {
     if !main_is_signed || pid <= 4 {
-        return None;
+        return (None, false);
     }
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
         else {
-            return None;
+            return (None, false);
         };
-        let mut modules = [HMODULE::default(); 256];
+        let mut modules = vec![HMODULE::default(); 256];
         let mut needed: u32 = 0;
-        let ok = K32EnumProcessModulesEx(
+        let mut ok = K32EnumProcessModulesEx(
             handle,
             modules.as_mut_ptr(),
-            std::mem::size_of_val(&modules) as u32,
+            (modules.len() * std::mem::size_of::<HMODULE>()) as u32,
             &mut needed,
             0x03, // LIST_MODULES_ALL
         );
+        let needed_count = (needed as usize) / std::mem::size_of::<HMODULE>();
+        if ok.as_bool() && needed_count > modules.len() && needed_count <= 2048 {
+            modules.resize(needed_count, HMODULE::default());
+            ok = K32EnumProcessModulesEx(
+                handle,
+                modules.as_mut_ptr(),
+                (modules.len() * std::mem::size_of::<HMODULE>()) as u32,
+                &mut needed,
+                0x03,
+            );
+        }
         let mut finding = None;
+        let mut has_jit_module = false;
         if ok.as_bool() {
-            let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len());
+            let count = ((needed as usize) / std::mem::size_of::<HMODULE>()).min(modules.len());
             let mut path_buf = [0u16; 512];
             for &hmod in &modules[..count] {
                 let len = K32GetModuleFileNameExW(Some(handle), Some(hmod), &mut path_buf);
@@ -393,33 +486,45 @@ pub fn scan_process_dll_sideloading(
                     continue;
                 }
                 let lower = mod_path.to_lowercase();
-                if !lower.ends_with(".dll") || lower.starts_with(r"c:\windows\") {
+                if !lower.ends_with(".dll") {
                     continue;
                 }
-                let in_writable = lower.contains(r"\users\")
+                let dll_name = Path::new(&lower)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if KNOWN_JIT_MODULES.contains(&dll_name) {
+                    has_jit_module = true;
+                }
+                // Check writable Windows subdirs BEFORE exempting `c:\windows\`.
+                let writable_win = is_writable_windows_subdir(&lower);
+                if !writable_win && lower.starts_with(r"c:\windows\") {
+                    continue;
+                }
+                let in_writable = writable_win
+                    || lower.contains(r"\users\")
                     || lower.contains(r"\temp\")
                     || lower.contains(r"\downloads\")
                     || lower.contains(r"\programdata\");
-                if in_writable {
+                if finding.is_none() && in_writable {
                     let sig = verify_file_signature(Path::new(&mod_path));
                     if matches!(
                         sig,
                         SignatureStatus::Unsigned | SignatureStatus::Invalid { .. }
                     ) {
-                        let dll_name = Path::new(&mod_path)
+                        let orig_name = Path::new(&mod_path)
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or(&mod_path);
                         finding = Some(format!(
-                            "Signed executable loaded unsigned/invalid DLL from writable path: {dll_name}"
+                            "Signed executable loaded unsigned/invalid DLL from writable path: {orig_name}"
                         ));
-                        break;
                     }
                 }
             }
         }
         let _ = CloseHandle(handle);
-        finding
+        (finding, has_jit_module)
     }
 }
 
@@ -446,14 +551,14 @@ pub fn scan_process_unbacked_rwx(
         let mbi_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
         let mut finding = None;
 
-        for _ in 0..4096 {
+        for _ in 0..32_768 {
             let ret = VirtualQueryEx(handle, Some(addr as *const c_void), &mut mbi, mbi_size);
             if ret == 0 || mbi.RegionSize == 0 {
                 break;
             }
             if mbi.State == MEM_COMMIT
                 && mbi.Type == MEM_PRIVATE
-                && mbi.Protect == PAGE_EXECUTE_READWRITE
+                && (mbi.Protect.0 & 0xFF) == PAGE_EXECUTE_READWRITE.0
                 && mbi.RegionSize >= 4096
             {
                 finding = Some(format!(
@@ -510,7 +615,7 @@ pub fn query_process_command_line(pid: u32) -> Option<String> {
             (buf.len() * 8) as u32,
             &mut ret_len,
         );
-        if status == STATUS_INFO_LENGTH_MISMATCH && ret_len > 0 && ret_len <= 65_536 {
+        if status == STATUS_INFO_LENGTH_MISMATCH && ret_len > 0 && ret_len <= 131_072 {
             let needed_u64 = (ret_len as usize).div_ceil(8);
             buf.resize(needed_u64, 0u64);
             status = NtQueryInformationProcess(
@@ -690,11 +795,11 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-/// Lightweight per-PID CPU utilization tracker using `GetProcessTimes` (`100ns` ticks).
+/// Lightweight per-`(PID, create_time)` CPU utilization tracker using `GetProcessTimes` (`100ns` ticks).
 /// Used by the cross-domain cryptojacking detector to correlate sustained CPU burn with micro-flows.
 #[derive(Default)]
 pub struct ProcessCpuTracker {
-    prev: HashMap<u32, (u64, Instant, u8)>,
+    prev: HashMap<(u32, u64), (u64, Instant, u8)>,
 }
 
 impl ProcessCpuTracker {
@@ -704,14 +809,15 @@ impl ProcessCpuTracker {
         if pid <= 4 {
             return (0.0, 0);
         }
-        let Some(total_100ns) = query_process_cpu_100ns(pid) else {
+        let Some((create_time, total_100ns)) = query_process_times_100ns(pid) else {
             return (0.0, 0);
         };
         let now = Instant::now();
         if self.prev.len() > 2048 {
             self.prev.clear();
         }
-        match self.prev.get_mut(&pid) {
+        let key = (pid, create_time);
+        match self.prev.get_mut(&key) {
             Some((prev_ticks, prev_ts, streak)) => {
                 let elapsed_secs = now.duration_since(*prev_ts).as_secs_f64();
                 if elapsed_secs < 0.15 {
@@ -730,14 +836,19 @@ impl ProcessCpuTracker {
                 (cpu_pct, *streak)
             }
             None => {
-                self.prev.insert(pid, (total_100ns, now, 0));
+                self.prev.insert(key, (total_100ns, now, 0));
                 (0.0, 0)
             }
         }
     }
+
+    pub fn prune(&mut self) {
+        self.prev
+            .retain(|_, (_, ts, _)| ts.elapsed() <= Duration::from_secs(120));
+    }
 }
 
-fn query_process_cpu_100ns(pid: u32) -> Option<u64> {
+fn query_process_times_100ns(pid: u32) -> Option<(u64, u64)> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut creation = FILETIME::default();
@@ -747,7 +858,10 @@ fn query_process_cpu_100ns(pid: u32) -> Option<u64> {
         let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
         let _ = CloseHandle(handle);
         if ok {
-            Some(filetime_to_u64(kernel).saturating_add(filetime_to_u64(user)))
+            Some((
+                filetime_to_u64(creation),
+                filetime_to_u64(kernel).saturating_add(filetime_to_u64(user)),
+            ))
         } else {
             None
         }

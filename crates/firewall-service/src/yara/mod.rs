@@ -113,6 +113,41 @@ impl FileSource {
         let size = file.metadata()?.len();
         Ok(Self { file, size })
     }
+
+    /// Wrap an already-opened file handle and its known size.
+    pub fn from_file(file: std::fs::File, size: u64) -> Self {
+        Self { file, size }
+    }
+}
+
+/// Borrowed positioned-read view over an already-opened `File` handle (zero extra `CreateFileW`).
+pub struct BorrowedFileSource<'a> {
+    file: &'a std::fs::File,
+    size: u64,
+}
+
+impl<'a> BorrowedFileSource<'a> {
+    pub fn new(file: &'a std::fs::File, size: u64) -> Self {
+        Self { file, size }
+    }
+}
+
+impl Source for BorrowedFileSource<'_> {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
+        use std::os::windows::fs::FileExt;
+        let mut total = 0usize;
+        while total < buf.len() {
+            match self.file.seek_read(&mut buf[total..], off + total as u64) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
+            }
+        }
+        total
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 impl Source for FileSource {
@@ -159,7 +194,14 @@ struct Pattern {
 
 impl Pattern {
     /// End of a match starting at `pos` in `data`, if any.
-    fn match_at(&self, data: &[u8], pos: usize, budget: &mut u64) -> Option<usize> {
+    fn match_at(
+        &self,
+        data: &[u8],
+        pos: usize,
+        budget: &mut u64,
+        budget_limit: u64,
+        hit_limit: &mut bool,
+    ) -> Option<usize> {
         match &self.body {
             Body::Lit(lit) => {
                 let hay = data.get(pos..pos + lit.len())?;
@@ -170,7 +212,16 @@ impl Pattern {
                 };
                 ok.then_some(pos + lit.len())
             }
-            Body::Toks(toks) => match_toks(toks, data, pos, self.nocase, budget),
+            Body::Toks(toks) => match_toks(
+                toks,
+                data,
+                pos,
+                self.nocase,
+                budget,
+                budget_limit,
+                0,
+                hit_limit,
+            ),
         }
     }
 }
@@ -450,13 +501,20 @@ fn byte_ok(b: &ByteTok, d: u8, nocase: bool) -> bool {
     eq != b.negate
 }
 
+/// Maximum variable-jump recursion depth per pattern match to prevent stack overflow.
+const MAX_JUMP_RECURSION: usize = 64;
+
 /// End position (in `data`) of a match of `toks` starting at `pos`; the shortest jumps win.
+#[allow(clippy::too_many_arguments)]
 fn match_toks(
     toks: &[Tok],
     data: &[u8],
     pos: usize,
     nocase: bool,
     budget: &mut u64,
+    budget_limit: u64,
+    depth: usize,
+    hit_limit: &mut bool,
 ) -> Option<usize> {
     let mut i = pos;
     for (k, t) in toks.iter().enumerate() {
@@ -470,15 +528,33 @@ fn match_toks(
             }
             Tok::Jump(lo, hi) if lo == hi => i += *lo as usize,
             Tok::Jump(lo, hi) => {
+                if depth >= MAX_JUMP_RECURSION {
+                    *hit_limit = true;
+                    return None;
+                }
                 for j in *lo..=*hi {
                     *budget += 1;
-                    if *budget > VERIFY_BUDGET || i + j as usize > data.len() {
+                    if *budget > budget_limit {
+                        *hit_limit = true;
                         return None;
                     }
-                    if let Some(end) =
-                        match_toks(&toks[k + 1..], data, i + j as usize, nocase, budget)
-                    {
+                    if i + j as usize > data.len() {
+                        return None;
+                    }
+                    if let Some(end) = match_toks(
+                        &toks[k + 1..],
+                        data,
+                        i + j as usize,
+                        nocase,
+                        budget,
+                        budget_limit,
+                        depth + 1,
+                        hit_limit,
+                    ) {
                         return Some(end);
+                    }
+                    if *hit_limit {
+                        return None;
                     }
                 }
                 return None;
@@ -536,13 +612,32 @@ impl RuleScan<'_> {
         if spent > PATTERN_BUDGET {
             return;
         }
-        let before = self.budget;
-        self.verify_inner(pid, atom_abs, window, src);
-        let spent = spent + self.budget - before + 1;
-        self.cost.insert(pid, spent);
-        if spent > PATTERN_BUDGET {
+        let remaining_pat = PATTERN_BUDGET.saturating_sub(spent);
+        let remaining_total = VERIFY_BUDGET.saturating_sub(self.budget);
+        let local_limit = remaining_pat.min(remaining_total);
+        let mut local_spent = 0u64;
+        let mut hit_pat_limit = false;
+        self.verify_inner(
+            pid,
+            atom_abs,
+            window,
+            src,
+            &mut local_spent,
+            local_limit,
+            &mut hit_pat_limit,
+        );
+        self.budget = self.budget.saturating_add(local_spent);
+        let total_pat = spent.saturating_add(local_spent).saturating_add(1);
+        self.cost.insert(pid, total_pat);
+        if hit_pat_limit || total_pat > PATTERN_BUDGET {
             let string = self.set.patterns[pid].string as usize;
             self.hits.entry(string).or_default().incomplete = true;
+            if total_pat <= PATTERN_BUDGET {
+                self.cost.insert(pid, PATTERN_BUDGET + 1);
+            }
+        }
+        if self.budget > VERIFY_BUDGET {
+            self.aborted = true;
         }
     }
 
@@ -584,7 +679,17 @@ impl RuleScan<'_> {
         out
     }
 
-    fn verify_inner(&mut self, pid: usize, atom_abs: u64, window: &[u8], src: &dyn Source) {
+    #[allow(clippy::too_many_arguments)]
+    fn verify_inner(
+        &mut self,
+        pid: usize,
+        atom_abs: u64,
+        window: &[u8],
+        src: &dyn Source,
+        local_spent: &mut u64,
+        local_limit: u64,
+        hit_pat_limit: &mut bool,
+    ) {
         let p = &self.set.patterns[pid];
         let Some(s_hi) = atom_abs.checked_sub(p.atom_lo as u64) else {
             return;
@@ -608,13 +713,16 @@ impl RuleScan<'_> {
             Cow::Owned(buf)
         };
         for s in s_lo..=s_hi {
-            self.budget += 1;
-            if self.budget > VERIFY_BUDGET {
-                self.aborted = true;
+            *local_spent += 1;
+            if *local_spent > local_limit {
+                *hit_pat_limit = true;
                 return;
             }
             let rel = (s - from) as usize;
-            let Some(end) = p.match_at(&data, rel, &mut self.budget) else {
+            let Some(end) = p.match_at(&data, rel, local_spent, local_limit, hit_pat_limit) else {
+                if *hit_pat_limit {
+                    return;
+                }
                 continue;
             };
             if p.fullword && !fullword_ok(&data, rel, end, p.wide) {
@@ -622,9 +730,6 @@ impl RuleScan<'_> {
             }
             let entry = self.hits.entry(p.string as usize).or_default();
             entry.offs.push((s, (end - rel) as u32));
-        }
-        if self.budget > VERIFY_BUDGET {
-            self.aborted = true;
         }
     }
 
@@ -660,19 +765,20 @@ impl RuleScan<'_> {
             vars: Vec::new(),
             anon: Vec::new(),
         };
+        // Evaluate every rule in declaration (topological) order so a `global rule`
+        // referencing an earlier `private rule` sees its computed result, then gate
+        // public rule emission by all `global` rules in that source.
         let mut source_ok = vec![true; set.sources];
-        for (i, r) in set.rules.iter().enumerate().filter(|(_, r)| r.global) {
-            let ok = ev.rule(r);
+        for (i, r) in set.rules.iter().enumerate() {
+            let ok = source_ok[r.source] && ev.rule(r);
             ev.results[i] = ok;
-            if !ok {
+            if r.global && !ok {
                 source_ok[r.source] = false;
             }
         }
         let mut out = Vec::new();
         for (i, r) in set.rules.iter().enumerate() {
-            let ok = source_ok[r.source] && (r.global || ev.rule(r));
-            ev.results[i] = ok;
-            if ok && !r.private && !r.global {
+            if source_ok[r.source] && ev.results[i] && !r.private && !r.global {
                 out.push(RuleHit {
                     name: r.name.clone(),
                     author: r.author.clone(),
@@ -746,7 +852,10 @@ fn quantify(q: &Quant, truths: &[Option<bool>], k: Option<i64>) -> V {
     let t = truths.iter().filter(|x| **x == Some(true)).count() as i64;
     let u = truths.iter().filter(|x| x.is_none()).count() as i64;
     let at_least = |k: i64| {
-        if k <= 0 {
+        if k < 0 {
+            return V::B(false);
+        }
+        if k == 0 {
             // `0 of …` means "none of" in YARA 4.
             return if t > 0 {
                 V::B(false)
@@ -777,7 +886,16 @@ fn quantify(q: &Quant, truths: &[Option<bool>], k: Option<i64>) -> V {
         }
         Quant::None => at_least(0),
         Quant::Count(_) => k.map_or(V::U, at_least),
-        Quant::Percent(_) => k.map_or(V::U, |p| at_least((p * n + 99) / 100)),
+        Quant::Percent(_) => k.map_or(V::U, |p| {
+            if !(0..=100).contains(&p) {
+                V::B(false)
+            } else if p == 0 {
+                at_least(0)
+            } else {
+                let req = ((i128::from(p) * i128::from(n) + 99) / 100) as i64;
+                at_least(req)
+            }
+        }),
     }
 }
 
@@ -941,9 +1059,9 @@ impl Ev<'_> {
                 if h.incomplete {
                     return V::U;
                 }
-                usize::try_from(i - 1)
-                    .ok()
-                    .and_then(|i| h.offs.get(i))
+                i.checked_sub(1)
+                    .and_then(|z| usize::try_from(z).ok())
+                    .and_then(|idx| h.offs.get(idx))
                     .map_or(V::U, |&(o, l)| {
                         V::I(if is_offset { o as i64 } else { i64::from(l) })
                     })
