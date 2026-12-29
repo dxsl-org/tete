@@ -1,6 +1,7 @@
 pub mod graph;
 pub mod i18n;
 pub mod ipc_client;
+pub mod platform;
 pub mod state;
 pub mod theme;
 pub mod tray;

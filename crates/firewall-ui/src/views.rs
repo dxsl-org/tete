@@ -2086,13 +2086,9 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                                             move || {
                                                 if let Some(f) = s.selected_finding.get().clone() {
                                                     let path = f.app_path.trim().to_string();
-                                                    if std::path::Path::new(&path).exists() {
-                                                        let _ = std::process::Command::new(
-                                                            "explorer.exe",
-                                                        )
-                                                        .arg(format!("/select,{path}"))
-                                                        .spawn();
-                                                    }
+                                                    crate::platform::reveal_in_file_manager(
+                                                        std::path::Path::new(&path),
+                                                    );
                                                 }
                                             }
                                         }),

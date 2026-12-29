@@ -12,6 +12,10 @@ use firewall_ui::ipc_client::{
     launch_admin_ui_console, launch_elevated_service, launch_managed_installer,
     launch_personal_installer, spawn_backend_bridge,
 };
+use firewall_ui::platform::{
+    acquire_single_instance, init_platform_hooks, is_installed_binary, is_portable_upgrade_copy,
+    notify_existing_instance_to_show,
+};
 use firewall_ui::state::{UiAction, UiState};
 use firewall_ui::theme::configure_app_theme;
 use firewall_ui::tray::{
@@ -21,12 +25,6 @@ use firewall_ui::views::build_root_ui;
 use lipos::prelude::*;
 use lipos_winit::Embedded;
 use tokio::sync::mpsc;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
-};
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -52,42 +50,6 @@ enum UiUserEvent {
         kind: ElevationKind,
         result: Result<(), String>,
     },
-}
-
-struct SingleInstanceGuard(HANDLE);
-
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-/// Acquire a per-session single-instance mutex (`Local\TeteUiSingleInstance`).
-/// Returns `None` if another tray UI instance is already running in this user session.
-fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
-    unsafe {
-        let Ok(handle) = CreateMutexW(None, false, w!("Local\\TeteUiSingleInstance")) else {
-            return None;
-        };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(handle);
-            return None;
-        }
-        Some(SingleInstanceGuard(handle))
-    }
-}
-
-fn notify_existing_instance_to_show() {
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(w!("TeteTrayClass"), PCWSTR::null()) {
-            let msg = RegisterWindowMessageW(w!("TeteShowExistingWindow"));
-            if msg != 0 {
-                let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
-            }
-        }
-    }
 }
 
 struct FirewallDesktopApp {
@@ -186,7 +148,7 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
         });
         if !self.is_admin_console {
             let installed = std::env::current_exe()
-                .map(|exe| firewall_service::service_scm::in_program_files(&exe))
+                .map(|exe| is_installed_binary(&exe))
                 .unwrap_or(false);
             state.set_setup_context(installed, load_setup_choice());
         }
@@ -619,7 +581,7 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
 }
 
 fn main() {
-    firewall_service::platform_windows::register_windows_platform_hooks();
+    init_platform_hooks();
     let (ui_data_dir, _) = tete_core::db::resolve_portable_data_dir("ui_prefs.json");
     tete_core::logging::init_file_and_stderr_logging(&ui_data_dir.join("logs"), "tete-ui", "info");
 
@@ -647,15 +609,12 @@ fn main() {
     // and portable upgrade copies outside `Program Files` are exempt so an Admin can unlock
     // or upgrade from a freshly extracted ZIP without silently waking the old copy).
     let is_upgrade_copy = std::env::current_exe()
-        .map(|exe| {
-            !firewall_service::service_scm::in_program_files(&exe)
-                && std::path::Path::new(r"C:\Program Files\Tete\tete.exe").exists()
-        })
+        .map(|exe| is_portable_upgrade_copy(&exe))
         .unwrap_or(false);
     let _single_instance = if is_admin_console || is_upgrade_copy {
         None
     } else {
-        match acquire_single_instance_mutex() {
+        match acquire_single_instance() {
             Some(guard) => Some(guard),
             None => {
                 notify_existing_instance_to_show();

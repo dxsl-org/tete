@@ -7,7 +7,6 @@ use firewall_ipc::{
     StorageMode, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 /// Supported UI languages. Adding a new language requires only adding a variant here
 /// and defining its `const Strings` table — the Rust compiler enforces 100% key coverage.
@@ -97,14 +96,9 @@ fn prefs_path() -> &'static PathBuf {
     })
 }
 
-/// Detect the current Windows user UI language (`LANG_VIETNAMESE = 0x2A`).
+/// Detect the current OS user UI language.
 pub fn detect_system_lang() -> Lang {
-    let lang_id = unsafe { GetUserDefaultUILanguage() };
-    if (lang_id & 0x03FF) == 0x2A {
-        Lang::Vi
-    } else {
-        Lang::En
-    }
+    crate::platform::detect_os_lang()
 }
 
 fn load_prefs() -> UiPrefs {

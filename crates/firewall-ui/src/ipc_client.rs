@@ -1,14 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use firewall_ipc::{
     decode_frame, encode_frame, ClientRequest, ClientRole, HistoryWindow, RuleAction, RuleTarget,
     SecurityFinding, SecurityFindingKind, ServerEvent, ServiceMode, StorageMode, TrustLevel,
-    DEFAULT_PIPE_NAME,
 };
 use firewall_service::ipc_server::read_bounded_line;
-use firewall_service::managed::{is_current_process_elevated_admin, is_pid_elevated_admin};
+use firewall_service::managed::is_current_process_elevated_admin;
 use firewall_service::monitor::NetworkMonitor;
 use firewall_service::sysres::{terminate_process, ProcessMonitor};
 use tete_core::behavior::TrafficAnomalyAnalyzer;
@@ -20,156 +18,15 @@ use tete_core::intrusion::{
 };
 use tete_core::threat_intel::ThreatIntelStore;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
-use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
-use crate::i18n::Lang;
+pub use crate::platform::{
+    launch_admin_ui_console, launch_elevated_service, launch_managed_installer,
+    launch_personal_installer,
+};
 
 /// Maximum ServerEvent NDJSON frame accepted by UI client (16 MiB).
 const MAX_SERVER_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
-/// Open `\\.\pipe\TeteV1` with `SECURITY_IDENTIFICATION` (preventing token impersonation EoP)
-/// and verify via `GetNamedPipeServerProcessId` that the server is an elevated Admin / SYSTEM
-/// process before writing any frame.
-fn open_verified_service_pipe() -> std::io::Result<NamedPipeClient> {
-    let pipe = ClientOptions::new()
-        .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(DEFAULT_PIPE_NAME)?;
-    let raw = HANDLE(pipe.as_raw_handle());
-    let mut server_pid: u32 = 0;
-    let verified = unsafe { GetNamedPipeServerProcessId(raw, &mut server_pid).is_ok() }
-        && server_pid > 0
-        && is_pid_elevated_admin(server_pid);
-    if !verified {
-        tracing::warn!(
-            server_pid,
-            "Refusing unprivileged or unverified Named Pipe server on TeteV1"
-        );
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "Named Pipe server is not an elevated Admin/SYSTEM process",
-        ));
-    }
-    Ok(pipe)
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// Trigger a Windows UAC elevation prompt (`runas`) to start the sibling
-/// `tete-service.exe --daemon` with Administrator privileges for WFP + ETW.
-pub fn launch_elevated_service() -> Result<(), String> {
-    let ui_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let svc_exe = ui_exe
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("tete-service.exe");
-    if !svc_exe.exists() {
-        return Err(format!(
-            "Could not locate {} next to UI executable",
-            svc_exe.display()
-        ));
-    }
-    let (db_path, _) = FirewallDb::default_db_location();
-    let path_w = to_wide(&svc_exe.to_string_lossy());
-    let args_w = to_wide(&format!("--daemon --db \"{}\"", db_path.display()));
-    let rc = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR(args_w.as_ptr()),
-            PCWSTR::null(),
-            SW_HIDE,
-        )
-    };
-    if (rc.0 as isize) > 32 {
-        Ok(())
-    } else {
-        Err(format!(
-            "UAC elevation cancelled or failed (code {:?})",
-            rc.0
-        ))
-    }
-}
-
-/// Launch an elevated Administrator console instance of `tete.exe --admin-console`
-/// via Windows UAC so an Admin can manage rules/shields directly on a Standard User's desktop.
-pub fn launch_admin_ui_console(lang: Lang) -> Result<(), String> {
-    let ui_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let path_w = to_wide(&ui_exe.to_string_lossy());
-    let args_w = to_wide(&format!("--admin-console --lang {}", lang.code()));
-    let rc = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR(args_w.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (rc.0 as isize) > 32 {
-        Ok(())
-    } else {
-        Err(format!(
-            "UAC elevation cancelled or denied (code {:?})",
-            rc.0
-        ))
-    }
-}
-
-/// Trigger elevated 24/7 personal service deployment (`tete-service.exe --install-personal`)
-/// without locking the owner into Managed User Block-Only Mode.
-pub fn launch_personal_installer() -> Result<(), String> {
-    launch_service_installer_flag("--install-personal")
-}
-
-/// Trigger elevated Admin Managed PC deployment (`tete-service.exe --install-managed`).
-pub fn launch_managed_installer() -> Result<(), String> {
-    launch_service_installer_flag("--install-managed")
-}
-
-fn launch_service_installer_flag(flag: &str) -> Result<(), String> {
-    let ui_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let svc_exe = ui_exe
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("tete-service.exe");
-    if !svc_exe.exists() {
-        return Err(format!(
-            "Could not locate {} next to UI executable",
-            svc_exe.display()
-        ));
-    }
-    let path_w = to_wide(&svc_exe.to_string_lossy());
-    let args_w = to_wide(flag);
-    let rc = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR(args_w.as_ptr()),
-            PCWSTR::null(),
-            SW_HIDE,
-        )
-    };
-    if (rc.0 as isize) > 32 {
-        Ok(())
-    } else {
-        Err(format!(
-            "UAC elevation cancelled or failed (code {:?})",
-            rc.0
-        ))
-    }
-}
 
 /// Lazily initialized unprivileged fallback engine; allocated ONLY when the elevated
 /// service Named Pipe is unavailable and dropped immediately upon pipe connection.
@@ -200,7 +57,7 @@ struct FallbackEngine {
 
 impl FallbackEngine {
     fn new() -> Self {
-        firewall_service::platform_windows::register_windows_platform_hooks();
+        crate::platform::init_platform_hooks();
         let (local_db_path, storage_mode) = FirewallDb::default_db_location();
         let db_dir = local_db_path
             .parent()
@@ -288,7 +145,7 @@ pub fn spawn_backend_bridge(
                 let mut pending_req: Option<ClientRequest> = None;
 
                 loop {
-                    match open_verified_service_pipe() {
+                    match crate::platform::open_verified_service_pipe() {
                         Ok(pipe) => {
                             if let Some(mut fb) = fallback.take() {
                                 fb.flush_before_drop();

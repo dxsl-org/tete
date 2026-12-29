@@ -34,8 +34,9 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Path | Contents |
 |---|---|
-| `crates/firewall-service` | `tete-service.exe`: privileged service (WFP, ETW, detection, scanners, SQLite) |
-| `crates/firewall-ui` | `tete.exe`: native UI ([Lipos](https://github.com/dxsl-org/lipos)) + tray; falls back to an unprivileged monitor when the service is not running |
+| `crates/tete-core` | Zero-Win32 core engine (`engine`, `behavior`, `intrusion`, `threat_intel`, `filescan`, `yara`, `db`, `logging`, `banner`), 5 Platform Traits, and `MockPlatform` integration tests |
+| `crates/firewall-service` | `tete-service.exe`: Windows backend adapter (WFP, ETW, Authenticode, SCM, autoruns, Named Pipe) built on `tete-core` |
+| `crates/firewall-ui` | `tete.exe`: native UI ([Lipos](https://github.com/dxsl-org/lipos)) with isolated `src/platform/` desktop/tray/IPC layer; falls back to an unprivileged monitor when the service is not running |
 | `crates/firewall-ipc` | Named-pipe protocol shared by both (`\\.\pipe\TeteV1`, NDJSON) |
 | `crates/firewall-service/data` | `seed_hashes.bin` (embedded hash seed) and its source list; a local `yara_pack.bin` for development (git-ignored) |
 | `tools/` | `package_release.py`, `build_seed_hashes.py`, `installer/tete-security.iss` (Inno Setup template), `winget/dxsl-org.TeteSecurity.yaml` (winget manifest template) |
