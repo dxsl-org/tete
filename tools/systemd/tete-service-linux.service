@@ -10,17 +10,17 @@ ExecStopPost=-/usr/local/bin/tete-service-linux --teardown
 Restart=always
 RestartSec=1
 RuntimeDirectory=tete
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0755
 StateDirectory=tete
 StateDirectoryMode=0700
 
-# Least-privilege hardening while retaining nftables, fanotify, /proc, and kill capabilities.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_KILL
-AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_KILL
+# Least-privilege hardening while retaining nftables, fanotify, /proc/<pid>/fd+exe, and kill capabilities.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL
+AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-PrivateTmp=yes
+PrivateTmp=no
 ReadWritePaths=/var/lib/tete /run/tete
 
 [Install]

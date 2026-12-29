@@ -8,13 +8,9 @@ license.workspace = true
 name = "tete"
 path = "src/main.rs"
 
-[build-dependencies]
-winresource.workspace = true
-
 [dependencies]
 firewall-ipc.workspace = true
 tete-core.workspace = true
-firewall-service.workspace = true
 lipos.workspace = true
 lipos-winit.workspace = true
 lipos-designs.workspace = true
@@ -25,4 +21,14 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+firewall-service.workspace = true
 windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+tete-platform-linux = { path = "../tete-platform-linux" }

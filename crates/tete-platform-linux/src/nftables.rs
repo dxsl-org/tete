@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use firewall_ipc::{FirewallRule, RuleAction, RuleDirection, RuleTarget};
+use tete_core::path_util::path_match_key;
 use tete_core::platform::FirewallBackend;
 use tete_core::types::{WfpDropEvent, WfpProtectionOptions};
 
@@ -89,26 +90,23 @@ pub fn render_nft_ruleset(
     auto_blocked_ips: &HashMap<IpAddr, i64>,
     app_cgroups: &HashMap<String, (usize, String)>,
 ) -> (String, usize) {
-    let mut input_rules: Vec<String> = vec![
-        "iifname \"lo\" accept".into(),
-        "ct state established,related accept".into(),
-    ];
-    let mut output_rules: Vec<String> = vec![
-        "oifname \"lo\" accept".into(),
-        "ct state established,related accept".into(),
-    ];
+    let mut input_rules: Vec<String> = vec!["iifname \"lo\" accept".into()];
+    let mut output_rules: Vec<String> = vec!["oifname \"lo\" accept".into()];
     let mut count = 0usize;
 
     if options.lockdown {
+        // Lockdown drops come BEFORE `ct state established,related` so active C2 / reverse-shell
+        // sessions are severed immediately rather than continuing over existing conntrack entries.
         input_rules.push("drop comment \"tete-lockdown\"".into());
         output_rules.push("drop comment \"tete-lockdown\"".into());
         count += 2;
     } else {
-        // 0. Quarantined app-scoped cgroups (highest priority after loopback/established/lockdown).
+        // 0. Quarantined app-scoped cgroups (evaluated BEFORE `ct state established,related`
+        // so quarantined malware loses active sockets immediately).
         let mut q_sorted: Vec<&String> = quarantine_apps.iter().collect();
         q_sorted.sort();
         for app in q_sorted {
-            if let Some((level, rel_path)) = app_cgroups.get(&app.to_lowercase()) {
+            if let Some((level, rel_path)) = app_cgroups.get(&path_match_key(app)) {
                 output_rules.push(format!(
                     "socket cgroupv2 level {level} \"{rel_path}\" drop comment \"tete-quarantine\""
                 ));
@@ -116,7 +114,7 @@ pub fn render_nft_ruleset(
             }
         }
 
-        // 1. Auto-blocked attacker/C2 IPs (from both options and dynamic map)
+        // 1. Auto-blocked attacker/C2 IPs (BEFORE `ct state established,related`)
         let mut blocked_set: Vec<IpAddr> = options.auto_blocked_ips.clone();
         blocked_set.extend(auto_blocked_ips.keys().copied());
         blocked_set.sort();
@@ -134,7 +132,7 @@ pub fn render_nft_ruleset(
             );
         }
 
-        // 2. Explicit Block rules (override Allow rules)
+        // 2. Explicit Block rules (override Allow rules AND sever active connections)
         for r in rules
             .iter()
             .filter(|r| r.enabled && r.action == RuleAction::Block)
@@ -171,17 +169,28 @@ pub fn render_nft_ruleset(
                 }
                 RuleTarget::App { app_path } => {
                     if matches!(r.direction, RuleDirection::Outbound | RuleDirection::Both) {
-                        if let Some((level, rel_path)) = app_cgroups.get(&app_path.to_lowercase()) {
+                        if let Some((level, rel_path)) = app_cgroups.get(&path_match_key(app_path))
+                        {
                             output_rules.push(format!(
                                 "socket cgroupv2 level {level} \"{rel_path}\"{} drop",
                                 proto_port_clause(r.protocol, r.remote_port, true)
                             ));
                             count += 1;
+                        } else {
+                            tracing::debug!(
+                                app = %app_path,
+                                "Linux App Block rule has no active app-scoped cgroupv2 yet"
+                            );
                         }
                     }
                 }
             }
         }
+
+        // 2b. Established/related connections are permitted ONLY after all Lockdown, Quarantine,
+        // Auto-Block, and explicit Block rules have been evaluated.
+        input_rules.push("ct state established,related accept".into());
+        output_rules.push("ct state established,related accept".into());
 
         // 3. Explicit Allow rules + session-scoped Allow Once apps
         for r in rules
@@ -220,7 +229,8 @@ pub fn render_nft_ruleset(
                 }
                 RuleTarget::App { app_path } => {
                     if matches!(r.direction, RuleDirection::Outbound | RuleDirection::Both) {
-                        if let Some((level, rel_path)) = app_cgroups.get(&app_path.to_lowercase()) {
+                        if let Some((level, rel_path)) = app_cgroups.get(&path_match_key(app_path))
+                        {
                             output_rules.push(format!(
                                 "socket cgroupv2 level {level} \"{rel_path}\"{} accept",
                                 proto_port_clause(r.protocol, r.remote_port, true)
@@ -235,7 +245,7 @@ pub fn render_nft_ruleset(
         let mut allow_once_sorted: Vec<&String> = session_allow_apps.iter().collect();
         allow_once_sorted.sort();
         for app in allow_once_sorted {
-            if let Some((level, rel_path)) = app_cgroups.get(&app.to_lowercase()) {
+            if let Some((level, rel_path)) = app_cgroups.get(&path_match_key(app)) {
                 output_rules.push(format!(
                     "socket cgroupv2 level {level} \"{rel_path}\" accept comment \"tete-allow-once\""
                 ));
@@ -310,15 +320,15 @@ struct CachedNftState {
 fn collect_app_paths(state: &CachedNftState) -> HashSet<String> {
     let mut apps = HashSet::new();
     for p in &state.quarantine_apps {
-        apps.insert(p.to_lowercase());
+        apps.insert(path_match_key(p));
     }
     for p in &state.session_allow_apps {
-        apps.insert(p.to_lowercase());
+        apps.insert(path_match_key(p));
     }
     for r in &state.rules {
         if r.enabled {
             if let RuleTarget::App { app_path } = &r.target {
-                apps.insert(app_path.to_lowercase());
+                apps.insert(path_match_key(app_path));
             }
         }
     }
@@ -587,6 +597,15 @@ mod tests {
         assert!(script.contains("tcp dport { 443, 853 } drop"));
         assert!(script.contains("tete-public-strict"));
         assert!(script.contains("tete-zero-leak"));
+        // Block rules MUST precede `ct state established,related accept` so active sockets are cut.
+        let block_pos = script
+            .find("ip daddr 203.0.113.0/24 tcp dport 443 drop")
+            .unwrap();
+        let est_pos = script.rfind("ct state established,related accept").unwrap();
+        assert!(
+            block_pos < est_pos,
+            "explicit block must precede established accept"
+        );
     }
 
     #[test]
@@ -676,6 +695,10 @@ mod tests {
         assert!(script.contains("iifname \"lo\" accept"));
         assert!(script.contains("oifname \"lo\" accept"));
         assert!(script.contains("tete-lockdown"));
+        assert!(
+            !script.contains("ct state established,related accept"),
+            "lockdown must sever existing established connections"
+        );
     }
 
     #[test]

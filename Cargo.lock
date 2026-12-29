@@ -911,6 +911,7 @@ version = "0.1.3"
 dependencies = [
  "firewall-ipc",
  "firewall-service",
+ "libc",
  "lipos",
  "lipos-designs",
  "lipos-fonts",
@@ -918,6 +919,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tete-core",
+ "tete-platform-linux",
  "tokio",
  "tracing",
  "tracing-subscriber",

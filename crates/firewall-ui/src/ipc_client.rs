@@ -1,14 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use firewall_ipc::{
     decode_frame, encode_frame, ClientRequest, ClientRole, HistoryWindow, RuleAction, RuleTarget,
     SecurityFinding, SecurityFindingKind, ServerEvent, ServiceMode, StorageMode, TrustLevel,
 };
-use firewall_service::ipc_server::read_bounded_line;
-use firewall_service::managed::is_current_process_elevated_admin;
-use firewall_service::monitor::NetworkMonitor;
-use firewall_service::sysres::{terminate_process, ProcessMonitor};
 use tete_core::behavior::TrafficAnomalyAnalyzer;
 use tete_core::db::{now_unix, FirewallDb, UsageAccumulator};
 use tete_core::filescan::FileScanner;
@@ -16,10 +13,13 @@ use tete_core::intrusion::{
     ArpSpoofDetector, C2EvasionAndMinerAnalyzer, HomographAnalyzer, InboundAttackDetector,
     ListenerExposureAnalyzer, SignedRmmTunnelDetector,
 };
+use tete_core::path_util::path_match_key;
+use tete_core::platform::{HostPlatform, PersistenceScanner, PlatformBundle, TelemetrySource};
 use tete_core::threat_intel::ThreatIntelStore;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::platform::LocalProcessSampler;
 pub use crate::platform::{
     launch_admin_ui_console, launch_elevated_service, launch_managed_installer,
     launch_personal_installer,
@@ -28,15 +28,70 @@ pub use crate::platform::{
 /// Maximum ServerEvent NDJSON frame accepted by UI client (16 MiB).
 const MAX_SERVER_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    if out.capacity() > 64 * 1024 {
+        out.shrink_to(64 * 1024);
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "IPC frame exceeds maximum allowed size",
+                ));
+            }
+            raw.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            break;
+        }
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            let len = chunk.len();
+            reader.consume(len);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IPC frame exceeds maximum allowed size",
+            ));
+        }
+        raw.extend_from_slice(chunk);
+        let len = chunk.len();
+        reader.consume(len);
+    }
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let text = std::str::from_utf8(&raw).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Invalid UTF-8 in IPC frame: {e}"),
+        )
+    })?;
+    out.push_str(text);
+    Ok(raw.len())
+}
+
 /// Lazily initialized unprivileged fallback engine; allocated ONLY when the elevated
-/// service Named Pipe is unavailable and dropped immediately upon pipe connection.
+/// service IPC endpoint is unavailable and dropped immediately upon connection.
 struct FallbackEngine {
     storage_mode: StorageMode,
     storage_dir: String,
     db: Option<FirewallDb>,
     threat_intel: ThreatIntelStore,
     scanner: FileScanner,
-    monitor: NetworkMonitor,
+    host: Arc<dyn HostPlatform>,
+    telemetry: Box<dyn TelemetrySource>,
+    persistence: Arc<dyn PersistenceScanner>,
     acc: UsageAccumulator,
     traffic: TrafficAnomalyAnalyzer,
     arp: ArpSpoofDetector,
@@ -46,7 +101,7 @@ struct FallbackEngine {
     c2_miner: C2EvasionAndMinerAnalyzer,
     rmm_detector: SignedRmmTunnelDetector,
     monitor_signed_apps: bool,
-    proc: ProcessMonitor,
+    proc: LocalProcessSampler,
     last_proc_sample: tokio::time::Instant,
     last_flush: tokio::time::Instant,
     last_prune: tokio::time::Instant,
@@ -58,6 +113,12 @@ struct FallbackEngine {
 impl FallbackEngine {
     fn new() -> Self {
         crate::platform::init_platform_hooks();
+        let PlatformBundle {
+            host,
+            telemetry,
+            persistence,
+            ..
+        } = crate::platform::build_local_platform_bundle();
         let (local_db_path, storage_mode) = FirewallDb::default_db_location();
         let db_dir = local_db_path
             .parent()
@@ -73,7 +134,7 @@ impl FallbackEngine {
             .map(|s| s.monitor_signed_apps)
             .unwrap_or(true);
         scanner.set_monitor_signed_apps(monitor_signed_apps);
-        let proc = ProcessMonitor::with_scanner(scanner.clone());
+        let proc = LocalProcessSampler::with_scanner(scanner.clone());
         let now = tokio::time::Instant::now();
         Self {
             storage_mode,
@@ -81,7 +142,9 @@ impl FallbackEngine {
             db,
             threat_intel,
             scanner,
-            monitor: NetworkMonitor::new(),
+            host,
+            telemetry,
+            persistence,
             acc: UsageAccumulator::default(),
             traffic: TrafficAnomalyAnalyzer::default(),
             arp: ArpSpoofDetector::default(),
@@ -220,11 +283,14 @@ pub fn spawn_backend_bridge(
                                         monitor_signed_apps: settings.monitor_signed_apps,
                                         network_profile: settings.network_profile,
                                         security_profile: settings.security_profile,
-                                        os_capabilities: firewall_service::platform_windows::detect_windows_capabilities(),
-                                        hardening_status: Box::new(firewall_service::hardening::current_status(std::path::Path::new(&fb.storage_dir))),
+                                        os_capabilities: fb.host.os_capabilities(),
+                                        hardening_status: Box::new(
+                                            fb.host
+                                                .hardening_status(std::path::Path::new(&fb.storage_dir)),
+                                        ),
                                         learning_mode_until: settings.learning_mode_until,
                                         managed_mode: settings.managed_mode,
-                                        client_role: if is_current_process_elevated_admin() {
+                                        client_role: if fb.host.is_elevated() {
                                             ClientRole::Admin
                                         } else {
                                             ClientRole::StandardUser
@@ -261,14 +327,14 @@ pub fn spawn_backend_bridge(
                                         for r in rules.into_iter().filter(|r| r.enabled) {
                                             if let RuleTarget::App { app_path } = r.target {
                                                 app_rules
-                                                    .entry(app_path.to_lowercase())
+                                                    .entry(path_match_key(&app_path))
                                                     .or_insert(r.action);
                                             }
                                         }
                                     }
                                 }
 
-                                let mut tick = fb.monitor.sample(None, &app_rules, now);
+                                let mut tick = fb.telemetry.sample_network(&app_rules, now);
                                 for (path, name, rx_d, tx_d, conns) in &tick.app_byte_deltas {
                                     fb.acc.record(now, path, name, *rx_d, *tx_d, *conns);
                                 }
@@ -313,10 +379,10 @@ pub fn spawn_backend_bridge(
 
                                 // Run unprivileged User-Mode attack-risk & behavioral detectors so Monitor Mode shows live warnings too.
                                 let mut new_findings: Vec<SecurityFinding> = Vec::new();
-                                for (target, detail) in fb.arp.poll_with(
-                                    now,
-                                    firewall_service::net_platform::collect_system_arp_and_gateways,
-                                ) {
+                                for (target, detail) in fb
+                                    .arp
+                                    .poll_with(now, || fb.host.collect_arp_and_gateways())
+                                {
                                     new_findings.push(SecurityFinding {
                                         id: fb.local_finding_id,
                                         timestamp_unix: now,
@@ -332,7 +398,7 @@ pub fn spawn_backend_bridge(
                                     fb.local_finding_id += 1;
                                 }
                                 for alert in fb.inbound.inspect_sockets(now, &tick.raw_sockets) {
-                                    let (vp, vn) = fb.monitor.resolve_process(alert.victim_pid);
+                                    let (vp, vn) = fb.telemetry.resolve_process(alert.victim_pid);
                                     new_findings.push(SecurityFinding {
                                         id: fb.local_finding_id,
                                         timestamp_unix: now,
@@ -598,7 +664,7 @@ pub fn spawn_backend_bridge(
                                 }
                                 if fb.last_prune.elapsed() >= Duration::from_secs(60) {
                                     fb.last_prune = tokio::time::Instant::now();
-                                    fb.monitor.prune();
+                                    fb.telemetry.prune();
                                     fb.traffic.prune(now);
                                     fb.arp.prune(now);
                                     fb.inbound.prune(now);
@@ -643,11 +709,10 @@ async fn handle_local_fallback_request(
     match req {
         ClientRequest::ScanAutoruns => {
             let scanner = fb.scanner.clone();
-            let entries = tokio::task::spawn_blocking(move || {
-                firewall_service::autoruns::scan_autoruns_with(&scanner)
-            })
-            .await
-            .unwrap_or_default();
+            let persistence = Arc::clone(&fb.persistence);
+            let entries = tokio::task::spawn_blocking(move || persistence.scan_autoruns(&scanner))
+                .await
+                .unwrap_or_default();
             on_event(ServerEvent::AutorunsReport { entries });
             return;
         }
@@ -676,12 +741,9 @@ async fn handle_local_fallback_request(
             let res = match fb.scanner.feed_dir().map(|d| d.to_path_buf()) {
                 Some(dir) => {
                     let scanner = fb.scanner.clone();
+                    let host = Arc::clone(&fb.host);
                     tokio::task::spawn_blocking(move || {
-                        firewall_service::feeds::update_malwarebazaar(
-                            &scanner,
-                            &dir,
-                            auth_key.as_deref(),
-                        )
+                        host.update_malware_feed(&scanner, &dir, auth_key.as_deref())
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("Feed worker failed: {e}")))
@@ -702,11 +764,10 @@ async fn handle_local_fallback_request(
             let res = match fb.scanner.feed_dir().map(|d| d.to_path_buf()) {
                 Some(dir) => {
                     let scanner = fb.scanner.clone();
-                    tokio::task::spawn_blocking(move || {
-                        firewall_service::feeds::update_rule_pack(&scanner, &dir)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Rule pack worker failed: {e}")))
+                    let host = Arc::clone(&fb.host);
+                    tokio::task::spawn_blocking(move || host.update_rule_pack(&scanner, &dir))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Rule pack worker failed: {e}")))
                 }
                 None => Err("No local data directory for threat feeds".to_string()),
             };
@@ -722,11 +783,10 @@ async fn handle_local_fallback_request(
         }
         ClientRequest::CheckForUpdates => {
             let cur = env!("CARGO_PKG_VERSION");
-            let res = tokio::task::spawn_blocking(move || {
-                firewall_service::feeds::check_latest_release(cur)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("Update check worker failed: {e}")));
+            let host = Arc::clone(&fb.host);
+            let res = tokio::task::spawn_blocking(move || host.check_latest_release(cur))
+                .await
+                .unwrap_or_else(|e| Err(format!("Update check worker failed: {e}")));
             let (ok, message) = match res {
                 Ok(Some((tag, url))) => {
                     (true, format!("Update available: {tag} — download at {url}"))
@@ -738,7 +798,8 @@ async fn handle_local_fallback_request(
             return;
         }
         ClientRequest::TerminateProcess { pid, create_time } => {
-            let res = tokio::task::spawn_blocking(move || terminate_process(pid, create_time))
+            let host = Arc::clone(&fb.host);
+            let res = tokio::task::spawn_blocking(move || host.terminate_process(pid, create_time))
                 .await
                 .unwrap_or_else(|e| Err(format!("Terminate worker failed: {e}")));
             let (ok, message) = match res {
@@ -758,8 +819,9 @@ async fn handle_local_fallback_request(
             return;
         }
         ClientRequest::RunHardeningPreflight => {
-            if let Ok(status) =
-                firewall_service::hardening::run_preflight(std::path::Path::new(&fb.storage_dir))
+            if let Ok(status) = fb
+                .host
+                .run_hardening_preflight(std::path::Path::new(&fb.storage_dir))
             {
                 let n = status.preflight_apps.len();
                 on_event(ServerEvent::HardeningStatusUpdated { status });

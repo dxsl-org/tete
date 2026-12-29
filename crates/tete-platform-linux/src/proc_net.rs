@@ -285,7 +285,53 @@ pub mod live {
         parse_proc_net_udp, parse_proc_stat_starttime,
     };
 
-    /// Scan `/proc/<pid>/fd/*` to map socket inodes (`socket:[12345]`) back to PIDs.
+    /// Scan `/proc/<pid>/fd/*` to map ONLY the requested socket `target_inodes` back to PIDs,
+    /// stopping early as soon as every active socket inode has been attributed.
+    pub fn build_inode_pid_map_for(
+        target_inodes: &std::collections::HashSet<u64>,
+    ) -> HashMap<u64, u32> {
+        let mut map = HashMap::with_capacity(target_inodes.len());
+        if target_inodes.is_empty() {
+            return map;
+        }
+        let Ok(proc_dir) = fs::read_dir("/proc") else {
+            return map;
+        };
+        for entry in proc_dir.flatten() {
+            if map.len() >= target_inodes.len() {
+                break;
+            }
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let fd_dir = entry.path().join("fd");
+            let Ok(fds) = fs::read_dir(fd_dir) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                let Ok(target) = fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let s = target.to_string_lossy();
+                if let Some(inode_s) = s
+                    .strip_prefix("socket:[")
+                    .and_then(|rest| rest.strip_suffix(']'))
+                {
+                    if let Ok(inode) = inode_s.parse::<u64>() {
+                        if target_inodes.contains(&inode) {
+                            map.entry(inode).or_insert(pid);
+                            if map.len() >= target_inodes.len() {
+                                return map;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// Scan `/proc/<pid>/fd/*` to map all socket inodes (`socket:[12345]`) back to PIDs.
     pub fn build_inode_pid_map() -> HashMap<u64, u32> {
         let mut map = HashMap::new();
         let Ok(proc_dir) = fs::read_dir("/proc") else {
@@ -359,8 +405,8 @@ pub mod live {
     }
 
     pub fn collect_live_sockets() -> Vec<RawSocket> {
-        let inode_pids = build_inode_pid_map();
-        let mut out = Vec::new();
+        let mut parsed_all = Vec::new();
+        let mut target_inodes = std::collections::HashSet::new();
         let sources = [
             ("/proc/net/tcp", Protocol::TcpV4, false, false),
             ("/proc/net/tcp6", Protocol::TcpV6, true, false),
@@ -377,17 +423,25 @@ pub mod live {
                 parse_proc_net_tcp(&content, ipv6)
             };
             for sock in parsed {
-                let pid = inode_pids.get(&sock.inode).copied().unwrap_or(0);
-                out.push(RawSocket {
-                    protocol: proto,
-                    local_addr: sock.local_addr,
-                    local_port: sock.local_port,
-                    remote_addr: sock.remote_addr,
-                    remote_port: sock.remote_port,
-                    state: sock.state,
-                    pid,
-                });
+                if sock.inode != 0 {
+                    target_inodes.insert(sock.inode);
+                }
+                parsed_all.push((proto, sock));
             }
+        }
+        let inode_pids = build_inode_pid_map_for(&target_inodes);
+        let mut out = Vec::with_capacity(parsed_all.len());
+        for (proto, sock) in parsed_all {
+            let pid = inode_pids.get(&sock.inode).copied().unwrap_or(0);
+            out.push(RawSocket {
+                protocol: proto,
+                local_addr: sock.local_addr,
+                local_port: sock.local_port,
+                remote_addr: sock.remote_addr,
+                remote_port: sock.remote_port,
+                state: sock.state,
+                pid,
+            });
         }
         out
     }
@@ -413,7 +467,7 @@ pub mod live {
         super::parse_proc_cgroup_v2(&raw)
     }
 
-    /// Map normalized lowercase executable paths to app-scoped cgroup v2 `(level, rel_path)`.
+    /// Map case-sensitive POSIX executable paths to app-scoped cgroup v2 `(level, rel_path)`.
     pub fn resolve_app_cgroups(
         app_paths: &std::collections::HashSet<String>,
     ) -> HashMap<String, (usize, String)> {
@@ -425,7 +479,7 @@ pub mod live {
             let Some(exe) = read_process_exe(pid) else {
                 continue;
             };
-            let key = exe.to_lowercase();
+            let key = tete_core::path_util::path_match_key(&exe);
             if !app_paths.contains(&key) || map.contains_key(&key) {
                 continue;
             }

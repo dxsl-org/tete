@@ -1780,11 +1780,7 @@ impl UiState {
                     });
                     return;
                 }
-                let app_name = std::path::Path::new(&target_raw)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&target_raw)
-                    .to_string();
+                let app_name = tete_core::path_util::file_name_any_sep(&target_raw).to_string();
                 self.emit(UiAction::SendRequest(ClientRequest::SetAppRule {
                     app_path: target_raw,
                     app_name,

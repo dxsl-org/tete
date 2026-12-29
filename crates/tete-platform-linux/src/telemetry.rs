@@ -19,7 +19,7 @@ pub struct LinuxTelemetrySource {
     seen_pids: HashSet<u32>,
     baseline_done: bool,
     started_queue: Mutex<Vec<StartedProcessEvent>>,
-    pid_cache: HashMap<u32, (String, String)>,
+    pid_cache: HashMap<(u32, u64), (String, String)>,
 }
 
 impl Default for LinuxTelemetrySource {
@@ -207,7 +207,9 @@ impl TelemetrySource for LinuxTelemetrySource {
                     .first()
                     .map(|(ip, port)| format!("{ip}:{port}"))
                     .unwrap_or_default();
-                let rule_action = app_rules.get(&app_path.to_lowercase()).copied();
+                let rule_action = app_rules
+                    .get(&tete_core::path_util::path_match_key(&app_path))
+                    .copied();
                 let primary_pid = pids.first().copied().unwrap_or(0);
                 let cmdline = if primary_pid > 0 {
                     live::read_process_cmdline(primary_pid)
@@ -295,11 +297,15 @@ impl TelemetrySource for LinuxTelemetrySource {
     }
 
     fn resolve_process(&mut self, pid: u32) -> (String, String) {
-        if let Some(cached) = self.pid_cache.get(&pid) {
-            return cached.clone();
-        }
         #[cfg(target_os = "linux")]
         {
+            let starttime = crate::proc_net::live::read_process_starttime(pid).unwrap_or(0);
+            let cache_key = (pid, starttime);
+            if starttime != 0 {
+                if let Some(cached) = self.pid_cache.get(&cache_key) {
+                    return cached.clone();
+                }
+            }
             let path = crate::proc_net::live::read_process_exe(pid)
                 .or_else(|| crate::proc_net::live::read_process_comm(pid))
                 .unwrap_or_else(|| format!("pid:{pid}"));
@@ -310,14 +316,17 @@ impl TelemetrySource for LinuxTelemetrySource {
                 name.to_string()
             };
             let res = (path, name);
-            if self.pid_cache.len() > 2048 {
-                self.pid_cache.clear();
+            if starttime != 0 {
+                if self.pid_cache.len() > 2048 {
+                    self.pid_cache.clear();
+                }
+                self.pid_cache.insert(cache_key, res.clone());
             }
-            self.pid_cache.insert(pid, res.clone());
             res
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = &self.pid_cache;
             let path = format!("pid:{pid}");
             let name = file_name_any_sep(&path).to_string();
             (path, name)

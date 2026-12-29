@@ -3,9 +3,15 @@
 //! Code signing (SignPath) requires every signed binary to carry the same ProductName and
 //! ProductVersion; keep this in sync with `crates/firewall-service/build.rs`.
 
-use std::path::PathBuf;
-
+#[cfg(not(windows))]
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+}
+
+#[cfg(windows)]
+fn main() {
+    use std::path::PathBuf;
+
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -34,6 +40,7 @@ fn main() {
 
 /// Deterministically synthesize a multi-size 32-bpp BGRA Windows `.ico` file matching
 /// Tete's obsidian/cyan/emerald shield mark (zero external binary assets required).
+#[cfg(windows)]
 fn build_shield_ico(sizes: &[usize]) -> Vec<u8> {
     let images: Vec<(usize, Vec<u8>)> = sizes.iter().map(|&sz| (sz, build_ico_dib(sz))).collect();
 
@@ -64,6 +71,7 @@ fn build_shield_ico(sizes: &[usize]) -> Vec<u8> {
     out
 }
 
+#[cfg(windows)]
 fn build_ico_dib(size: usize) -> Vec<u8> {
     let and_stride = size.div_ceil(32) * 4;
     let xor_size = size * size * 4;

@@ -286,38 +286,51 @@ impl FirewallDb {
             "ALTER TABLE firewall_rules ADD COLUMN expires_at INTEGER",
             [],
         );
-        // Deduplicate any legacy case-colliding rule / known_app rows so case-insensitive
-        // Windows paths cannot create conflicting Allow/Block entries.
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute_batch(
-            "
-            DELETE FROM firewall_rules
-            WHERE id NOT IN (
-                SELECT id FROM (
-                    SELECT id, ROW_NUMBER() OVER (
-                        PARTITION BY target_kind, LOWER(target_value)
-                        ORDER BY locked_by_admin DESC, id DESC
-                    ) AS rn
-                    FROM firewall_rules
-                ) WHERE rn = 1
-            );
-            DELETE FROM known_apps
-            WHERE rowid NOT IN (
-                SELECT rowid FROM (
-                    SELECT rowid, ROW_NUMBER() OVER (
-                        PARTITION BY LOWER(app_path)
-                        ORDER BY last_seen DESC, rowid DESC
-                    ) AS rn
-                    FROM known_apps
-                ) WHERE rn = 1
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_firewall_rules_target_nocase
-                ON firewall_rules(target_kind, target_value COLLATE NOCASE);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_known_apps_path_nocase
-                ON known_apps(app_path COLLATE NOCASE);
-            ",
-        )?;
-        tx.commit()?;
+        // On Windows (case-insensitive NTFS), deduplicate legacy case-colliding rows and
+        // enforce NOCASE uniqueness. On Unix (case-sensitive filesystems), keep exact binary
+        // matching for app paths so `/tmp/App` and `/tmp/app` are never conflated!
+        #[cfg(windows)]
+        {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "
+                DELETE FROM firewall_rules
+                WHERE id NOT IN (
+                    SELECT id FROM (
+                        SELECT id, ROW_NUMBER() OVER (
+                            PARTITION BY target_kind, LOWER(target_value)
+                            ORDER BY locked_by_admin DESC, id DESC
+                        ) AS rn
+                        FROM firewall_rules
+                    ) WHERE rn = 1
+                );
+                DELETE FROM known_apps
+                WHERE rowid NOT IN (
+                    SELECT rowid FROM (
+                        SELECT rowid, ROW_NUMBER() OVER (
+                            PARTITION BY LOWER(app_path)
+                            ORDER BY last_seen DESC, rowid DESC
+                        ) AS rn
+                        FROM known_apps
+                    ) WHERE rn = 1
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_firewall_rules_target_nocase
+                    ON firewall_rules(target_kind, target_value COLLATE NOCASE);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_known_apps_path_nocase
+                    ON known_apps(app_path COLLATE NOCASE);
+                ",
+            )?;
+            tx.commit()?;
+        }
+        #[cfg(not(windows))]
+        {
+            self.conn.execute_batch(
+                "
+                DROP INDEX IF EXISTS idx_firewall_rules_target_nocase;
+                DROP INDEX IF EXISTS idx_known_apps_path_nocase;
+                ",
+            )?;
+        }
         Ok(())
     }
 
@@ -538,10 +551,18 @@ impl FirewallDb {
 
     pub fn remove_app_rule(&self, app_path: &str) -> rusqlite::Result<()> {
         let norm_path = normalize_rule_path(app_path);
-        self.conn.execute(
-            "DELETE FROM firewall_rules WHERE target_kind = 'app' AND target_value = ?1 COLLATE NOCASE",
-            params![norm_path],
-        )?;
+        let sql_rule = if cfg!(windows) {
+            "DELETE FROM firewall_rules WHERE target_kind = 'app' AND target_value = ?1 COLLATE NOCASE"
+        } else {
+            "DELETE FROM firewall_rules WHERE target_kind = 'app' AND target_value = ?1"
+        };
+        let sql_known = if cfg!(windows) {
+            "DELETE FROM known_apps WHERE app_path = ?1 COLLATE NOCASE"
+        } else {
+            "DELETE FROM known_apps WHERE app_path = ?1"
+        };
+        self.conn.execute(sql_rule, params![norm_path])?;
+        let _ = self.conn.execute(sql_known, params![norm_path]);
         Ok(())
     }
 
@@ -618,13 +639,30 @@ impl FirewallDb {
     }
 
     pub fn delete_rule(&self, rule_id: i64) -> rusqlite::Result<()> {
+        let app_target: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT target_value FROM firewall_rules WHERE id = ?1 AND target_kind = 'app'",
+                params![rule_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         self.conn
             .execute("DELETE FROM firewall_rules WHERE id = ?1", params![rule_id])?;
+        if let Some(app_path) = app_target {
+            let sql_known = if cfg!(windows) {
+                "DELETE FROM known_apps WHERE app_path = ?1 COLLATE NOCASE"
+            } else {
+                "DELETE FROM known_apps WHERE app_path = ?1"
+            };
+            let _ = self.conn.execute(sql_known, params![app_path]);
+        }
         Ok(())
     }
 
     pub fn clear_all_rules(&self) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM firewall_rules", [])?;
+        let _ = self.conn.execute("DELETE FROM known_apps", []);
         Ok(())
     }
 
@@ -655,9 +693,12 @@ impl FirewallDb {
         let norm_path = normalize_rule_path(app_path);
         let tx = self.conn.unchecked_transaction()?;
         let existing: Option<(String, String)> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT app_path, decision FROM known_apps WHERE app_path = ?1 COLLATE NOCASE",
-            )?;
+            let sql = if cfg!(windows) {
+                "SELECT app_path, decision FROM known_apps WHERE app_path = ?1 COLLATE NOCASE"
+            } else {
+                "SELECT app_path, decision FROM known_apps WHERE app_path = ?1"
+            };
+            let mut stmt = tx.prepare_cached(sql)?;
             stmt.query_row(params![norm_path], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()?
         };
@@ -696,9 +737,12 @@ impl FirewallDb {
         app_path: &str,
     ) -> rusqlite::Result<Option<KnownAppIdentity>> {
         let norm_path = normalize_rule_path(app_path);
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT decision, sha256, signer_thumbprint FROM known_apps WHERE app_path = ?1 COLLATE NOCASE",
-        )?;
+        let sql = if cfg!(windows) {
+            "SELECT decision, sha256, signer_thumbprint FROM known_apps WHERE app_path = ?1 COLLATE NOCASE"
+        } else {
+            "SELECT decision, sha256, signer_thumbprint FROM known_apps WHERE app_path = ?1"
+        };
+        let mut stmt = self.conn.prepare_cached(sql)?;
         stmt.query_row(params![norm_path], |row| {
             Ok(KnownAppIdentity {
                 decision: row.get(0)?,
@@ -722,7 +766,11 @@ impl FirewallDb {
         let tx = self.conn.unchecked_transaction()?;
         let existing: Option<String> = tx
             .query_row(
-                "SELECT app_path FROM known_apps WHERE app_path = ?1 COLLATE NOCASE",
+                if cfg!(windows) {
+                    "SELECT app_path FROM known_apps WHERE app_path = ?1 COLLATE NOCASE"
+                } else {
+                    "SELECT app_path FROM known_apps WHERE app_path = ?1"
+                },
                 params![norm_path],
                 |row| row.get(0),
             )
@@ -1052,7 +1100,11 @@ fn add_rule_with_details_in_conn(
 
     let existing: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT id, locked_by_admin FROM firewall_rules WHERE target_kind = ?1 AND target_value = ?2 COLLATE NOCASE",
+            if cfg!(windows) || kind != "app" {
+                "SELECT id, locked_by_admin FROM firewall_rules WHERE target_kind = ?1 AND target_value = ?2 COLLATE NOCASE"
+            } else {
+                "SELECT id, locked_by_admin FROM firewall_rules WHERE target_kind = ?1 AND target_value = ?2"
+            },
             params![kind, value],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1134,7 +1186,11 @@ fn set_known_app_decision_in_conn(
     let now = now_unix();
     let existing: Option<String> = conn
         .query_row(
-            "SELECT app_path FROM known_apps WHERE app_path = ?1 COLLATE NOCASE",
+            if cfg!(windows) {
+                "SELECT app_path FROM known_apps WHERE app_path = ?1 COLLATE NOCASE"
+            } else {
+                "SELECT app_path FROM known_apps WHERE app_path = ?1"
+            },
             params![norm_path],
             |row| row.get(0),
         )
@@ -1590,29 +1646,58 @@ mod tests {
     fn case_insensitive_dedup_max_conn_and_history_retention() {
         let (path, mut db) = temp_db("phase3_sqlite");
 
-        // 1. Case-insensitive path deduplication across rules & known_apps
-        db.upsert_app_rule(
-            r"C:\Apps\Demo.exe",
-            "Demo.exe",
-            RuleAction::Allow,
-            RuleDirection::Both,
-        )
-        .unwrap();
-        db.upsert_app_rule(
-            r"c:/apps/demo.exe",
-            "Demo.exe",
-            RuleAction::Block,
-            RuleDirection::Both,
-        )
-        .unwrap();
-        let rules = db.list_rules().unwrap();
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].action, RuleAction::Block);
-        assert_eq!(
-            db.check_or_register_known_app(r"C:\APPS\DEMO.EXE", "Demo.exe")
-                .unwrap(),
-            KnownAppState::Blocked
-        );
+        // 1. Platform-aware path matching across rules & known_apps:
+        // Windows folds case (`C:\Apps\Demo.exe` == `c:/apps/demo.exe`);
+        // Unix preserves exact case so `/tmp/App` and `/tmp/app` are distinct.
+        #[cfg(windows)]
+        {
+            db.upsert_app_rule(
+                r"C:\Apps\Demo.exe",
+                "Demo.exe",
+                RuleAction::Allow,
+                RuleDirection::Both,
+            )
+            .unwrap();
+            db.upsert_app_rule(
+                r"c:/apps/demo.exe",
+                "Demo.exe",
+                RuleAction::Block,
+                RuleDirection::Both,
+            )
+            .unwrap();
+            let rules = db.list_rules().unwrap();
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].action, RuleAction::Block);
+            assert_eq!(
+                db.check_or_register_known_app(r"C:\APPS\DEMO.EXE", "Demo.exe")
+                    .unwrap(),
+                KnownAppState::Blocked
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            db.upsert_app_rule("/tmp/App", "App", RuleAction::Allow, RuleDirection::Both)
+                .unwrap();
+            db.upsert_app_rule("/tmp/app", "app", RuleAction::Block, RuleDirection::Both)
+                .unwrap();
+            let rules = db.list_rules().unwrap();
+            assert_eq!(rules.len(), 2);
+            assert_eq!(
+                db.check_or_register_known_app("/tmp/App", "App").unwrap(),
+                KnownAppState::Allowed
+            );
+            assert_eq!(
+                db.check_or_register_known_app("/tmp/app", "app").unwrap(),
+                KnownAppState::Blocked
+            );
+            db.upsert_app_rule(
+                r"C:\Apps\Demo.exe",
+                "Demo.exe",
+                RuleAction::Block,
+                RuleDirection::Both,
+            )
+            .unwrap();
+        }
 
         // 2. MAX(conn_count) across multiple hours & 90-day retention pruning
         let now = now_unix();

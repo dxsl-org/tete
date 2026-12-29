@@ -28,6 +28,29 @@ pub fn init_platform_hooks() {
     firewall_service::platform_windows::register_windows_platform_hooks();
 }
 
+/// Build an unprivileged local `PlatformBundle` (IP Helper, no ETW) for UI fallback monitor mode.
+pub fn build_local_platform_bundle() -> tete_core::platform::PlatformBundle {
+    firewall_service::platform_windows::windows_platform_bundle(false)
+}
+
+/// Local process sampler used while disconnected from the elevated service.
+pub struct LocalProcessSampler(firewall_service::sysres::ProcessMonitor);
+
+impl LocalProcessSampler {
+    pub fn with_scanner(scanner: tete_core::filescan::FileScanner) -> Self {
+        Self(firewall_service::sysres::ProcessMonitor::with_scanner(
+            scanner,
+        ))
+    }
+
+    pub fn sample(
+        &mut self,
+        sockets_by_pid: &std::collections::HashMap<u32, u32>,
+    ) -> tete_core::types::ProcessSample {
+        self.0.sample(sockets_by_pid)
+    }
+}
+
 /// Detect the current Windows user UI language (`LANG_VIETNAMESE = 0x2A`).
 pub fn detect_os_lang() -> Lang {
     let lang_id = unsafe { GetUserDefaultUILanguage() };

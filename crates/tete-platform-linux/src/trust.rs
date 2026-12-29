@@ -89,14 +89,103 @@ fn lookup_package_owner(path: &Path) -> Option<String> {
 
 type CacheKey = (String, u64, u64);
 
-#[derive(Default)]
+#[cfg(target_os = "linux")]
+type LookupJob = (CacheKey, std::path::PathBuf, u32, u32);
+
 pub struct LinuxTrustVerifier {
-    cache: Mutex<HashMap<CacheKey, SignatureStatus>>,
+    cache: std::sync::Arc<Mutex<HashMap<CacheKey, SignatureStatus>>>,
+    #[cfg(target_os = "linux")]
+    pending: std::sync::Arc<Mutex<std::collections::HashSet<CacheKey>>>,
+    #[cfg(target_os = "linux")]
+    worker_tx: std::sync::OnceLock<std::sync::mpsc::SyncSender<LookupJob>>,
+}
+
+impl Default for LinuxTrustVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LinuxTrustVerifier {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(target_os = "linux")]
+            pending: std::sync::Arc::new(Mutex::new(std::collections::HashSet::new())),
+            #[cfg(target_os = "linux")]
+            worker_tx: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enqueue_async_lookup(&self, key: CacheKey, path: std::path::PathBuf, uid: u32, mode: u32) {
+        if let Ok(mut pend) = self.pending.lock() {
+            if !pend.insert(key.clone()) {
+                return;
+            }
+        }
+        let tx = self.worker_tx.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<LookupJob>(128);
+            let cache = std::sync::Arc::clone(&self.cache);
+            let pending = std::sync::Arc::clone(&self.pending);
+            let _ = std::thread::Builder::new()
+                .name("tete-linux-pkg-trust".into())
+                .spawn(move || {
+                    while let Ok((k, p, owner_uid, m)) = rx.recv() {
+                        let pkg = lookup_package_owner(&p);
+                        let status = classify_linux_binary(&p, owner_uid, m, pkg.as_deref());
+                        if let Ok(mut guard) = cache.lock() {
+                            if guard.len() > 4096 {
+                                guard.clear();
+                            }
+                            guard.insert(k.clone(), status);
+                        }
+                        if let Ok(mut pend) = pending.lock() {
+                            pend.remove(&k);
+                        }
+                    }
+                });
+            tx
+        });
+        if tx.try_send((key.clone(), path, uid, mode)).is_err() {
+            if let Ok(mut pend) = self.pending.lock() {
+                pend.remove(&key);
+            }
+        }
+    }
+
+    /// Synchronous package lookup for tests and explicit one-shot scans.
+    #[cfg(target_os = "linux")]
+    pub fn verify_signature_blocking(&self, path: &Path) -> SignatureStatus {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return SignatureStatus::Unsigned;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = (path.to_string_lossy().into_owned(), meta.len(), mtime);
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(cached) = guard.get(&key) {
+                return cached.clone();
+            }
+        }
+        let pkg = if meta.uid() == 0 && (meta.mode() & 0o022 == 0) {
+            lookup_package_owner(path)
+        } else {
+            None
+        };
+        let status = classify_linux_binary(path, meta.uid(), meta.mode(), pkg.as_deref());
+        if let Ok(mut guard) = self.cache.lock() {
+            if guard.len() > 4096 {
+                guard.clear();
+            }
+            guard.insert(key, status.clone());
+        }
+        status
     }
 }
 
@@ -109,6 +198,9 @@ impl TrustVerifier for LinuxTrustVerifier {
             let Ok(meta) = std::fs::metadata(path) else {
                 return SignatureStatus::Unsigned;
             };
+            if meta.mode() & 0o002 != 0 {
+                return SignatureStatus::Invalid { code: 0x0002 };
+            }
             let mtime = meta
                 .modified()
                 .ok()
@@ -121,12 +213,12 @@ impl TrustVerifier for LinuxTrustVerifier {
                     return cached.clone();
                 }
             }
-            let pkg = if meta.uid() == 0 && (meta.mode() & 0o022 == 0) {
-                lookup_package_owner(path)
-            } else {
-                None
-            };
-            let status = classify_linux_binary(path, meta.uid(), meta.mode(), pkg.as_deref());
+            if meta.uid() == 0 && (meta.mode() & 0o022 == 0) {
+                // Offload blocking `dpkg-query`/`rpm`/`pacman` subprocess off the 250ms engine tick.
+                self.enqueue_async_lookup(key, path.to_path_buf(), meta.uid(), meta.mode());
+                return SignatureStatus::Pending;
+            }
+            let status = SignatureStatus::Unsigned;
             if let Ok(mut guard) = self.cache.lock() {
                 if guard.len() > 4096 {
                     guard.clear();
@@ -172,10 +264,15 @@ mod tests {
     #[test]
     fn verifies_system_binary_on_linux() {
         let verifier = LinuxTrustVerifier::new();
-        let status = verifier.verify_signature(Path::new("/usr/bin/env"));
+        let status = verifier.verify_signature_blocking(Path::new("/usr/bin/env"));
         assert!(
             matches!(status, SignatureStatus::Signed { .. }),
             "expected packaged /usr/bin/env to be signed, got {status:?}"
         );
+        // Subsequent non-blocking call hits the warm cache immediately.
+        assert!(matches!(
+            verifier.verify_signature(Path::new("/usr/bin/env")),
+            SignatureStatus::Signed { .. }
+        ));
     }
 }

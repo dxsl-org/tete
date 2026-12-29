@@ -73,8 +73,30 @@ async fn main() {
         i += 1;
     }
 
-    let (default_db, storage_mode) = tete_core::db::FirewallDb::default_db_location();
-    let db_path = db_path.unwrap_or(default_db);
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let (db_path, storage_mode) = match db_path {
+        Some(explicit) => {
+            let mode = if explicit.starts_with("/var/lib/tete") {
+                firewall_ipc::StorageMode::ManagedProgramData
+            } else {
+                firewall_ipc::StorageMode::PortableExeDir
+            };
+            (explicit, mode)
+        }
+        None if is_root => {
+            use std::os::unix::fs::PermissionsExt;
+            let managed_dir = PathBuf::from("/var/lib/tete");
+            if std::fs::create_dir_all(&managed_dir).is_ok() {
+                let _ =
+                    std::fs::set_permissions(&managed_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            (
+                managed_dir.join("firewall.db"),
+                firewall_ipc::StorageMode::ManagedProgramData,
+            )
+        }
+        None => tete_core::db::FirewallDb::default_db_location(),
+    };
     let log_dir = db_path
         .parent()
         .map(|p| p.join("logs"))
@@ -89,7 +111,7 @@ async fn main() {
 
     let socket_path =
         socket_path.unwrap_or_else(tete_platform_linux::ipc_unix::default_socket_path);
-    let bundle = tete_platform_linux::build_linux_platform_bundle();
+    let mut bundle = tete_platform_linux::build_linux_platform_bundle();
     let firewall = match bundle.host.open_firewall(false) {
         Ok(fw) => {
             tracing::info!("nftables firewall backend initialized");
@@ -103,12 +125,13 @@ async fn main() {
 
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
     let (event_tx, _) = broadcast::channel(256);
-    let (process_rx, proc_stop_tx) =
-        tete_platform_linux::spawn_linux_process_sampler(tete_core::filescan::FileScanner::load(
-            db_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-        ));
+    let scanner = tete_core::filescan::FileScanner::load(
+        db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(".")),
+    );
+    bundle.file_scanner = Some(scanner.clone());
+    let (process_rx, proc_stop_tx) = tete_platform_linux::spawn_linux_process_sampler(scanner);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let sock_for_task = socket_path.clone();

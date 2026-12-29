@@ -2,15 +2,19 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use firewall_ipc::{decode_frame, encode_frame, ClientRequest, ClientRole, ServerEvent};
 use tete_core::types::IncomingClientCommand;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
 const MAX_CLIENT_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 40;
+const MAX_STANDARD_USER_CLIENTS: usize = 24;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default Unix Domain Socket path (`/run/tete/tete.sock` when root, otherwise user runtime dir).
@@ -82,6 +86,13 @@ fn classify_peer_role(stream: &UnixStream) -> ClientRole {
     }
 }
 
+struct StdUserSlotGuard(Arc<AtomicUsize>);
+impl Drop for StdUserSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub async fn run_unix_ipc_server(
     socket_path: &Path,
     cmd_tx: mpsc::Sender<IncomingClientCommand>,
@@ -95,13 +106,18 @@ pub async fn run_unix_ipc_server(
         let _ = std::fs::remove_file(socket_path);
     }
     let listener = UnixListener::bind(socket_path)?;
+    // When running as root (`/run/tete/tete.sock`), allow desktop users to connect while
+    // authenticating every peer strictly via kernel `SO_PEERCRED` (`uid == 0` -> Admin).
     let mode = if unsafe { libc::geteuid() } == 0 {
-        0o660
+        0o666
     } else {
         0o600
     };
     let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode));
     tracing::info!(socket = %socket_path.display(), "Listening on Unix Domain Socket");
+
+    let client_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+    let std_user_count = Arc::new(AtomicUsize::new(0));
 
     loop {
         tokio::select! {
@@ -118,10 +134,29 @@ pub async fn run_unix_ipc_server(
                         continue;
                     }
                 };
+                let Ok(permit) = Arc::clone(&client_permits).try_acquire_owned() else {
+                    tracing::warn!("Rejecting Unix IPC client: concurrent cap reached");
+                    drop(stream);
+                    continue;
+                };
                 let role = classify_peer_role(&stream);
+                let std_guard = if !role.is_admin() {
+                    let prev = std_user_count.fetch_add(1, Ordering::Relaxed);
+                    if prev >= MAX_STANDARD_USER_CLIENTS {
+                        std_user_count.fetch_sub(1, Ordering::Relaxed);
+                        tracing::warn!("Rejecting non-root Unix IPC client: reserving slots for root");
+                        drop(stream);
+                        continue;
+                    }
+                    Some(StdUserSlotGuard(Arc::clone(&std_user_count)))
+                } else {
+                    None
+                };
                 let cmd_tx = cmd_tx.clone();
                 let mut event_rx = event_tx.subscribe();
                 tokio::spawn(async move {
+                    let _permit = permit;
+                    let _std_guard = std_guard;
                     let (read_half, mut write_half) = tokio::io::split(stream);
                     let mut reader = BufReader::new(read_half);
                     let (reply_tx, mut reply_rx) = mpsc::channel::<ServerEvent>(64);
