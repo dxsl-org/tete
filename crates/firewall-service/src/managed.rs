@@ -486,6 +486,7 @@ pub fn authorize_client_request(
         ClientRequest::SetAlertMode { .. }
         | ClientRequest::SetLockdown { .. }
         | ClientRequest::SetProtectionSettings { .. }
+        | ClientRequest::SetSecurityProfile { .. }
         | ClientRequest::SetManagedMode { .. }
         | ClientRequest::SetLearningMode { .. }
         | ClientRequest::SetNetworkProfile { .. }

@@ -89,6 +89,9 @@ pub trait HostPlatform: Send + Sync {
     ) -> Result<(), String>;
     fn is_protected_binary(&self, app_path: &str) -> bool;
     fn normalize_path(&self, raw: &str) -> String;
+    fn os_capabilities(&self) -> firewall_ipc::OsHardeningCapabilities {
+        firewall_ipc::OsHardeningCapabilities::default()
+    }
     fn update_malware_feed(
         &self,
         _scanner: &FileScanner,

@@ -32,6 +32,7 @@ pub struct ServiceSettings {
     pub monitor_signed_apps: bool,
     pub managed_mode: bool,
     pub network_profile: NetworkProfile,
+    pub security_profile: firewall_ipc::SecurityProfile,
     pub learning_mode_until: Option<i64>,
 }
 
@@ -48,8 +49,51 @@ impl Default for ServiceSettings {
             monitor_signed_apps: true,
             managed_mode: false,
             network_profile: NetworkProfile::HomePrivate,
+            security_profile: firewall_ipc::SecurityProfile::Home,
             learning_mode_until: None,
         }
+    }
+}
+
+impl ServiceSettings {
+    /// Apply one of the 4 high-level security profiles while leaving the emergency
+    /// `lockdown` kill-switch and `network_profile` intact.
+    pub fn apply_profile(&mut self, profile: firewall_ipc::SecurityProfile) {
+        use firewall_ipc::SecurityProfile;
+        match profile {
+            SecurityProfile::Dev => {
+                self.alert_mode = false;
+                self.quarantine_unknown = false;
+                self.zero_leak_whitelist = false;
+                self.block_doh_bypass = false;
+                self.auto_block_threats = true;
+                self.auto_block_heuristics = false;
+                self.monitor_signed_apps = true;
+                self.managed_mode = false;
+            }
+            SecurityProfile::Home => {
+                self.alert_mode = true;
+                self.quarantine_unknown = true;
+                self.zero_leak_whitelist = false;
+                self.block_doh_bypass = true;
+                self.auto_block_threats = true;
+                self.auto_block_heuristics = false;
+                self.monitor_signed_apps = true;
+                self.managed_mode = false;
+            }
+            SecurityProfile::Enterprise => {
+                self.alert_mode = true;
+                self.quarantine_unknown = true;
+                self.zero_leak_whitelist = true;
+                self.block_doh_bypass = true;
+                self.auto_block_threats = true;
+                self.auto_block_heuristics = true;
+                self.monitor_signed_apps = true;
+                self.managed_mode = true;
+            }
+            SecurityProfile::Custom => {}
+        }
+        self.security_profile = profile;
     }
 }
 
@@ -742,6 +786,9 @@ impl FirewallDb {
                 "monitor_signed_apps" => settings.monitor_signed_apps = b,
                 "managed_mode" => settings.managed_mode = b,
                 "network_profile" => settings.network_profile = NetworkProfile::from_db_str(&v),
+                "security_profile" => {
+                    settings.security_profile = firewall_ipc::SecurityProfile::from_db_str(&v)
+                }
                 "learning_mode_until" => {
                     settings.learning_mode_until = v.parse::<i64>().ok().filter(|&ts| ts > 0);
                 }
@@ -777,6 +824,10 @@ impl FirewallDb {
             stmt.execute(params![
                 "network_profile",
                 settings.network_profile.as_str()
+            ])?;
+            stmt.execute(params![
+                "security_profile",
+                settings.security_profile.as_str()
             ])?;
             let learning_val = settings
                 .learning_mode_until

@@ -49,6 +49,8 @@ mod tests {
             auto_block_heuristics: false,
             monitor_signed_apps: true,
             network_profile: firewall_ipc::NetworkProfile::HomePrivate,
+            security_profile: firewall_ipc::SecurityProfile::Home,
+            os_capabilities: firewall_ipc::OsHardeningCapabilities::default(),
             learning_mode_until: None,
             managed_mode: false,
             client_role: ClientRole::Admin,
@@ -440,6 +442,8 @@ mod tests {
             auto_block_heuristics: false,
             monitor_signed_apps: true,
             network_profile: firewall_ipc::NetworkProfile::HomePrivate,
+            security_profile: firewall_ipc::SecurityProfile::Enterprise,
+            os_capabilities: firewall_ipc::OsHardeningCapabilities::default(),
             learning_mode_until: None,
             managed_mode: true,
             client_role: ClientRole::StandardUser,
@@ -724,6 +728,8 @@ mod tests {
             auto_block_heuristics: false,
             monitor_signed_apps: true,
             network_profile: firewall_ipc::NetworkProfile::HomePrivate,
+            security_profile: firewall_ipc::SecurityProfile::Enterprise,
+            os_capabilities: firewall_ipc::OsHardeningCapabilities::default(),
             learning_mode_until: None,
             managed_mode: true,
             client_role: ClientRole::Admin,
@@ -875,5 +881,83 @@ mod tests {
         state.set_ui_visible(true);
         assert_eq!(state.apps_model.get().len(), 1);
         assert_eq!(state.processes_model.get().len(), 1);
+    }
+
+    #[test]
+    fn headless_security_profile_selector_and_custom_disclosure() {
+        use firewall_ipc::{OsHardeningCapabilities, SecurityProfile};
+
+        let dispatched: Rc<RefCell<Vec<UiAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&dispatched);
+        let state = UiState::new(move |act| sink.borrow_mut().push(act));
+
+        let root = build_root_ui(&state);
+        let mut harness = Harness::new(root, (1240, 800));
+        configure_app_theme(harness.app());
+
+        state.apply_server_event(ServerEvent::InitialState {
+            service_mode: ServiceMode::ElevatedWfpEtw,
+            alert_mode: true,
+            quarantine_unknown: true,
+            lockdown: false,
+            zero_leak_whitelist: false,
+            block_doh_bypass: true,
+            auto_block_threats: true,
+            auto_block_heuristics: false,
+            monitor_signed_apps: true,
+            network_profile: firewall_ipc::NetworkProfile::HomePrivate,
+            security_profile: SecurityProfile::Home,
+            os_capabilities: OsHardeningCapabilities {
+                os_edition: "Windows 11 Home".into(),
+                supports_wx_data_lock: true,
+                supports_applocker: false,
+                supports_wdac: true,
+                supports_fanotify_exec: false,
+            },
+            learning_mode_until: None,
+            managed_mode: false,
+            client_role: ClientRole::Admin,
+            storage_mode: StorageMode::PortableExeDir,
+            storage_dir: r"D:\Tete\data".into(),
+            threat_intel_count: 5,
+            findings: vec![],
+            exclusions: vec![],
+            recent_drops: vec![],
+            quarantined_apps: vec![],
+            auto_blocked_ips: vec![],
+            rules: vec![],
+            pending_alerts: vec![],
+            history_today: vec![],
+            hourly_today: vec![],
+        });
+        assert_eq!(*state.security_profile.get(), SecurityProfile::Home);
+        assert!(!*state.show_custom_shields.get());
+
+        // Switching to Security tab and selecting Enterprise keeps switches collapsed.
+        state.active_tab.set(2);
+        state.select_security_profile(SecurityProfile::Enterprise);
+        assert_eq!(*state.security_profile.get(), SecurityProfile::Enterprise);
+        assert!(!*state.show_custom_shields.get());
+        assert!(!harness.frame().is_empty());
+
+        // Selecting Custom auto-expands individual switches.
+        state.select_security_profile(SecurityProfile::Custom);
+        assert_eq!(*state.security_profile.get(), SecurityProfile::Custom);
+        assert!(*state.show_custom_shields.get());
+        assert!(!harness.frame().is_empty());
+
+        let sent = dispatched.borrow();
+        assert!(sent.iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::SetSecurityProfile {
+                profile: SecurityProfile::Enterprise
+            })
+        )));
+        assert!(sent.iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::SetSecurityProfile {
+                profile: SecurityProfile::Custom
+            })
+        )));
     }
 }

@@ -219,6 +219,8 @@ pub fn spawn_backend_bridge(
                                         auto_block_heuristics: settings.auto_block_heuristics,
                                         monitor_signed_apps: settings.monitor_signed_apps,
                                         network_profile: settings.network_profile,
+                                        security_profile: settings.security_profile,
+                                        os_capabilities: firewall_service::platform_windows::detect_windows_capabilities(),
                                         learning_mode_until: settings.learning_mode_until,
                                         managed_mode: settings.managed_mode,
                                         client_role: if is_current_process_elevated_admin() {
@@ -757,6 +759,7 @@ async fn handle_local_fallback_request(
         ClientRequest::SetAlertMode { .. }
         | ClientRequest::SetLockdown { .. }
         | ClientRequest::SetProtectionSettings { .. }
+        | ClientRequest::SetSecurityProfile { .. }
         | ClientRequest::SetLearningMode { .. }
         | ClientRequest::SetManagedMode { .. } => {
             if let Some(ref db) = fb.db {
@@ -768,12 +771,18 @@ async fn handle_local_fallback_request(
                     } => {
                         st.alert_mode = enabled;
                         st.quarantine_unknown = quarantine_unknown;
+                        st.security_profile = firewall_ipc::SecurityProfile::Custom;
                     }
                     ClientRequest::SetLockdown { enabled } => st.lockdown = enabled,
                     ClientRequest::SetLearningMode { hours } => {
                         st.learning_mode_until = hours
                             .filter(|&h| h > 0)
                             .map(|h| now_unix().saturating_add((h.min(168) as i64) * 3600));
+                    }
+                    ClientRequest::SetSecurityProfile { profile } => {
+                        st.apply_profile(profile);
+                        fb.monitor_signed_apps = st.monitor_signed_apps;
+                        fb.scanner.set_monitor_signed_apps(st.monitor_signed_apps);
                     }
                     ClientRequest::SetProtectionSettings {
                         alert_mode,
@@ -793,6 +802,7 @@ async fn handle_local_fallback_request(
                         st.auto_block_threats = auto_block_threats;
                         st.auto_block_heuristics = auto_block_heuristics;
                         st.monitor_signed_apps = monitor_signed_apps;
+                        st.security_profile = firewall_ipc::SecurityProfile::Custom;
                         fb.monitor_signed_apps = monitor_signed_apps;
                         fb.scanner.set_monitor_signed_apps(monitor_signed_apps);
                     }
@@ -809,6 +819,7 @@ async fn handle_local_fallback_request(
                     auto_block_heuristics: st.auto_block_heuristics,
                     monitor_signed_apps: st.monitor_signed_apps,
                     network_profile: st.network_profile,
+                    security_profile: st.security_profile,
                     learning_mode_until: st.learning_mode_until,
                     managed_mode: st.managed_mode,
                 });
@@ -913,6 +924,7 @@ async fn handle_local_fallback_request(
                 auto_block_heuristics: st.auto_block_heuristics,
                 monitor_signed_apps: st.monitor_signed_apps,
                 network_profile: st.network_profile,
+                security_profile: st.security_profile,
                 learning_mode_until: st.learning_mode_until,
                 managed_mode: st.managed_mode,
             });

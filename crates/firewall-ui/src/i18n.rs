@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 
 use firewall_ipc::{
     format_bytes, format_rate, AlertPrompt, AutorunLocation, HistoryWindow, ResourceHogKind,
-    RuleAction, RuleDirection, RuleTarget, SecurityFinding, SecurityFindingKind, ServiceMode,
-    StorageMode, TrustLevel,
+    RuleAction, RuleDirection, RuleTarget, SecurityFinding, SecurityFindingKind, SecurityProfile,
+    ServiceMode, StorageMode, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -280,6 +280,18 @@ pub struct Strings {
     pub btn_stop_learning: &'static str,
     pub btn_check_updates: &'static str,
     pub toast_checking_updates: &'static str,
+    pub profile_header: &'static str,
+    pub profile_dev: &'static str,
+    pub profile_home: &'static str,
+    pub profile_enterprise: &'static str,
+    pub profile_custom: &'static str,
+    pub profile_desc_dev: &'static str,
+    pub profile_desc_home: &'static str,
+    pub profile_desc_enterprise: &'static str,
+    pub profile_desc_custom: &'static str,
+    pub profile_home_applocker_note: &'static str,
+    pub btn_show_custom_shields: &'static str,
+    pub btn_hide_custom_shields: &'static str,
     pub toast_launching_elevated: &'static str,
     pub toast_admin_required: &'static str,
     pub toast_launching_admin_console: &'static str,
@@ -464,6 +476,18 @@ pub const EN: Strings = Strings {
     btn_stop_learning: "Stop Learning Mode",
     btn_check_updates: "Check for Updates",
     toast_checking_updates: "Checking GitHub releases for Tete Security...",
+    profile_header: "Security Profile",
+    profile_dev: "Dev",
+    profile_home: "Home",
+    profile_enterprise: "Enterprise",
+    profile_custom: "Custom",
+    profile_desc_dev: "Minimal blocking for coding & builds; hard IOCs and signed-app audits stay on.",
+    profile_desc_home: "Balanced protection for personal PCs & Windows Home (Alert Mode, DoH shield, hard IOCs).",
+    profile_desc_enterprise: "Maximum lockdown: Zero-Leak whitelist, heuristic auto-block, and Managed anti-tamper.",
+    profile_desc_custom: "Manual control over individual protection switches.",
+    profile_home_applocker_note: "Windows Home detected: AppLocker requires Pro/Enterprise. WFP Zero-Leak, Managed Mode, W^X Data Lock, and WDAC remain available.",
+    btn_show_custom_shields: "Customize shields",
+    btn_hide_custom_shields: "Hide shields",
     toast_launching_elevated: "Launching elevated WFP Firewall Service...",
     toast_admin_required:
         "Managed Mode: Administrator privilege required — click 'Unlock Admin (UAC)'",
@@ -649,6 +673,18 @@ pub const VI: Strings = Strings {
     btn_stop_learning: "Tắt Chế độ Học",
     btn_check_updates: "Kiểm tra Cập nhật",
     toast_checking_updates: "Đang kiểm tra bản mới trên GitHub...",
+    profile_header: "Hồ sơ bảo vệ (Profile)",
+    profile_dev: "Dev",
+    profile_home: "Home",
+    profile_enterprise: "Enterprise",
+    profile_custom: "Custom",
+    profile_desc_dev: "Chặn ít nhất để lập trình & build mượt; vẫn chặn IOC độc hại và theo dõi app ký số.",
+    profile_desc_home: "Cân bằng cho máy cá nhân & Windows Home (Alert Mode, chặn DoH, chặn IOC cứng).",
+    profile_desc_enterprise: "Chặn tối đa: Zero-Leak whitelist, tự chặn heuristic, khóa Managed chống gỡ.",
+    profile_desc_custom: "Tự do bật/tắt từng công tắc bảo vệ bên dưới.",
+    profile_home_applocker_note: "Phát hiện Windows Home: AppLocker cần bản Pro/Enterprise. WFP Zero-Leak, Managed Mode, W^X Data Lock và WDAC vẫn dùng được.",
+    btn_show_custom_shields: "Tùy biến chi tiết",
+    btn_hide_custom_shields: "Thu gọn chi tiết",
     toast_launching_elevated: "Đang khởi chạy dịch vụ tường lửa WFP với quyền Quản trị...",
     toast_admin_required:
         "Chế độ Quản lý: Cần quyền Quản trị (Admin) — bấm 'Mở khóa Quản trị (Admin)'",
@@ -1256,5 +1292,25 @@ pub fn format_alert_banner(lang: Lang, first: &AlertPrompt, count: usize) -> (St
                 ),
             )
         }
+    }
+}
+
+pub fn profile_label(lang: Lang, profile: SecurityProfile) -> &'static str {
+    let s = tr(lang);
+    match profile {
+        SecurityProfile::Dev => s.profile_dev,
+        SecurityProfile::Home => s.profile_home,
+        SecurityProfile::Enterprise => s.profile_enterprise,
+        SecurityProfile::Custom => s.profile_custom,
+    }
+}
+
+pub fn profile_desc(lang: Lang, profile: SecurityProfile) -> &'static str {
+    let s = tr(lang);
+    match profile {
+        SecurityProfile::Dev => s.profile_desc_dev,
+        SecurityProfile::Home => s.profile_desc_home,
+        SecurityProfile::Enterprise => s.profile_desc_enterprise,
+        SecurityProfile::Custom => s.profile_desc_custom,
     }
 }

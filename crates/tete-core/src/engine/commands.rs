@@ -84,6 +84,8 @@ impl EngineState {
                     auto_block_heuristics: settings.auto_block_heuristics,
                     monitor_signed_apps: settings.monitor_signed_apps,
                     network_profile: settings.network_profile,
+                    security_profile: settings.security_profile,
+                    os_capabilities: host.os_capabilities(),
                     learning_mode_until: settings.learning_mode_until,
                     managed_mode: settings.managed_mode,
                     client_role: incoming.client_role,
@@ -285,6 +287,7 @@ impl EngineState {
             } => {
                 settings.alert_mode = enabled;
                 settings.quarantine_unknown = quarantine_unknown;
+                settings.security_profile = firewall_ipc::SecurityProfile::Custom;
                 let _ = db.set_settings(*settings);
                 broadcast_settings(event_tx, *settings);
                 send_reply(
@@ -431,6 +434,7 @@ impl EngineState {
                     monitor_signed_apps,
                     managed_mode: settings.managed_mode,
                     network_profile: settings.network_profile,
+                    security_profile: firewall_ipc::SecurityProfile::Custom,
                     learning_mode_until: settings.learning_mode_until,
                 };
                 file_scanner.set_monitor_signed_apps(settings.monitor_signed_apps);
@@ -452,6 +456,30 @@ impl EngineState {
                     format!("Protection settings updated ({status})"),
                 );
             }
+            ClientRequest::SetSecurityProfile { profile } => {
+                settings.apply_profile(profile);
+                file_scanner.set_monitor_signed_apps(settings.monitor_signed_apps);
+                let _ = db.set_settings(*settings);
+                let opts = make_wfp_opts(*settings, auto_blocked_ips);
+                let snap = domain_ip_cache.snapshot_active(now_unix());
+                let status = sync_wfp_status(
+                    wfp,
+                    rules,
+                    quarantine_apps,
+                    session_allow_apps,
+                    &opts,
+                    &snap,
+                );
+                broadcast_settings(event_tx, *settings);
+                send_reply(
+                    incoming.reply_tx,
+                    true,
+                    format!(
+                        "Security profile switched to {} ({status})",
+                        profile.as_str()
+                    ),
+                );
+            }
             ClientRequest::SetManagedMode { enabled } => {
                 if enabled && config.storage_mode != StorageMode::ManagedProgramData {
                     send_reply(
@@ -463,6 +491,7 @@ impl EngineState {
                 }
                 let was_managed = settings.managed_mode;
                 settings.managed_mode = enabled;
+                settings.security_profile = firewall_ipc::SecurityProfile::Custom;
                 let _ = db.set_settings(*settings);
                 if enabled {
                     let _ = db.lock_all_existing_rules_as_admin();

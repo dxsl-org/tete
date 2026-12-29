@@ -197,6 +197,55 @@ impl NetworkProfile {
     }
 }
 
+/// High-level protection preset that bundles Tete's individual firewall, behavior, and
+/// OS-hardening controls into a single clear choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityProfile {
+    Dev,
+    #[default]
+    Home,
+    Enterprise,
+    Custom,
+}
+
+impl SecurityProfile {
+    pub const ALL: &'static [SecurityProfile] = &[
+        SecurityProfile::Dev,
+        SecurityProfile::Home,
+        SecurityProfile::Enterprise,
+        SecurityProfile::Custom,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SecurityProfile::Dev => "dev",
+            SecurityProfile::Home => "home",
+            SecurityProfile::Enterprise => "enterprise",
+            SecurityProfile::Custom => "custom",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dev" => SecurityProfile::Dev,
+            "enterprise" => SecurityProfile::Enterprise,
+            "custom" => SecurityProfile::Custom,
+            _ => SecurityProfile::Home,
+        }
+    }
+}
+
+/// Detected OS edition and which kernel-level execution-hardening backends are supported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OsHardeningCapabilities {
+    pub os_edition: String,
+    pub supports_wx_data_lock: bool,
+    pub supports_applocker: bool,
+    pub supports_wdac: bool,
+    pub supports_fanotify_exec: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExclusionKind {
     AppPath,
@@ -591,6 +640,9 @@ pub enum ClientRequest {
         #[serde(default = "default_true")]
         monitor_signed_apps: bool,
     },
+    SetSecurityProfile {
+        profile: SecurityProfile,
+    },
     SetManagedMode {
         enabled: bool,
     },
@@ -803,6 +855,10 @@ pub enum ServerEvent {
         #[serde(default)]
         network_profile: NetworkProfile,
         #[serde(default)]
+        security_profile: SecurityProfile,
+        #[serde(default)]
+        os_capabilities: OsHardeningCapabilities,
+        #[serde(default)]
         learning_mode_until: Option<i64>,
         #[serde(default)]
         managed_mode: bool,
@@ -861,6 +917,8 @@ pub enum ServerEvent {
         monitor_signed_apps: bool,
         #[serde(default)]
         network_profile: NetworkProfile,
+        #[serde(default)]
+        security_profile: SecurityProfile,
         #[serde(default)]
         learning_mode_until: Option<i64>,
         #[serde(default)]
@@ -1023,6 +1081,9 @@ mod tests {
                 auto_block_threats: true,
                 auto_block_heuristics: false,
                 monitor_signed_apps: true,
+            },
+            ClientRequest::SetSecurityProfile {
+                profile: SecurityProfile::Enterprise,
             },
             ClientRequest::ScanAutoruns,
             ClientRequest::UpdateMalwareFeed {

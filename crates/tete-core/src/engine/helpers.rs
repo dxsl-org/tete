@@ -39,6 +39,7 @@ pub(super) fn broadcast_settings(
         auto_block_heuristics: settings.auto_block_heuristics,
         monitor_signed_apps: settings.monitor_signed_apps,
         network_profile: settings.network_profile,
+        security_profile: settings.security_profile,
         learning_mode_until: settings.learning_mode_until,
         managed_mode: settings.managed_mode,
     });

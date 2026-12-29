@@ -891,3 +891,75 @@ async fn mock_lockdown_cleared_on_startup_and_toggled_via_command() {
     }
     assert!(got_settings);
 }
+
+#[tokio::test]
+async fn mock_security_profile_presets_and_custom_auto_switch() {
+    use firewall_ipc::SecurityProfile;
+
+    let mut h = TestHarness::new("security_profiles", HashMap::new());
+
+    // Dev: minimal blocking, hard IOCs still active.
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::SetSecurityProfile {
+                profile: SecurityProfile::Dev,
+            },
+        )
+        .await;
+    assert_eq!(h.engine.settings.security_profile, SecurityProfile::Dev);
+    assert!(!h.engine.settings.alert_mode);
+    assert!(!h.engine.settings.zero_leak_whitelist);
+    assert!(!h.engine.settings.block_doh_bypass);
+    assert!(h.engine.settings.auto_block_threats);
+    assert!(!h.engine.settings.managed_mode);
+
+    // Home: balanced personal protection.
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::SetSecurityProfile {
+                profile: SecurityProfile::Home,
+            },
+        )
+        .await;
+    assert_eq!(h.engine.settings.security_profile, SecurityProfile::Home);
+    assert!(h.engine.settings.alert_mode);
+    assert!(h.engine.settings.quarantine_unknown);
+    assert!(h.engine.settings.block_doh_bypass);
+    assert!(!h.engine.settings.zero_leak_whitelist);
+    assert!(!h.engine.settings.auto_block_heuristics);
+
+    // Enterprise: maximum protection + managed lock.
+    let syncs_before = h.fw.lock().unwrap().sync_calls;
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::SetSecurityProfile {
+                profile: SecurityProfile::Enterprise,
+            },
+        )
+        .await;
+    assert_eq!(
+        h.engine.settings.security_profile,
+        SecurityProfile::Enterprise
+    );
+    assert!(h.engine.settings.zero_leak_whitelist);
+    assert!(h.engine.settings.auto_block_heuristics);
+    assert!(h.engine.settings.managed_mode);
+    assert!(h.fw.lock().unwrap().sync_calls > syncs_before);
+
+    // Toggling an individual switch automatically transitions profile to Custom.
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::SetAlertMode {
+                enabled: false,
+                quarantine_unknown: false,
+            },
+        )
+        .await;
+    assert_eq!(h.engine.settings.security_profile, SecurityProfile::Custom);
+    let persisted = h.engine.db.get_settings().unwrap();
+    assert_eq!(persisted.security_profile, SecurityProfile::Custom);
+}

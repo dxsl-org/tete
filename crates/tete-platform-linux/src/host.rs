@@ -170,6 +170,43 @@ impl HostPlatform for LinuxHostPlatform {
         }
         trimmed.replace('\\', "/")
     }
+
+    fn os_capabilities(&self) -> firewall_ipc::OsHardeningCapabilities {
+        let edition = {
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::read_to_string("/etc/os-release")
+                    .ok()
+                    .and_then(|s| parse_os_release_pretty_name(&s))
+                    .unwrap_or_else(|| "Linux".into())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "Linux".to_string()
+            }
+        };
+        firewall_ipc::OsHardeningCapabilities {
+            os_edition: edition,
+            supports_wx_data_lock: true,
+            supports_applocker: false,
+            supports_wdac: false,
+            supports_fanotify_exec: true,
+        }
+    }
+}
+
+/// Extract `PRETTY_NAME="..."` from `/etc/os-release`.
+pub fn parse_os_release_pretty_name(content: &str) -> Option<String> {
+    for raw in content.lines() {
+        let line = raw.trim();
+        if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+            let clean = val.trim().trim_matches('"').trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Register Linux-specific UTC offset and trust-verifier hooks inside `tete-core`.
@@ -197,5 +234,19 @@ pub fn build_linux_platform_bundle() -> PlatformBundle {
         telemetry: Box::new(LinuxTelemetrySource::new()),
         trust: Arc::new(LinuxTrustVerifier::new()),
         persistence: Arc::new(LinuxPersistenceScanner::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_os_release_pretty_name() {
+        let raw = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+        assert_eq!(
+            parse_os_release_pretty_name(raw),
+            Some("Ubuntu 24.04.1 LTS".into())
+        );
     }
 }

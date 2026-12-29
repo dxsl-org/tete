@@ -5,8 +5,9 @@ use firewall_ipc::{
     format_rate, AlertPrompt, AppTrafficRow, AppUsageSummary, AutoBlockedIpEntry, AutorunEntry,
     BandwidthRing, BlockedTrafficEvent, ClientRequest, ClientRole, ConnectionSnapshot,
     ExclusionKind, FirewallExclusion, FirewallRule, HistoryWindow, HourlyBucketPoint,
-    NetworkProfile, ProcessRow, RuleAction, RuleDirection, RuleTarget, SecurityFinding,
-    ServerEvent, ServiceMode, StorageMode, SystemResources, TrustLevel,
+    NetworkProfile, OsHardeningCapabilities, ProcessRow, RuleAction, RuleDirection, RuleTarget,
+    SecurityFinding, SecurityProfile, ServerEvent, ServiceMode, StorageMode, SystemResources,
+    TrustLevel,
 };
 use lipos::prelude::*;
 use lipos::signal::SubscriptionHandle;
@@ -198,6 +199,9 @@ pub struct UiState {
     pub monitor_signed_apps: Signal<bool>,
     pub network_profile: Signal<NetworkProfile>,
     pub public_strict_enabled: Signal<bool>,
+    pub security_profile: Signal<SecurityProfile>,
+    pub os_capabilities: Signal<OsHardeningCapabilities>,
+    pub show_custom_shields: Signal<bool>,
     pub learning_mode_until: Signal<Option<i64>>,
     pub learning_mode_active: Computed<bool>,
     pub managed_mode: Signal<bool>,
@@ -408,6 +412,9 @@ impl UiState {
             monitor_signed_apps: Signal::new(true),
             network_profile: Signal::new(NetworkProfile::HomePrivate),
             public_strict_enabled: Signal::new(false),
+            security_profile: Signal::new(SecurityProfile::Home),
+            os_capabilities: Signal::new(OsHardeningCapabilities::default()),
+            show_custom_shields: Signal::new(false),
             learning_mode_until,
             learning_mode_active,
             managed_mode: Signal::new(false),
@@ -686,6 +693,8 @@ impl UiState {
                 auto_block_heuristics,
                 monitor_signed_apps,
                 network_profile,
+                security_profile,
+                os_capabilities,
                 learning_mode_until,
                 managed_mode,
                 client_role,
@@ -717,6 +726,11 @@ impl UiState {
                 self.network_profile.set(network_profile);
                 self.public_strict_enabled
                     .set(network_profile == NetworkProfile::PublicStrict);
+                self.security_profile.set(security_profile);
+                self.os_capabilities.set(os_capabilities);
+                if security_profile == SecurityProfile::Custom {
+                    self.show_custom_shields.set(true);
+                }
                 self.learning_mode_until.set(learning_mode_until);
                 self.managed_mode.set(managed_mode);
                 self.client_role.set(client_role);
@@ -818,6 +832,7 @@ impl UiState {
                 auto_block_heuristics,
                 monitor_signed_apps,
                 network_profile,
+                security_profile,
                 learning_mode_until,
                 managed_mode,
             } => {
@@ -832,6 +847,10 @@ impl UiState {
                 self.network_profile.set(network_profile);
                 self.public_strict_enabled
                     .set(network_profile == NetworkProfile::PublicStrict);
+                self.security_profile.set(security_profile);
+                if security_profile == SecurityProfile::Custom {
+                    self.show_custom_shields.set(true);
+                }
                 self.learning_mode_until.set(learning_mode_until);
                 self.managed_mode.set(managed_mode);
                 let restricted = managed_mode && !self.client_role.get().is_admin();
@@ -1116,7 +1135,17 @@ impl UiState {
         self.rebuilding_conns.set(false);
     }
 
+    pub fn select_security_profile(&self, profile: SecurityProfile) {
+        self.security_profile.set(profile);
+        self.show_custom_shields
+            .set(profile == SecurityProfile::Custom);
+        self.emit(UiAction::SendRequest(ClientRequest::SetSecurityProfile {
+            profile,
+        }));
+    }
+
     pub fn send_protection_settings(&self) {
+        self.security_profile.set(SecurityProfile::Custom);
         self.emit(UiAction::SendRequest(
             ClientRequest::SetProtectionSettings {
                 alert_mode: *self.alert_mode.get(),

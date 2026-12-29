@@ -43,7 +43,7 @@ enum ElevationKind {
 
 enum UiUserEvent {
     WakeLipos,
-    Server(ServerEvent),
+    Server(Box<ServerEvent>),
     Tray(TrayEvent),
     UiAction(UiAction),
     ElevationFinished {
@@ -184,6 +184,7 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                 }
             }
             UiUserEvent::Server(ev) => {
+                let ev = *ev;
                 match &ev {
                     ServerEvent::InitialState {
                         service_mode,
@@ -630,7 +631,7 @@ fn main() {
 
     let proxy_ipc = proxy.clone();
     let req_tx = spawn_backend_bridge(move |ev| {
-        let _ = proxy_ipc.send_event(UiUserEvent::Server(ev));
+        let _ = proxy_ipc.send_event(UiUserEvent::Server(Box::new(ev)));
     });
 
     // Skip creating a duplicate System Tray icon when launched as an elevated `--admin-console`.

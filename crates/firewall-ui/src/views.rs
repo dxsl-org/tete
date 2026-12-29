@@ -302,6 +302,33 @@ fn build_top_bar(state: &UiState) -> impl IntoNode {
     let lang_picker =
         Dropdown::new(state.lang_dropdown.clone(), Lang::dropdown_items()).width(142.0);
 
+    let profile_badge = Decoration::new(
+        Text::new(
+            state
+                .security_profile
+                .zip(&state.lang)
+                .map(|(p, l)| crate::i18n::profile_label(*l, *p).to_string()),
+        )
+        .font_size(11.0)
+        .font_weight(FontWeight::SemiBold)
+        .color(state.security_profile.map(|p| match p {
+            firewall_ipc::SecurityProfile::Dev => palette::CYAN_RX,
+            firewall_ipc::SecurityProfile::Home => palette::EMERALD_TX,
+            firewall_ipc::SecurityProfile::Enterprise => palette::CORAL_BLOCK,
+            firewall_ipc::SecurityProfile::Custom => palette::TEXT_PRIMARY,
+        })),
+    )
+    .padding(5.0)
+    .border_radius(6.0)
+    .border_width(1.0)
+    .border_color(state.security_profile.map(|p| match p {
+        firewall_ipc::SecurityProfile::Dev => palette::CYAN_RX,
+        firewall_ipc::SecurityProfile::Home => palette::EMERALD_TX,
+        firewall_ipc::SecurityProfile::Enterprise => palette::CORAL_BLOCK,
+        firewall_ipc::SecurityProfile::Custom => palette::BORDER_SUBTLE,
+    }))
+    .background(palette::BG_SURFACE);
+
     Decoration::new(
         FlexBox::row()
             .width(Length::Fill)
@@ -326,6 +353,7 @@ fn build_top_bar(state: &UiState) -> impl IntoNode {
                             .color(palette::TEXT_MUTED),
                     )
                     .child(status_pill)
+                    .child(profile_badge)
                     .child(managed_badge)
                     .child(admin_badge)
                     .child(elevate_btn),
@@ -1777,6 +1805,97 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
         move || s.toggle_learning_mode()
     });
 
+    let make_profile_btn = |profile: firewall_ipc::SecurityProfile| {
+        let s_click = state.clone();
+        let label = state
+            .security_profile
+            .zip(&state.lang)
+            .map(move |(cur, l)| {
+                let text = crate::i18n::profile_label(*l, profile);
+                if *cur == profile {
+                    format!("● {text}")
+                } else {
+                    text.to_string()
+                }
+            });
+        Button::new(label)
+            .font_size(12.0)
+            .font_weight(FontWeight::SemiBold)
+            .on_clicked(move || s_click.select_security_profile(profile))
+    };
+
+    let profile_desc_text = state
+        .security_profile
+        .zip(&state.lang)
+        .map(|(p, l)| crate::i18n::profile_desc(*l, *p).to_string());
+
+    let os_edition_text = state.os_capabilities.map(|c| c.os_edition.clone());
+
+    let show_applocker_note = state
+        .security_profile
+        .zip(&state.os_capabilities)
+        .map(|(p, cap)| {
+            *p == firewall_ipc::SecurityProfile::Enterprise
+                && !cap.supports_applocker
+                && !cap.supports_fanotify_exec
+        });
+
+    let toggle_custom_btn = Button::new(state.show_custom_shields.zip(&state.lang).map(
+        |(shown, l)| {
+            let st = tr(*l);
+            if *shown {
+                st.btn_hide_custom_shields.to_string()
+            } else {
+                st.btn_show_custom_shields.to_string()
+            }
+        },
+    ))
+    .font_size(12.0)
+    .on_clicked({
+        let s = state.clone();
+        move || {
+            let cur = *s.show_custom_shields.get();
+            s.show_custom_shields.set(!cur);
+        }
+    });
+
+    let custom_switches_section = When::new(
+        &state.show_custom_shields,
+        FlexBox::column()
+            .width(Length::Fill)
+            .gap(8.0)
+            .child(
+                Text::new(t(state, |s| s.shields_header))
+                    .font_size(11.0)
+                    .font_weight(FontWeight::SemiBold)
+                    .color(palette::TEXT_MUTED),
+            )
+            .child(
+                FlexBox::row()
+                    .width(Length::Fill)
+                    .align_items(AlignItems::Center)
+                    .gap(16.0)
+                    .child(zero_leak_sw)
+                    .child(doh_sw),
+            )
+            .child(
+                FlexBox::row()
+                    .width(Length::Fill)
+                    .align_items(AlignItems::Center)
+                    .gap(16.0)
+                    .child(auto_block_sw)
+                    .child(auto_block_heur_sw),
+            )
+            .child(
+                FlexBox::row()
+                    .width(Length::Fill)
+                    .align_items(AlignItems::Center)
+                    .gap(16.0)
+                    .child(monitor_signed_sw)
+                    .child(managed_sw),
+            ),
+    );
+
     let shields_card = When::new(
         state.is_managed_restricted.map(|r| !*r),
         Decoration::new(
@@ -1784,41 +1903,51 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                 .width(Length::Fill)
                 .gap(8.0)
                 .child(
-                    Text::new(t(state, |s| s.shields_header))
-                        .font_size(12.0)
-                        .font_weight(FontWeight::SemiBold)
-                        .color(palette::CYAN_RX),
+                    FlexBox::row()
+                        .width(Length::Fill)
+                        .align_items(AlignItems::Center)
+                        .justify(Justify::SpaceBetween)
+                        .gap(8.0)
+                        .child(
+                            Text::new(t(state, |s| s.profile_header))
+                                .font_size(12.0)
+                                .font_weight(FontWeight::SemiBold)
+                                .color(palette::CYAN_RX),
+                        )
+                        .child(
+                            Text::new(os_edition_text)
+                                .font_size(11.0)
+                                .color(palette::TEXT_MUTED),
+                        ),
                 )
                 .child(
                     FlexBox::row()
                         .width(Length::Fill)
                         .align_items(AlignItems::Center)
-                        .gap(16.0)
-                        .child(zero_leak_sw)
-                        .child(doh_sw),
+                        .gap(8.0)
+                        .child(make_profile_btn(firewall_ipc::SecurityProfile::Dev))
+                        .child(make_profile_btn(firewall_ipc::SecurityProfile::Home))
+                        .child(make_profile_btn(firewall_ipc::SecurityProfile::Enterprise))
+                        .child(make_profile_btn(firewall_ipc::SecurityProfile::Custom)),
                 )
                 .child(
-                    FlexBox::row()
-                        .width(Length::Fill)
-                        .align_items(AlignItems::Center)
-                        .gap(16.0)
-                        .child(auto_block_sw)
-                        .child(auto_block_heur_sw),
+                    Text::new(profile_desc_text)
+                        .font_size(11.0)
+                        .color(palette::TEXT_SECONDARY),
                 )
-                .child(
-                    FlexBox::row()
-                        .width(Length::Fill)
-                        .align_items(AlignItems::Center)
-                        .gap(16.0)
-                        .child(monitor_signed_sw),
-                )
+                .child(When::new(
+                    show_applocker_note,
+                    Text::new(t(state, |s| s.profile_home_applocker_note))
+                        .font_size(11.0)
+                        .color(palette::AMBER_ALERT),
+                ))
                 .child(
                     FlexBox::row()
                         .width(Length::Fill)
                         .align_items(AlignItems::Center)
                         .justify(Justify::SpaceBetween)
                         .gap(12.0)
-                        .child(managed_sw)
+                        .child(toggle_custom_btn)
                         .child(
                             FlexBox::row()
                                 .hug()
@@ -1826,7 +1955,8 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                                 .child(learning_btn)
                                 .child(install_managed_btn),
                         ),
-                ),
+                )
+                .child(custom_switches_section),
         )
         .padding(10.0)
         .background(palette::BG_SURFACE)

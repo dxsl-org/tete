@@ -231,6 +231,10 @@ impl HostPlatform for WindowsHostPlatform {
         normalize_rule_path(raw)
     }
 
+    fn os_capabilities(&self) -> firewall_ipc::OsHardeningCapabilities {
+        detect_windows_capabilities()
+    }
+
     fn update_malware_feed(
         &self,
         scanner: &FileScanner,
@@ -307,5 +311,120 @@ pub fn windows_platform_bundle(start_etw: bool) -> PlatformBundle {
         telemetry: Box::new(WindowsTelemetry::new(start_etw)),
         trust: Arc::new(WindowsTrustVerifier),
         persistence: Arc::new(WindowsPersistenceScanner),
+    }
+}
+
+/// Classify Windows edition strings (`EditionID`, `ProductName`) into hardening capabilities.
+pub fn classify_windows_edition(
+    edition_id: &str,
+    product_name: &str,
+) -> firewall_ipc::OsHardeningCapabilities {
+    let ed = edition_id.trim().to_ascii_lowercase();
+    let is_home = ed.contains("core") || ed.contains("home");
+    let display = if !product_name.trim().is_empty() {
+        product_name.trim().to_string()
+    } else if !edition_id.trim().is_empty() {
+        format!("Windows {}", edition_id.trim())
+    } else {
+        "Windows".to_string()
+    };
+    firewall_ipc::OsHardeningCapabilities {
+        os_edition: display,
+        supports_wx_data_lock: true,
+        supports_applocker: !is_home,
+        supports_wdac: true,
+        supports_fanotify_exec: false,
+    }
+}
+
+fn read_reg_string(subkey: &str, value_name: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+    };
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut buf_len: u32 = 0;
+        let mut kind = REG_SZ;
+        let _ = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut buf_len),
+        );
+        if buf_len == 0 || buf_len > 4096 {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; buf_len as usize];
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut buf_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok || buf.len() < 2 {
+            return None;
+        }
+        let u16s: Vec<u16> = buf[..buf_len as usize]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&ch| ch != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    }
+}
+
+/// Detect the running Windows edition (`Home` vs `Pro`/`Enterprise`) from the Registry.
+pub fn detect_windows_capabilities() -> firewall_ipc::OsHardeningCapabilities {
+    let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let edition = read_reg_string(key, "EditionID").unwrap_or_default();
+    let product = read_reg_string(key, "ProductName").unwrap_or_default();
+    classify_windows_edition(&edition, &product)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_windows_home_vs_pro_and_enterprise() {
+        let home = classify_windows_edition("Core", "Windows 11 Home");
+        assert!(home.supports_wx_data_lock);
+        assert!(!home.supports_applocker);
+        assert!(home.supports_wdac);
+        assert_eq!(home.os_edition, "Windows 11 Home");
+
+        let pro = classify_windows_edition("Professional", "Windows 11 Pro");
+        assert!(pro.supports_applocker);
+        assert!(pro.supports_wdac);
+
+        let ent = classify_windows_edition("Enterprise", "Windows 11 Enterprise");
+        assert!(ent.supports_applocker);
+        assert!(ent.supports_wdac);
     }
 }
