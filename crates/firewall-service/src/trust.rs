@@ -79,27 +79,7 @@ const LOLBIN_NAMES: &[&str] = &[
 
 const HIGH_RISK_PORTS: &[u16] = &[4444, 1337, 3333, 5555, 6666, 6667, 14444, 45700];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SignatureStatus {
-    Pending,
-    Signed {
-        publisher: String,
-        is_microsoft: bool,
-        thumbprint: Option<String>,
-    },
-    Unsigned,
-    Invalid {
-        code: u32,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RiskAssessment {
-    pub trust_level: TrustLevel,
-    pub publisher: Option<String>,
-    pub risk_score: u8,
-    pub risk_reasons: Vec<String>,
-}
+pub use crate::trust_types::{RiskAssessment, SignatureStatus};
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

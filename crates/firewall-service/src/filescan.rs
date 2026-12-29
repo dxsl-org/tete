@@ -14,18 +14,14 @@
 //! Rules are evaluated by the in-house YARA-lite engine in [`crate::yara`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
-};
 
-use crate::trust::SignatureStatus;
+use crate::trust_types::SignatureStatus;
 use crate::yara::{BorrowedFileSource, RuleHit, RuleSet};
 
 /// Files above this size are only hashed, never rule-scanned.
@@ -206,7 +202,7 @@ pub fn verify_rule_pack_canary(set: &RuleSet) -> Result<(), String> {
                     let mut buf = vec![0u8; CHUNK];
                     let mut off = 0u64;
                     while off < size {
-                        let Ok(n) = file.seek_read(&mut buf, off) else {
+                        let Ok(n) = file_read_at(&file, &mut buf, off) else {
                             break;
                         };
                         if n == 0 {
@@ -526,7 +522,7 @@ fn scan_opened_file(
     let mut buf = vec![0u8; CHUNK];
     let mut off = 0u64;
     while off < size {
-        let n = file.seek_read(&mut buf, off)?;
+        let n = file_read_at(file, &mut buf, off)?;
         if n == 0 {
             break;
         }
@@ -565,21 +561,48 @@ pub fn yara_reason(hit: &RuleHit) -> String {
     }
 }
 
+fn file_read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+}
+
 /// RAII guard putting the current thread into Windows background mode (low CPU + I/O priority).
 struct BackgroundMode(bool);
 
 impl BackgroundMode {
     fn enter() -> Self {
-        // SAFETY: pseudo-handle of the current thread; no pointers involved.
-        let ok =
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok();
-        Self(ok)
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            };
+            // SAFETY: pseudo-handle of the current thread; no pointers involved.
+            let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
+                .is_ok();
+            Self(ok)
+        }
+        #[cfg(not(windows))]
+        {
+            Self(false)
+        }
     }
 }
 
 impl Drop for BackgroundMode {
     fn drop(&mut self) {
+        #[cfg(windows)]
         if self.0 {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
             // SAFETY: as above; only leaves the mode this guard entered.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
         }

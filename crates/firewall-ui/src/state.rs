@@ -1667,7 +1667,7 @@ impl UiState {
         };
         match kind.as_str() {
             "IP / CIDR" => {
-                if !firewall_service::wfp::is_valid_ip_or_cidr(&target_raw) {
+                if !firewall_ipc::is_valid_ip_or_cidr(&target_raw) {
                     let msg = match lang {
                         Lang::En => format!("Invalid IP or CIDR: '{target_raw}'"),
                         Lang::Vi => {

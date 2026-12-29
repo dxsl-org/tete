@@ -334,52 +334,7 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Parse an IPv4 address or CIDR (e.g. `"1.1.1.1"` or `"192.168.1.0/24"`) into
-/// **host byte order** `(addr, mask)` as required by `FWP_V4_ADDR_AND_MASK`.
-pub fn parse_ipv4_cidr(input: &str) -> Option<(u32, u32)> {
-    let trimmed = input.trim();
-    let (ip_part, prefix_len) = match trimmed.split_once('/') {
-        Some((ip, p)) => (ip.trim(), p.trim().parse::<u32>().ok()?),
-        None => (trimmed, 32),
-    };
-    if prefix_len > 32 {
-        return None;
-    }
-    let ip: Ipv4Addr = ip_part.parse().ok()?;
-    let mask = if prefix_len == 0 {
-        0u32
-    } else {
-        !0u32 << (32 - prefix_len)
-    };
-    Some((u32::from(ip) & mask, mask))
-}
-
-/// Parse an IPv6 address or CIDR (e.g. `"2606:4700::1111"` or `"2001:db8::/32"`)
-/// into `([u8; 16], prefix_len)` as required by `FWP_V6_ADDR_AND_MASK`, zeroing any
-/// trailing host bits so BFE never rejects the mask with `FWP_E_INVALID_NET_MASK`.
-pub fn parse_ipv6_cidr(input: &str) -> Option<([u8; 16], u8)> {
-    let trimmed = input.trim();
-    let (ip_part, prefix_len) = match trimmed.split_once('/') {
-        Some((ip, p)) => (ip.trim(), p.trim().parse::<u8>().ok()?),
-        None => (trimmed, 128),
-    };
-    if prefix_len > 128 {
-        return None;
-    }
-    let ip: Ipv6Addr = ip_part.parse().ok()?;
-    let mask = if prefix_len == 0 {
-        0u128
-    } else {
-        !0u128 << (128 - prefix_len)
-    };
-    let masked = (u128::from_be_bytes(ip.octets()) & mask).to_be_bytes();
-    Some((masked, prefix_len))
-}
-
-/// Returns `true` when `input` is a syntactically valid IPv4/IPv6 address or CIDR block.
-pub fn is_valid_ip_or_cidr(input: &str) -> bool {
-    parse_ipv4_cidr(input).is_some() || parse_ipv6_cidr(input).is_some()
-}
+pub use firewall_ipc::{is_valid_ip_or_cidr, parse_ipv4_cidr, parse_ipv6_cidr};
 
 /// Select the ALE IPv4/IPv6 layers for a rule direction.
 pub fn layers_for_direction(direction: RuleDirection) -> Vec<GUID> {

@@ -8,7 +8,6 @@ use firewall_ipc::{
     SecurityFindingKind, StorageMode, TrustLevel,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
 use crate::managed::normalize_rule_path;
 
@@ -1091,18 +1090,26 @@ fn set_known_app_decision_in_conn(
 }
 
 fn local_utc_offset_secs() -> i64 {
-    unsafe {
-        let mut tzi = TIME_ZONE_INFORMATION::default();
-        let mode = GetTimeZoneInformation(&mut tzi);
-        if mode == u32::MAX {
-            return 0;
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        unsafe {
+            let mut tzi = TIME_ZONE_INFORMATION::default();
+            let mode = GetTimeZoneInformation(&mut tzi);
+            if mode == u32::MAX {
+                return 0;
+            }
+            let extra = match mode {
+                2 => tzi.DaylightBias,
+                1 => tzi.StandardBias,
+                _ => 0,
+            };
+            -((tzi.Bias.saturating_add(extra)) as i64) * 60
         }
-        let extra = match mode {
-            2 => tzi.DaylightBias,
-            1 => tzi.StandardBias,
-            _ => 0,
-        };
-        -((tzi.Bias.saturating_add(extra)) as i64) * 60
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 
