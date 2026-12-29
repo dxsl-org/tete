@@ -132,12 +132,24 @@ impl<'a> BorrowedFileSource<'a> {
     }
 }
 
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, off)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, off)
+    }
+}
+
 impl Source for BorrowedFileSource<'_> {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
-        use std::os::windows::fs::FileExt;
         let mut total = 0usize;
         while total < buf.len() {
-            match self.file.seek_read(&mut buf[total..], off + total as u64) {
+            match read_file_at(self.file, &mut buf[total..], off + total as u64) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => total += n,
             }
@@ -152,10 +164,9 @@ impl Source for BorrowedFileSource<'_> {
 
 impl Source for FileSource {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> usize {
-        use std::os::windows::fs::FileExt;
         let mut done = 0;
         while done < buf.len() {
-            match self.file.seek_read(&mut buf[done..], off + done as u64) {
+            match read_file_at(&self.file, &mut buf[done..], off + done as u64) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => done += n,
             }

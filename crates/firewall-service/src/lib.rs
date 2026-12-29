@@ -1,24 +1,20 @@
 pub mod autoruns;
 pub mod banner;
-pub mod behavior;
-pub mod db;
 pub mod engine;
 pub mod etw;
 pub mod feeds;
-pub mod filescan;
 pub mod forensics;
 pub mod intrusion;
 pub mod ipc_server;
-pub mod logging;
 pub mod managed;
 pub mod monitor;
 pub mod net_platform;
-pub mod platform;
 pub mod platform_windows;
 pub mod service_scm;
 pub mod sysres;
-pub mod threat_intel;
 pub mod trust;
-pub mod trust_types;
 pub mod wfp;
-pub mod yara;
+
+pub use tete_core::{
+    behavior, db, filescan, logging, path_util, platform, threat_intel, trust_types, types, yara,
+};

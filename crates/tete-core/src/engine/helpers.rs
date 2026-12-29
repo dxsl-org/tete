@@ -8,9 +8,9 @@ use firewall_ipc::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::db::{FirewallDb, ServiceSettings};
-use crate::managed::normalize_rule_path;
+use crate::path_util::normalize_rule_path;
 use crate::platform::{FirewallBackend, HostPlatform};
-use crate::wfp::WfpProtectionOptions;
+use crate::types::WfpProtectionOptions;
 
 pub(super) fn make_wfp_opts(
     settings: ServiceSettings,

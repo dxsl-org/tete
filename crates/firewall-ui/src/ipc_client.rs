@@ -7,18 +7,18 @@ use firewall_ipc::{
     SecurityFinding, SecurityFindingKind, ServerEvent, ServiceMode, StorageMode, TrustLevel,
     DEFAULT_PIPE_NAME,
 };
-use firewall_service::behavior::TrafficAnomalyAnalyzer;
-use firewall_service::db::{now_unix, FirewallDb, UsageAccumulator};
-use firewall_service::filescan::FileScanner;
-use firewall_service::intrusion::{
-    ArpSpoofDetector, C2EvasionAndMinerAnalyzer, HomographAnalyzer, InboundAttackDetector,
-    ListenerExposureAnalyzer, SignedRmmTunnelDetector,
-};
 use firewall_service::ipc_server::read_bounded_line;
 use firewall_service::managed::{is_current_process_elevated_admin, is_pid_elevated_admin};
 use firewall_service::monitor::NetworkMonitor;
 use firewall_service::sysres::{terminate_process, ProcessMonitor};
-use firewall_service::threat_intel::ThreatIntelStore;
+use tete_core::behavior::TrafficAnomalyAnalyzer;
+use tete_core::db::{now_unix, FirewallDb, UsageAccumulator};
+use tete_core::filescan::FileScanner;
+use tete_core::intrusion::{
+    ArpSpoofDetector, C2EvasionAndMinerAnalyzer, HomographAnalyzer, InboundAttackDetector,
+    ListenerExposureAnalyzer, SignedRmmTunnelDetector,
+};
+use tete_core::threat_intel::ThreatIntelStore;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
@@ -200,6 +200,7 @@ struct FallbackEngine {
 
 impl FallbackEngine {
     fn new() -> Self {
+        firewall_service::platform_windows::register_windows_platform_hooks();
         let (local_db_path, storage_mode) = FirewallDb::default_db_location();
         let db_dir = local_db_path
             .parent()
@@ -452,7 +453,10 @@ pub fn spawn_backend_bridge(
 
                                 // Run unprivileged User-Mode attack-risk & behavioral detectors so Monitor Mode shows live warnings too.
                                 let mut new_findings: Vec<SecurityFinding> = Vec::new();
-                                for (target, detail) in fb.arp.poll_host_arp(now) {
+                                for (target, detail) in fb.arp.poll_with(
+                                    now,
+                                    firewall_service::net_platform::collect_system_arp_and_gateways,
+                                ) {
                                     new_findings.push(SecurityFinding {
                                         id: fb.local_finding_id,
                                         timestamp_unix: now,
@@ -788,7 +792,7 @@ async fn handle_local_fallback_request(
             return;
         }
         ClientRequest::ImportThreatFeed { indicators_text } => {
-            let is_yara = firewall_service::filescan::looks_like_yara(&indicators_text);
+            let is_yara = tete_core::filescan::looks_like_yara(&indicators_text);
             let net_added = if is_yara {
                 0
             } else {
@@ -804,7 +808,7 @@ async fn handle_local_fallback_request(
                 total_indicators: total,
             });
             let (ok, message) =
-                firewall_service::engine::import_feed_message(is_yara, net_added, &file, total);
+                tete_core::engine::import_feed_message(is_yara, net_added, &file, total);
             on_event(ServerEvent::OperationResult { ok, message });
             return;
         }

@@ -35,33 +35,9 @@ const KERNEL_FILE_KEYWORD_CREATE: u64 = 0x80;
 /// Dedicated user-mode real-time ETW trace session name.
 const SESSION_NAME: &str = "TeteNetTrace";
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PidByteCounters {
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct DnsQueryEvent {
-    pub pid: u32,
-    pub domain: String,
-    pub query_type: u16,
-    pub resolved_ips: Vec<IpAddr>,
-}
-
-#[derive(Debug, Clone)]
-pub struct StartedProcessEvent {
-    pub pid: u32,
-    pub parent_pid: u32,
-    pub image_path: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SensitiveFileEvent {
-    pub pid: u32,
-    pub file_path: String,
-    pub category: &'static str,
-}
+pub use tete_core::types::{
+    DnsQueryEvent, PidByteCounters, SensitiveFileEvent, StartedProcessEvent,
+};
 
 #[derive(Default)]
 struct SharedCounters {

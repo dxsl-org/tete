@@ -14,18 +14,18 @@ use firewall_ipc::{
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::db::{now_unix, FirewallDb};
-use crate::etw::{DnsQueryEvent, SensitiveFileEvent, StartedProcessEvent};
 use crate::filescan::FileScanner;
 use crate::intrusion::ArpEntry;
-use crate::ipc_server::IncomingClientCommand;
-use crate::managed::{authorize_client_request, is_protected_critical_binary, normalize_rule_path};
-use crate::monitor::{AppForensicMeta, MonitorTickOutput};
+use crate::path_util::normalize_rule_path;
 use crate::platform::{
     FirewallBackend, HostPlatform, PersistenceScanner, PlatformBundle, TelemetrySource,
     TrustVerifier,
 };
 use crate::trust_types::SignatureStatus;
-use crate::wfp::{WfpDropEvent, WfpProtectionOptions};
+use crate::types::{
+    AppForensicMeta, DnsQueryEvent, IncomingClientCommand, MonitorTickOutput, SensitiveFileEvent,
+    StartedProcessEvent, WfpDropEvent, WfpProtectionOptions,
+};
 
 use super::state::EngineState;
 
@@ -240,12 +240,21 @@ impl HostPlatform for MockHost {
         managed_mode: bool,
         role: ClientRole,
         req: &ClientRequest,
-        rules: &[FirewallRule],
+        _rules: &[FirewallRule],
     ) -> Result<(), String> {
-        authorize_client_request(managed_mode, role, req, rules)
+        if !managed_mode || role.is_admin() {
+            return Ok(());
+        }
+        match req {
+            ClientRequest::SetAppRule {
+                action: RuleAction::Block,
+                ..
+            } => Ok(()),
+            _ => Err("Managed Mode: Administrator privilege required".into()),
+        }
     }
     fn is_protected_binary(&self, app_path: &str) -> bool {
-        is_protected_critical_binary(app_path)
+        app_path.to_lowercase().ends_with(r"\system32\lsass.exe")
     }
     fn normalize_path(&self, raw: &str) -> String {
         normalize_rule_path(raw)

@@ -1832,9 +1832,7 @@ pub fn scan_autoruns_with(scanner: &FileScanner) -> Vec<AutorunEntry> {
 }
 
 /// `true` when `entry` deserves a security finding (High Risk and actually enabled).
-pub fn is_alert_worthy(entry: &AutorunEntry) -> bool {
-    entry.enabled && entry.trust_level == TrustLevel::HighRisk
-}
+pub use tete_core::types::is_alert_worthy;
 
 #[cfg(test)]
 mod tests {

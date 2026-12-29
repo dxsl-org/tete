@@ -897,6 +897,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tete-core",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -916,6 +917,7 @@ dependencies = [
  "lipos-winit",
  "serde",
  "serde_json",
+ "tete-core",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2689,6 +2691,22 @@ dependencies = [
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tete-core"
+version = "0.1.2"
+dependencies = [
+ "aho-corasick",
+ "firewall-ipc",
+ "md-5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

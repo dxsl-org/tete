@@ -619,12 +619,9 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
 }
 
 fn main() {
-    let (ui_data_dir, _) = firewall_service::db::resolve_portable_data_dir("ui_prefs.json");
-    firewall_service::logging::init_file_and_stderr_logging(
-        &ui_data_dir.join("logs"),
-        "tete-ui",
-        "info",
-    );
+    firewall_service::platform_windows::register_windows_platform_hooks();
+    let (ui_data_dir, _) = tete_core::db::resolve_portable_data_dir("ui_prefs.json");
+    tete_core::logging::init_file_and_stderr_logging(&ui_data_dir.join("logs"), "tete-ui", "info");
 
     let mut initial_lang = load_preferred_lang();
     let mut start_minimized = false;

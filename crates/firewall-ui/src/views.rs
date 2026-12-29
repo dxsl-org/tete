@@ -395,7 +395,7 @@ fn build_setup_prompt(state: &UiState) -> impl IntoNode {
                 .align_items(AlignItems::Center)
                 .gap(16.0)
                 .child(
-                    Text::new(firewall_service::banner::LOGO_4E_PLAIN)
+                    Text::new(tete_core::banner::LOGO_4E_PLAIN)
                         .font_family(FontFamily::Named("mono".into()))
                         .font_size(9.5)
                         .color(palette::CYAN_RX),

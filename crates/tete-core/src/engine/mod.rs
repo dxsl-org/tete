@@ -7,19 +7,20 @@ mod vault_guard;
 
 #[cfg(test)]
 mod mock_tests;
-#[cfg(test)]
-mod tests;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use firewall_ipc::{AutorunEntry, StorageMode};
-use tokio::sync::{mpsc, watch};
+use firewall_ipc::{AutorunEntry, ServerEvent, StorageMode};
+use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::sysres::spawn_process_sampler;
+use crate::platform::{FirewallBackend, PlatformBundle};
+use crate::types::{IncomingClientCommand, ProcessSample};
 
-use self::state::{EngineChannels, EngineState};
+use self::state::EngineState;
+
+pub use self::vault_guard::is_authorized_vault_reader;
 
 pub struct ServiceConfig {
     pub pipe_name: String,
@@ -57,23 +58,26 @@ pub fn import_feed_message(
     (added > 0 || file.errors.is_empty(), msg)
 }
 
-pub async fn run_engine(
+/// Run the platform-neutral core firewall engine with injected OS platform backends and IPC channels.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_engine_with_platform(
     config: ServiceConfig,
+    bundle: PlatformBundle,
+    wfp: Option<Box<dyn FirewallBackend>>,
+    mut cmd_rx: mpsc::Receiver<IncomingClientCommand>,
+    event_tx: broadcast::Sender<ServerEvent>,
+    mut process_rx: mpsc::UnboundedReceiver<ProcessSample>,
+    pipe_task: tokio::task::JoinHandle<()>,
     mut shutdown_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
-    let EngineChannels {
-        mut state,
-        mut cmd_rx,
-        pipe_task,
-    } = EngineState::init(config, &shutdown_rx).await?;
+    let mut state = EngineState::init_with_platform(config, bundle, wfp, event_tx).await?;
 
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(250));
     let mut flush_tick = tokio::time::interval(Duration::from_secs(5));
     let mut dns_refresh_tick = tokio::time::interval(Duration::from_secs(60));
     let mut housekeeping_tick = tokio::time::interval(Duration::from_secs(60));
     let mut watchdog_tick = tokio::time::interval(Duration::from_secs(3));
-    let mut process_rx = spawn_process_sampler(Duration::from_secs(2), state.file_scanner.clone());
     // Background persistence sweep: first run after 60 s, then every 30 min.
     let mut autoruns_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(60),
@@ -134,6 +138,6 @@ pub async fn run_engine(
 
     state.teardown();
     let _ = pipe_task.await;
-    tracing::info!("Tete Service exited with clean WFP teardown");
+    tracing::info!("Tete core engine exited with clean teardown");
     Ok(())
 }

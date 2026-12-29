@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,16 +62,7 @@ fn tcp_state_label(state: u32) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RawSocket {
-    pub protocol: Protocol,
-    pub local_addr: IpAddr,
-    pub local_port: u16,
-    pub remote_addr: IpAddr,
-    pub remote_port: u16,
-    pub state: &'static str,
-    pub pid: u32,
-}
+pub use tete_core::types::{resolve_domain_ips, AppForensicMeta, MonitorTickOutput, RawSocket};
 
 #[derive(Debug, Clone)]
 struct CachedProcess {
@@ -234,51 +225,6 @@ fn resolve_ip_hostname(ip: IpAddr) -> Option<String> {
         }
     }
     None
-}
-
-/// Output of one monitor polling cycle.
-#[derive(Debug, Clone)]
-pub struct MonitorTickOutput {
-    pub total_rx_bps: u64,
-    pub total_tx_bps: u64,
-    pub active_apps: Vec<AppTrafficRow>,
-    pub connections: Vec<ConnectionSnapshot>,
-    /// Raw TCP/UDP socket table for inbound scan & wildcard listener analysis.
-    pub raw_sockets: Vec<RawSocket>,
-    /// Per-app `(app_path, app_name, rx_delta_bytes, tx_delta_bytes, conn_count)` for SQLite ledger.
-    pub app_byte_deltas: Vec<(String, String, u64, u64, u64)>,
-    /// Per-app full forensic metadata.
-    pub app_forensics: Vec<AppForensicMeta>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AppForensicMeta {
-    pub app_path: String,
-    pub app_name: String,
-    pub primary_pid: u32,
-    pub trust_level: TrustLevel,
-    pub sha256: Option<String>,
-    pub signature: SignatureStatus,
-    pub parent_name: Option<String>,
-    pub dll_sideload: Option<String>,
-    pub unbacked_rwx: Option<String>,
-    pub suspicious_lineage: Option<String>,
-    pub suspicious_cmdline: Option<String>,
-    pub cpu_percent: f32,
-    pub high_cpu_streak: u8,
-    pub remote_endpoints: Vec<(IpAddr, u16)>,
-    pub unattributed_public_tcp: Vec<(IpAddr, u16)>,
-    pub resolved_hostnames: Vec<String>,
-    pub syn_sent_count: u32,
-    pub rx_delta: u64,
-    pub tx_delta: u64,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
-    /// All active PIDs belonging to this executable during the tick.
-    pub all_pids: Vec<u32>,
-    /// True when the executable's underlying Authenticode/Catalog signature is valid (preserved
-    /// even if heuristic findings elevate `trust_level` to `HighRisk`).
-    pub signature_is_signed: bool,
 }
 
 /// Cross-privilege Windows network monitor combining IP Helper API (`GetExtendedTcpTable`,
@@ -1117,20 +1063,6 @@ fn collect_udp6(out: &mut Vec<RawSocket>) {
                 return;
             }
         }
-    }
-}
-
-/// Resolve a domain name to local IPv4/IPv6 addresses using the OS resolver with a 3s timeout.
-pub async fn resolve_domain_ips(domain: &str) -> Vec<IpAddr> {
-    let target = format!("{}:443", domain.trim().trim_start_matches("*."));
-    match tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(target)).await {
-        Ok(Ok(addrs)) => {
-            let mut uniq: Vec<IpAddr> = addrs.map(|sa: SocketAddr| sa.ip()).collect();
-            uniq.sort();
-            uniq.dedup();
-            uniq
-        }
-        _ => Vec::new(),
     }
 }
 

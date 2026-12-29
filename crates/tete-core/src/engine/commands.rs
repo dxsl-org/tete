@@ -9,9 +9,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::db::{now_unix, ServiceSettings};
 use crate::filescan::looks_like_yara;
-use crate::ipc_server::IncomingClientCommand;
-use crate::managed::normalize_rule_path;
-use crate::monitor::resolve_domain_ips;
+use crate::path_util::normalize_rule_path;
+use crate::types::{resolve_domain_ips, IncomingClientCommand};
 
 use super::domain_cache::enabled_domain_set;
 use super::helpers::{
@@ -766,12 +765,11 @@ impl EngineState {
                 let net_count = threat_intel.total_count();
                 let reply = incoming.reply_tx;
                 let events = event_tx.clone();
+                let host = Arc::clone(host);
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking({
                         let scanner = scanner.clone();
-                        move || {
-                            crate::feeds::update_malwarebazaar(&scanner, &dir, auth_key.as_deref())
-                        }
+                        move || host.update_malware_feed(&scanner, &dir, auth_key.as_deref())
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("Feed worker failed: {e}")));
@@ -790,10 +788,11 @@ impl EngineState {
                 let net_count = threat_intel.total_count();
                 let reply = incoming.reply_tx;
                 let events = event_tx.clone();
+                let host = Arc::clone(host);
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking({
                         let scanner = scanner.clone();
-                        move || crate::feeds::update_rule_pack(&scanner, &dir)
+                        move || host.update_rule_pack(&scanner, &dir)
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("Rule pack worker failed: {e}")));
@@ -824,13 +823,12 @@ impl EngineState {
             }
             ClientRequest::CheckForUpdates => {
                 let reply = incoming.reply_tx;
+                let host = Arc::clone(host);
                 tokio::spawn(async move {
                     let cur = env!("CARGO_PKG_VERSION");
-                    let res = tokio::task::spawn_blocking(move || {
-                        crate::feeds::check_latest_release(cur)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Update check worker failed: {e}")));
+                    let res = tokio::task::spawn_blocking(move || host.check_latest_release(cur))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Update check worker failed: {e}")));
                     match res {
                         Ok(Some((tag, url))) => send_reply(
                             reply,

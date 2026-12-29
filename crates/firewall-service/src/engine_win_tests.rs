@@ -3,7 +3,9 @@ use crate::db::{FirewallDb, ServiceSettings};
 use crate::trust::SignatureStatus;
 use firewall_ipc::{
     decode_frame, encode_frame, ClientRequest, RuleAction, RuleDirection, RuleTarget, ServerEvent,
+    StorageMode,
 };
+use tete_core::engine::is_authorized_vault_reader;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -280,7 +282,7 @@ fn hardened_vault_guard_verifies_path_and_publisher() {
     };
 
     // Fake unsigned svchost.exe in Temp reading Chrome vault -> REJECTED
-    assert!(!vault_guard::is_authorized_vault_reader(
+    assert!(!is_authorized_vault_reader(
         r"C:\Users\bob\AppData\Local\Temp\svchost.exe",
         "svchost.exe",
         &SignatureStatus::Unsigned,
@@ -288,7 +290,7 @@ fn hardened_vault_guard_verifies_path_and_publisher() {
         chrome_vault,
     ));
     // Real Microsoft-signed System32 svchost.exe -> ALLOWED
-    assert!(vault_guard::is_authorized_vault_reader(
+    assert!(is_authorized_vault_reader(
         r"C:\Windows\System32\svchost.exe",
         "svchost.exe",
         &ms_sig,
@@ -296,14 +298,14 @@ fn hardened_vault_guard_verifies_path_and_publisher() {
         chrome_vault,
     ));
     // Third-party signed updater reading Chrome vault or Discord tokens -> REJECTED
-    assert!(!vault_guard::is_authorized_vault_reader(
+    assert!(!is_authorized_vault_reader(
         r"C:\Program Files\Acme\AcmeUpdater.exe",
         "acmeupdater.exe",
         &acme_sig,
         "Browser Credentials/Cookies",
         chrome_vault,
     ));
-    assert!(!vault_guard::is_authorized_vault_reader(
+    assert!(!is_authorized_vault_reader(
         r"C:\Program Files\Acme\AcmeUpdater.exe",
         "acmeupdater.exe",
         &acme_sig,
@@ -311,7 +313,7 @@ fn hardened_vault_guard_verifies_path_and_publisher() {
         discord_vault,
     ));
     // Legitimate Google-signed Chrome reading Chrome vault -> ALLOWED
-    assert!(vault_guard::is_authorized_vault_reader(
+    assert!(is_authorized_vault_reader(
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         "chrome.exe",
         &google_sig,
@@ -319,7 +321,7 @@ fn hardened_vault_guard_verifies_path_and_publisher() {
         chrome_vault,
     ));
     // Chrome reading SSH private key -> REJECTED
-    assert!(!vault_guard::is_authorized_vault_reader(
+    assert!(!is_authorized_vault_reader(
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         "chrome.exe",
         &google_sig,

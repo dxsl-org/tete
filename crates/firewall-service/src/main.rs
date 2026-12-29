@@ -34,6 +34,7 @@ fn print_help() {
 }
 
 fn main() {
+    firewall_service::platform_windows::register_windows_platform_hooks();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
     let mut db_path: Option<PathBuf> = None;

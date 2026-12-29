@@ -643,27 +643,7 @@ fn logical_cpu_count() -> u32 {
 // Process monitor
 // ---------------------------------------------------------------------------------------
 
-/// Security alert raised by the process monitor (converted to `SecurityFinding` by callers).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessAlert {
-    pub kind: SecurityFindingKind,
-    pub severity: TrustLevel,
-    pub pid: u32,
-    pub app_path: String,
-    pub app_name: String,
-    pub target: String,
-    pub detail: String,
-}
-
-/// One process-monitor sample.
-#[derive(Debug, Clone)]
-pub struct ProcessSample {
-    pub system: SystemResources,
-    /// Sorted by CPU share, then private memory (descending).
-    pub processes: Vec<ProcessRow>,
-    /// Newly raised alerts (each process instance / hog kind is reported once).
-    pub alerts: Vec<ProcessAlert>,
-}
+pub use tete_core::types::{ProcessAlert, ProcessSample};
 
 struct PrevCounters {
     cpu_100ns: u64,

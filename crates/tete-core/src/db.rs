@@ -9,7 +9,16 @@ use firewall_ipc::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::managed::normalize_rule_path;
+use std::sync::OnceLock;
+
+use crate::path_util::normalize_rule_path;
+
+static UTC_OFFSET_PROVIDER: OnceLock<fn() -> i64> = OnceLock::new();
+
+/// Register a platform-specific local UTC offset provider (seconds east of UTC).
+pub fn register_utc_offset_provider(provider: fn() -> i64) {
+    let _ = UTC_OFFSET_PROVIDER.set(provider);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceSettings {
@@ -1090,27 +1099,7 @@ fn set_known_app_decision_in_conn(
 }
 
 fn local_utc_offset_secs() -> i64 {
-    #[cfg(windows)]
-    {
-        use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-        unsafe {
-            let mut tzi = TIME_ZONE_INFORMATION::default();
-            let mode = GetTimeZoneInformation(&mut tzi);
-            if mode == u32::MAX {
-                return 0;
-            }
-            let extra = match mode {
-                2 => tzi.DaylightBias,
-                1 => tzi.StandardBias,
-                _ => 0,
-            };
-            -((tzi.Bias.saturating_add(extra)) as i64) * 60
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        0
-    }
+    UTC_OFFSET_PROVIDER.get().map_or(0, |f| f())
 }
 
 fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<FirewallRule> {

@@ -8,9 +8,9 @@ use firewall_ipc::{
 
 use crate::db::{now_unix, KnownAppState};
 use crate::filescan::is_standard_program_dir;
-use crate::forensics::{check_binary_mutation, detect_suspicious_lineage, MutationCheck};
-use crate::managed::normalize_rule_path;
+use crate::path_util::normalize_rule_path;
 use crate::trust_types::SignatureStatus;
+use crate::types::{check_binary_mutation, detect_suspicious_lineage, MutationCheck};
 
 use super::helpers::{
     broadcast_active_blocks, build_app_rule_map, is_excluded, make_wfp_opts, record_finding,

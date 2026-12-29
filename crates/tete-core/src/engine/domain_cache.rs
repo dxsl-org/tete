@@ -5,7 +5,7 @@ use std::sync::Arc;
 use firewall_ipc::RuleTarget;
 use tokio::sync::Semaphore;
 
-use crate::monitor::resolve_domain_ips;
+use crate::types::resolve_domain_ips;
 
 const DOMAIN_IP_TTL_SECS: i64 = 1800;
 

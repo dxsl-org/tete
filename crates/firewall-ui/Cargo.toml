@@ -13,6 +13,7 @@ winresource.workspace = true
 
 [dependencies]
 firewall-ipc.workspace = true
+tete-core.workspace = true
 firewall-service.workspace = true
 lipos.workspace = true
 lipos-winit.workspace = true

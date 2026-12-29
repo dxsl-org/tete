@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -100,7 +100,7 @@ fn hex_prefix(d: &[u8; 32]) -> String {
 
 /// Seed hash pack embedded at build time: `sha256;tag` lines XOR-masked with [`SEED_MASK`]
 /// so tool names never appear as plain strings in Tete's binary (AV false positives).
-const SEED_HASHES_MASKED: &[u8] = include_bytes!("../data/seed_hashes.bin");
+const SEED_HASHES_MASKED: &[u8] = include_bytes!("../../firewall-service/data/seed_hashes.bin");
 const SEED_MASK: u8 = 0xA5;
 
 /// File name of the YARA-lite rule pack (signature-base subset filtered for false positives by
@@ -147,13 +147,16 @@ pub fn rule_pack_path() -> Option<PathBuf> {
 fn find_rule_pack(data_dir: Option<&Path>) -> Option<PathBuf> {
     let downloaded = data_dir.map(downloaded_rule_pack_path);
     #[cfg(any(test, debug_assertions))]
-    let dev = Some(
+    let dev = [
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../firewall-service/data")
+            .join("yara_pack.bin"),
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("data")
             .join("yara_pack.bin"),
-    );
+    ];
     #[cfg(not(any(test, debug_assertions)))]
-    let dev: Option<PathBuf> = None;
+    let dev: [PathBuf; 0] = [];
 
     downloaded.into_iter().chain(dev).find(|p| p.is_file())
 }
@@ -575,38 +578,35 @@ fn file_read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::R
     }
 }
 
-/// RAII guard putting the current thread into Windows background mode (low CPU + I/O priority).
-struct BackgroundMode(bool);
+/// Background-priority thread hook registered by the OS backend (e.g. Windows
+/// `THREAD_MODE_BACKGROUND_BEGIN/END`). Returns a guard dropped when the worker exits.
+pub type BackgroundGuardFactory = fn() -> Option<Box<dyn Send>>;
 
-impl BackgroundMode {
-    fn enter() -> Self {
-        #[cfg(windows)]
-        {
-            use windows::Win32::System::Threading::{
-                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-            };
-            // SAFETY: pseudo-handle of the current thread; no pointers involved.
-            let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
-                .is_ok();
-            Self(ok)
-        }
-        #[cfg(not(windows))]
-        {
-            Self(false)
-        }
+static BACKGROUND_GUARD_FACTORY: OnceLock<BackgroundGuardFactory> = OnceLock::new();
+static DEFAULT_TRUST_VERIFIER: OnceLock<Arc<dyn TrustVerifier>> = OnceLock::new();
+
+pub fn register_background_guard_factory(factory: BackgroundGuardFactory) {
+    let _ = BACKGROUND_GUARD_FACTORY.set(factory);
+}
+
+pub fn register_default_trust_verifier(verifier: Arc<dyn TrustVerifier>) {
+    let _ = DEFAULT_TRUST_VERIFIER.set(verifier);
+}
+
+struct UnsignedTrustVerifier;
+
+impl TrustVerifier for UnsignedTrustVerifier {
+    fn verify_signature(&self, _path: &Path) -> SignatureStatus {
+        SignatureStatus::Unsigned
     }
 }
 
-impl Drop for BackgroundMode {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if self.0 {
-            use windows::Win32::System::Threading::{
-                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
-            };
-            // SAFETY: as above; only leaves the mode this guard entered.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
-        }
+/// RAII guard putting the current thread into OS background mode when a hook is registered.
+struct BackgroundMode(#[allow(dead_code)] Option<Box<dyn Send>>);
+
+impl BackgroundMode {
+    fn enter() -> Self {
+        Self(BACKGROUND_GUARD_FACTORY.get().and_then(|f| f()))
     }
 }
 
@@ -715,11 +715,11 @@ impl FileScanner {
     }
 
     pub fn with_database(db: IocDatabase, feed_dir: Option<PathBuf>) -> Self {
-        Self::with_database_and_verifier(
-            db,
-            feed_dir,
-            Arc::new(crate::platform_windows::WindowsTrustVerifier),
-        )
+        let verifier = DEFAULT_TRUST_VERIFIER
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(UnsignedTrustVerifier));
+        Self::with_database_and_verifier(db, feed_dir, verifier)
     }
 
     pub fn with_database_and_verifier(

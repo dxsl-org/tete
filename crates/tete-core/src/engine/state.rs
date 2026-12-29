@@ -9,9 +9,8 @@ use firewall_ipc::{
     AlertPrompt, AutorunEntry, BlockedTrafficEvent, FirewallExclusion, FirewallRule,
     SecurityFinding, SecurityFindingKind, ServerEvent, ServiceMode, TrustLevel,
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 
-use crate::autoruns::is_alert_worthy;
 use crate::behavior::{BeaconAnalyzer, DnsBehaviorAnalyzer, TrafficAnomalyAnalyzer};
 use crate::db::{now_unix, FirewallDb, ServiceSettings, UsageAccumulator};
 use crate::filescan::{is_ioc_reason, FileScanner};
@@ -19,18 +18,14 @@ use crate::intrusion::{
     ArpSpoofDetector, C2EvasionAndMinerAnalyzer, HomographAnalyzer, InboundAttackDetector,
     ListenerExposureAnalyzer, SignedRmmTunnelDetector,
 };
-use crate::ipc_server::{run_pipe_server, IncomingClientCommand};
-use crate::managed::normalize_rule_path;
+use crate::path_util::normalize_rule_path;
 use crate::platform::{
     FirewallBackend, HostPlatform, PersistenceScanner, PlatformBundle, TelemetrySource,
     TrustVerifier,
 };
-use crate::platform_windows::{
-    WindowsHostPlatform, WindowsPersistenceScanner, WindowsTelemetry, WindowsTrustVerifier,
-};
-use crate::sysres::ProcessSample;
 use crate::threat_intel::ThreatIntelStore;
 use crate::trust_types::SignatureStatus;
+use crate::types::{is_alert_worthy, ProcessSample};
 
 use super::domain_cache::{enabled_domain_set, resolve_domains_concurrently, DomainIpCache};
 use super::helpers::{
@@ -88,51 +83,13 @@ pub(super) struct EngineState {
     pub(super) launch_ioc_paths: HashSet<String>,
 }
 
-pub(super) struct EngineChannels {
-    pub(super) state: EngineState,
-    pub(super) cmd_rx: mpsc::Receiver<IncomingClientCommand>,
-    pub(super) pipe_task: tokio::task::JoinHandle<()>,
-}
-
 impl EngineState {
-    pub(super) async fn init(
-        config: ServiceConfig,
-        shutdown_rx: &watch::Receiver<bool>,
-    ) -> Result<EngineChannels, String> {
-        let host: Arc<dyn HostPlatform> = Arc::new(WindowsHostPlatform);
-        host.harden_process();
-        let db = FirewallDb::open(&config.db_path)
-            .map_err(|e| format!("Failed to open SQLite DB at {:?}: {e}", config.db_path))?;
-        let settings: ServiceSettings = db.get_settings().unwrap_or_default();
-        let wfp = match host.open_firewall(settings.managed_mode) {
-            Ok(engine) => {
-                tracing::info!(
-                    persistent = settings.managed_mode,
-                    "WFP Session + NetEvent subscriber opened cleanly"
-                );
-                Some(engine)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "WFP unavailable (running in unprivileged monitor mode)");
-                None
-            }
-        };
-        let bundle = PlatformBundle {
-            host,
-            telemetry: Box::new(WindowsTelemetry::new(wfp.is_some())),
-            trust: Arc::new(WindowsTrustVerifier),
-            persistence: Arc::new(WindowsPersistenceScanner),
-        };
-        drop(db);
-        Self::init_with_platform(config, bundle, wfp, shutdown_rx).await
-    }
-
     pub(super) async fn init_with_platform(
         config: ServiceConfig,
         bundle: PlatformBundle,
         mut wfp: Option<Box<dyn FirewallBackend>>,
-        shutdown_rx: &watch::Receiver<bool>,
-    ) -> Result<EngineChannels, String> {
+        event_tx: broadcast::Sender<ServerEvent>,
+    ) -> Result<Self, String> {
         let PlatformBundle {
             host,
             telemetry,
@@ -211,18 +168,6 @@ impl EngineState {
             }
         }
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<IncomingClientCommand>(256);
-        let (event_tx, _) = broadcast::channel::<ServerEvent>(512);
-
-        let pipe_shutdown = shutdown_rx.clone();
-        let pipe_event_tx = event_tx.clone();
-        let pipe_name = config.pipe_name.clone();
-        let pipe_task = tokio::spawn(async move {
-            if let Err(e) = run_pipe_server(pipe_name, cmd_tx, pipe_event_tx, pipe_shutdown).await {
-                tracing::error!(error = %e, "IPC pipe server exited with error");
-            }
-        });
-
         let mut config = config;
         if let Some(on_ready) = config.on_ready.take() {
             on_ready();
@@ -283,11 +228,7 @@ impl EngineState {
             launch_ioc_paths: HashSet::new(),
         };
 
-        Ok(EngineChannels {
-            state,
-            cmd_rx,
-            pipe_task,
-        })
+        Ok(state)
     }
 
     pub(super) fn handle_flush_tick(&mut self) {

@@ -158,12 +158,7 @@ fn create_hardened_pipe_instance(
     }
 }
 
-/// Request envelope sent from an IPC client task to the central engine.
-pub struct IncomingClientCommand {
-    pub request: ClientRequest,
-    pub client_role: ClientRole,
-    pub reply_tx: Option<mpsc::Sender<ServerEvent>>,
-}
+pub use tete_core::types::IncomingClientCommand;
 
 struct RevertGuard;
 impl Drop for RevertGuard {

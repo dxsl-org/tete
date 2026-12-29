@@ -20,52 +20,7 @@ use windows::Win32::System::Threading::{
     PROCESS_VM_READ,
 };
 
-use crate::db::KnownAppIdentity;
 use crate::trust::{file_stamp, verify_file_signature, SignatureStatus};
-
-const OFFICE_OR_READER_PARENTS: &[&str] = &[
-    "winword.exe",
-    "excel.exe",
-    "powerpnt.exe",
-    "outlook.exe",
-    "acrord32.exe",
-    "acrobat.exe",
-    "foxitreader.exe",
-    "onenote.exe",
-    "mspub.exe",
-];
-
-const SHELL_OR_LOLBIN_CHILDREN: &[&str] = &[
-    "powershell.exe",
-    "pwsh.exe",
-    "cmd.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "mshta.exe",
-    "rundll32.exe",
-    "regsvr32.exe",
-    "certutil.exe",
-    "bitsadmin.exe",
-];
-
-const SERVICE_PARENTS: &[&str] = &["wmiprvse.exe", "services.exe", "svchost.exe", "taskeng.exe"];
-
-const BROWSER_OR_EXPLORER_PARENTS: &[&str] = &[
-    "chrome.exe",
-    "msedge.exe",
-    "firefox.exe",
-    "brave.exe",
-    "explorer.exe",
-];
-
-const CLICKFIX_LOLBIN_CHILDREN: &[&str] = &[
-    "mshta.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "regsvr32.exe",
-    "certutil.exe",
-    "bitsadmin.exe",
-];
 
 const KNOWN_JIT_HOSTS: &[&str] = &[
     "chrome.exe",
@@ -131,20 +86,7 @@ fn is_writable_windows_subdir(lower: &str) -> bool {
         || lower.contains(r"\syswow64\tasks\")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MutationCheck {
-    Unchanged,
-    TrustedVendorUpdate,
-    /// Unsigned allowed binary changed on disk (e.g. local dev rebuild); warn without auto-ban.
-    UnsignedModified {
-        old_hash: String,
-        new_hash: String,
-    },
-    Tampered {
-        old_hash: String,
-        new_hash: String,
-    },
-}
+pub use tete_core::types::{check_binary_mutation, detect_suspicious_lineage, MutationCheck};
 
 /// Stream-hash an executable file on disk with SHA-256 (64 KB chunks).
 pub fn compute_file_sha256(path: &Path) -> Option<String> {
@@ -160,82 +102,6 @@ pub fn compute_file_sha256(path: &Path) -> Option<String> {
     }
     let digest = hasher.finalize();
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn parse_composite_thumbprint(tp: &str) -> (&str, Option<&str>) {
-    let (leaf, rest) = tp.split_once('|').unwrap_or((tp, ""));
-    let publisher = rest.split('|').find_map(|part| {
-        part.strip_prefix("pub:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
-    (leaf, publisher)
-}
-
-/// Binary Mutation Guard: detect when a previously Allowed executable changes its SHA-256 hash.
-/// - Unsigned -> Unsigned: returns `UnsignedModified` (warn only, never auto-ban dev rebuilds).
-/// - Signed -> Signed: allows `TrustedVendorUpdate` ONLY when leaf thumbprint matches OR
-///   normalized publisher identity matches (`<leaf>|pub:<publisher>|root:<root>`). Bare Root CA
-///   equality is explicitly rejected to stop cross-publisher stolen-cert bypasses.
-pub fn check_binary_mutation(
-    prev: &KnownAppIdentity,
-    current_sha256: &str,
-    current_sig: &SignatureStatus,
-) -> MutationCheck {
-    if prev.decision != "allow" {
-        return MutationCheck::Unchanged;
-    }
-    let Some(ref old_hash) = prev.sha256 else {
-        return MutationCheck::Unchanged;
-    };
-    if old_hash.eq_ignore_ascii_case(current_sha256) {
-        return MutationCheck::Unchanged;
-    }
-    // Wait until signature verification finishes before accusing an app of tampering.
-    if matches!(current_sig, SignatureStatus::Pending) {
-        return MutationCheck::Unchanged;
-    }
-
-    // Unsigned allowed binary modified on disk (e.g., local compiler rebuild) -> soft warning only.
-    if prev.signer_thumbprint.is_none() && !matches!(current_sig, SignatureStatus::Signed { .. }) {
-        return MutationCheck::UnsignedModified {
-            old_hash: old_hash.clone(),
-            new_hash: current_sha256.to_string(),
-        };
-    }
-
-    if let (
-        Some(prev_tp),
-        SignatureStatus::Signed {
-            publisher: curr_pub_raw,
-            thumbprint: Some(curr_tp),
-            ..
-        },
-    ) = (prev.signer_thumbprint.as_deref(), current_sig)
-    {
-        if prev_tp.eq_ignore_ascii_case(curr_tp) {
-            return MutationCheck::TrustedVendorUpdate;
-        }
-        let (prev_leaf, prev_pub) = parse_composite_thumbprint(prev_tp);
-        let (curr_leaf, curr_pub) = parse_composite_thumbprint(curr_tp);
-        if prev_leaf.eq_ignore_ascii_case(curr_leaf) {
-            return MutationCheck::TrustedVendorUpdate;
-        }
-        let curr_pub_eff = curr_pub.or_else(|| {
-            let p = curr_pub_raw.trim();
-            (!p.is_empty()).then_some(p)
-        });
-        if let (Some(pp), Some(cp)) = (prev_pub, curr_pub_eff) {
-            if pp.eq_ignore_ascii_case(cp) {
-                return MutationCheck::TrustedVendorUpdate;
-            }
-        }
-    }
-
-    MutationCheck::Tampered {
-        old_hash: old_hash.clone(),
-        new_hash: current_sha256.to_string(),
-    }
 }
 
 /// Snapshot of Windows parent-child process relationships via `CreateToolhelp32Snapshot`.
@@ -300,66 +166,6 @@ impl Default for ProcessLineageTable {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Flag suspicious parent-child process lineage chains associated with phishing macros,
-/// living-off-the-land execution, and service abuse.
-pub fn detect_suspicious_lineage(
-    app_name: &str,
-    app_path: &str,
-    parent_name: Option<&str>,
-    has_external_net: bool,
-) -> Option<String> {
-    let parent = parent_name?.to_lowercase();
-    let child = app_name.to_lowercase();
-    let path_lower = app_path.to_lowercase();
-
-    if OFFICE_OR_READER_PARENTS.iter().any(|&p| p == parent) {
-        if SHELL_OR_LOLBIN_CHILDREN.iter().any(|&c| c == child) {
-            return Some(format!(
-                "Document/Office app ({parent}) spawned script/shell ({child})"
-            ));
-        }
-        if BROWSER_OR_EXPLORER_PARENTS.iter().any(|&p| p == parent)
-            && CLICKFIX_LOLBIN_CHILDREN.iter().any(|&c| c == child)
-        {
-            return Some(format!(
-                "Suspicious ClickFix/LNK execution: {parent} spawned LOLBin ({child})"
-            ));
-        }
-
-        if has_external_net
-            && !matches!(
-                child.as_str(),
-                "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "teams.exe"
-            )
-        {
-            return Some(format!(
-                "Document/Office app ({parent}) spawned unexpected network child ({child})"
-            ));
-        }
-    }
-
-    if BROWSER_OR_EXPLORER_PARENTS.iter().any(|&p| p == parent)
-        && CLICKFIX_LOLBIN_CHILDREN.iter().any(|&c| c == child)
-    {
-        return Some(format!(
-            "Suspicious ClickFix/LNK execution: {parent} spawned LOLBin ({child})"
-        ));
-    }
-
-    if has_external_net
-        && SERVICE_PARENTS.iter().any(|&p| p == parent)
-        && (path_lower.contains(r"\users\")
-            || path_lower.contains(r"\temp\")
-            || path_lower.contains(r"\public\"))
-    {
-        return Some(format!(
-            "System service ({parent}) spawned user-writable network binary ({child})"
-        ));
-    }
-
-    None
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1019,6 +825,7 @@ fn query_process_times_100ns(pid: u32) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::KnownAppIdentity;
 
     #[test]
     fn sha256_and_binary_mutation_guard() {

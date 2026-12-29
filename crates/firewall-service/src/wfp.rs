@@ -95,29 +95,10 @@ pub const PUBLIC_DOH_RESOLVER_IPS: &[&str] = &[
     "2a10:50c0::ad2:ff",
 ];
 
-#[derive(Debug, Clone, Default)]
-pub struct WfpProtectionOptions {
-    pub lockdown: bool,
-    pub zero_leak_whitelist: bool,
-    pub block_doh_bypass: bool,
-    pub public_strict: bool,
-    pub auto_blocked_ips: Vec<IpAddr>,
-}
+pub use tete_core::types::{WfpDropEvent, WfpProtectionOptions};
 
 #[derive(Debug, Clone)]
 pub struct BlockFilterMeta {
-    pub rule_id: Option<i64>,
-    pub reason: String,
-    pub is_zero_leak: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct WfpDropEvent {
-    pub app_path: String,
-    pub app_name: String,
-    pub protocol: Protocol,
-    pub remote_addr: IpAddr,
-    pub remote_port: u16,
     pub rule_id: Option<i64>,
     pub reason: String,
     pub is_zero_leak: bool,

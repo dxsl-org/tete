@@ -92,7 +92,7 @@ struct UiPrefs {
 fn prefs_path() -> &'static PathBuf {
     static PREFS_PATH: OnceLock<PathBuf> = OnceLock::new();
     PREFS_PATH.get_or_init(|| {
-        let (dir, _) = firewall_service::db::resolve_portable_data_dir("ui_prefs.json");
+        let (dir, _) = tete_core::db::resolve_portable_data_dir("ui_prefs.json");
         dir.join("ui_prefs.json")
     })
 }

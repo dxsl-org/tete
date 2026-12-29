@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use firewall_ipc::{FirewallRule, SecurityFinding, SecurityFindingKind, TrustLevel};
 
 use crate::db::ServiceSettings;
-use crate::etw::SensitiveFileEvent;
 use crate::filescan::is_standard_program_dir;
-use crate::managed::normalize_rule_path;
+use crate::path_util::normalize_rule_path;
 use crate::platform::{FirewallBackend, HostPlatform, TelemetrySource, TrustVerifier};
 use crate::trust_types::SignatureStatus;
+use crate::types::SensitiveFileEvent;
 
 use super::helpers::try_auto_quarantine_app;
 
@@ -68,7 +68,7 @@ fn is_tete_self_dir(path_lower: &str) -> bool {
 /// Hardened Credential Vault Guard authorization: requires matching filename, legitimate
 /// install/system directory, AND valid Authenticode signature / expected publisher so
 /// masquerading binaries and unrelated signed apps cannot silently read credentials.
-pub(crate) fn is_authorized_vault_reader(
+pub fn is_authorized_vault_reader(
     app_path: &str,
     app_name_lower: &str,
     sig: &SignatureStatus,

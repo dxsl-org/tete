@@ -230,6 +230,74 @@ impl HostPlatform for WindowsHostPlatform {
     fn normalize_path(&self, raw: &str) -> String {
         normalize_rule_path(raw)
     }
+
+    fn update_malware_feed(
+        &self,
+        scanner: &FileScanner,
+        data_dir: &Path,
+        auth_key: Option<&str>,
+    ) -> Result<String, String> {
+        crate::feeds::update_malwarebazaar(scanner, data_dir, auth_key)
+    }
+
+    fn update_rule_pack(&self, scanner: &FileScanner, data_dir: &Path) -> Result<String, String> {
+        crate::feeds::update_rule_pack(scanner, data_dir)
+    }
+
+    fn check_latest_release(
+        &self,
+        current_version: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        crate::feeds::check_latest_release(current_version)
+    }
+}
+
+struct BackgroundThreadGuard(bool);
+
+impl Drop for BackgroundThreadGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+    }
+}
+
+fn enter_windows_background_mode() -> Option<Box<dyn Send>> {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    };
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok();
+    ok.then(|| Box::new(BackgroundThreadGuard(true)) as Box<dyn Send>)
+}
+
+fn windows_local_utc_offset_secs() -> i64 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    unsafe {
+        let mut tzi = TIME_ZONE_INFORMATION::default();
+        let mode = GetTimeZoneInformation(&mut tzi);
+        if mode == u32::MAX {
+            return 0;
+        }
+        let extra = match mode {
+            2 => tzi.DaylightBias,
+            1 => tzi.StandardBias,
+            _ => 0,
+        };
+        -((tzi.Bias.saturating_add(extra)) as i64) * 60
+    }
+}
+
+/// Register Windows-specific OS hooks into `tete-core` (timezone offset, background I/O/CPU
+/// thread priority, and Authenticode default verifier). Idempotent (`OnceLock`).
+pub fn register_windows_platform_hooks() {
+    tete_core::db::register_utc_offset_provider(windows_local_utc_offset_secs);
+    tete_core::filescan::register_background_guard_factory(enter_windows_background_mode);
+    tete_core::filescan::register_default_trust_verifier(Arc::new(WindowsTrustVerifier));
 }
 
 /// Construct the default Windows platform bundle for `EngineState`.

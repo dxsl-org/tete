@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/firewall-ipc",
+    "crates/tete-core",
     "crates/firewall-service",
     "crates/firewall-ui",
 ]
@@ -13,6 +14,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 firewall-ipc = { path = "crates/firewall-ipc" }
+tete-core = { path = "crates/tete-core" }
 firewall-service = { path = "crates/firewall-service" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

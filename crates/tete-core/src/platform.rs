@@ -1,6 +1,4 @@
-//! Platform-neutral abstraction traits separating `engine` from OS-specific backends.
-//!
-//! Zero Win32 dependencies — ready to move directly into `tete-core` in Phase 3.
+//! Platform-neutral abstraction traits separating `tete-core` from OS-specific backends.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -9,12 +7,13 @@ use std::sync::Arc;
 
 use firewall_ipc::{AutorunEntry, ClientRequest, ClientRole, FirewallRule, RuleAction};
 
-use crate::etw::{DnsQueryEvent, SensitiveFileEvent, StartedProcessEvent};
 use crate::filescan::FileScanner;
 use crate::intrusion::ArpEntry;
-use crate::monitor::MonitorTickOutput;
 use crate::trust_types::SignatureStatus;
-use crate::wfp::{WfpDropEvent, WfpProtectionOptions};
+use crate::types::{
+    DnsQueryEvent, MonitorTickOutput, SensitiveFileEvent, StartedProcessEvent, WfpDropEvent,
+    WfpProtectionOptions,
+};
 
 /// Kernel/OS packet filtering backend (Windows: WFP; future Linux: nftables/eBPF).
 pub trait FirewallBackend: Send {
@@ -71,7 +70,7 @@ pub trait PersistenceScanner: Send + Sync {
 }
 
 /// Host OS services used by the core engine (elevation, hardening, firewall lifecycle,
-/// ARP/gateway enumeration, RBAC, process termination, path normalization).
+/// ARP/gateway enumeration, RBAC, process termination, path normalization, feed downloads).
 pub trait HostPlatform: Send + Sync {
     fn is_elevated(&self) -> bool;
     fn harden_process(&self);
@@ -90,6 +89,23 @@ pub trait HostPlatform: Send + Sync {
     ) -> Result<(), String>;
     fn is_protected_binary(&self, app_path: &str) -> bool;
     fn normalize_path(&self, raw: &str) -> String;
+    fn update_malware_feed(
+        &self,
+        _scanner: &FileScanner,
+        _data_dir: &Path,
+        _auth_key: Option<&str>,
+    ) -> Result<String, String> {
+        Err("Malware feed updates are not supported on this platform".into())
+    }
+    fn update_rule_pack(&self, _scanner: &FileScanner, _data_dir: &Path) -> Result<String, String> {
+        Err("Rule pack updates are not supported on this platform".into())
+    }
+    fn check_latest_release(
+        &self,
+        _current_version: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        Err("Release update checks are not supported on this platform".into())
+    }
 }
 
 /// Complete platform implementation bundle injected into `EngineState`.
