@@ -11,10 +11,10 @@
         ▀
 ```
 
-Visual firewall and behaviour monitor for Windows, written in Rust. It runs fully in user mode
-(no kernel driver) and fully offline.
+Visual firewall, behavior monitor, and OS execution hardener for Windows and Linux, written in Rust (5-crate workspace). It runs fully in user mode (no custom kernel driver) and fully offline.
 
-- **Firewall**: per-app, domain, IP/CIDR, and composite/timed rules (optional remote port, TCP/UDP protocol, expiry) on the Windows Filtering Platform (WFP), Alert Mode (`Allow Once` / `Allow` / `Block`), **24h Learning Mode**, **Public Wi-Fi Strict** profile (blocks unsolicited inbound), lockdown kill-switch, strict Zero-Leak whitelist, DoH/DoT bypass shield, rule search, JSON export/import, and a live blocked-traffic log with 1-click un-quarantine / IP unblock. The WFP session is dynamic, so a crash never leaves orphan filters behind.
+- **Security Profiles**: 4 streamlined presets — **Dev** (minimal blocking for coding/builds), **Home** (balanced personal PC & Windows Home protection), **Enterprise** (maximum lockdown, Zero-Leak whitelist, Managed Mode, AppLocker/WDAC/Linux `fanotify` Exec Guard), and **Custom** (per-switch control).
+- **Firewall**: per-app, domain, IP/CIDR, and composite/timed rules (optional remote port, TCP/UDP protocol, expiry) on Windows Filtering Platform (WFP) and Linux `nftables` (`table inet tete` + `cgroupv2`), Alert Mode (`Allow Once` / `Allow` / `Block`), **24h Learning Mode**, **Public Wi-Fi Strict** profile (blocks unsolicited inbound), lockdown kill-switch, strict Zero-Leak whitelist, DoH/DoT bypass shield, rule search, JSON export/import, and a live blocked-traffic log with 1-click un-quarantine / IP unblock. The dynamic WFP session never leaves orphan filters behind after a crash.
 - **Live monitor**: per-app traffic graph, sockets, reverse DNS, hourly traffic history (SQLite WAL), rolling diagnostic logs (`<data dir>\logs\`).
 - **Threat detection**: DNS DGA/tunnelling, C2 beaconing, exfiltration (EWMA + CUSUM), LAN sweeps, ARP spoofing, inbound port scans/brute force, bind shells, homograph phishing domains, suspicious command lines, DLL side-loading, unbacked RWX/RX memory, and **Credential Vault Guard** (local Kernel-File ETW detection for unauthorized access to browser vaults, crypto wallets, and SSH/cloud keys). Includes false-positive **Exclusions** and a finding detail inspector.
 - **Processes & resources**: CPU/RAM/I/O per process, resource-hog and leak detection, process risk scoring, terminate / block network.
@@ -44,6 +44,8 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Build
 
+### Windows
+
 Requirements: Windows 10/11 x64, Rust stable (MSVC toolchain), Python 3.10+ for the tools.
 
 ```sh
@@ -58,6 +60,24 @@ once:
 
 ```sh
 gh release download -R dxsl-org/tete-rules -p tete-rules.pack -O crates/firewall-service/data/yara_pack.bin
+```
+
+### Linux (Daemon + Native Desktop UI)
+
+Requirements: Linux x86_64/arm64 (kernel ≥ 5.10 with `nftables` & `fanotify`), Rust stable, and `libwayland-dev libx11-dev libxkbcommon-dev pkg-config` for the native Lipos desktop UI.
+
+```sh
+cargo build --release -p tete-platform-linux -p firewall-ui
+cargo test -p firewall-ipc -p tete-core -p tete-platform-linux -p firewall-ui
+
+# Run the privileged daemon (stores DB in /var/lib/tete/firewall.db, IPC on /run/tete/tete.sock):
+sudo ./target/release/tete-service-linux --daemon
+
+# Or install the systemd unit template:
+#   tools/systemd/tete-service-linux.service
+
+# Launch the native desktop UI as your normal user:
+./target/release/tete
 ```
 
 ## Release

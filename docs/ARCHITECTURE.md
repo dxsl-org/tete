@@ -24,12 +24,12 @@
 
 ## 2. Workspace Layout, Privilege Separation & IPC Architecture
 
-The Cargo workspace is modularized into 4 crates so pure detection logic and UI code remain decoupled from OS-specific APIs:
-- `crates/firewall-ipc`: shared wire types, CIDR/IP parsers, and NDJSON framing.
-- `crates/tete-core`: zero-Win32 core engine (`behavior`, `db`, `engine/`, `filescan`, `intrusion`, `logging`, `threat_intel`, `trust_types`, `types`, `yara/`), 5 cross-platform traits (`FirewallBackend`, `TelemetrySource`, `TrustVerifier`, `PersistenceScanner`, `HostPlatform`), and admin-free `MockPlatform` integration tests.
-- `crates/tete-platform-linux`: Linux backend (`tete-service-linux`) implementing the 5 traits via `/proc` telemetry & resource monitor (`sysres`), `fanotify` Vault Guard, atomic `nftables` (`table inet tete` + `socket cgroupv2` per-app rules), package-ownership trust (`dpkg`/`rpm`/`pacman`), `systemd`/XDG/cron/`ld.so.preload` persistence scanners, Unix Domain Socket IPC (`SO_PEERCRED`), and a hardened `tools/systemd/tete-service-linux.service` unit template.
+The Cargo workspace is modularized into 5 crates so pure detection logic and UI code remain decoupled from OS-specific APIs:
+- `crates/firewall-ipc`: shared wire types, canonical CIDR/IP parsers, and NDJSON framing.
+- `crates/tete-core`: zero-Win32 core engine (`behavior`, `db`, `engine/`, `filescan`, `intrusion`, `logging`, `path_util`, `threat_intel`, `trust_types`, `types`, `yara/`), 5 cross-platform traits (`FirewallBackend`, `TelemetrySource`, `TrustVerifier`, `PersistenceScanner`, `HostPlatform`), and admin-free `MockPlatform` integration tests.
+- `crates/tete-platform-linux`: Linux backend (`tete-service-linux`) implementing the 5 traits via `/proc` telemetry & resource monitor (`sysres`), `fanotify` Vault Guard & `FAN_OPEN_EXEC_PERM` Exec Guard, atomic `nftables` (`table inet tete` + `socket cgroupv2` per-app rules), non-blocking package-ownership trust (`dpkg`/`rpm`/`pacman`), `systemd`/XDG/cron/`ld.so.preload` persistence scanners, Unix Domain Socket IPC (`SO_PEERCRED`), and a hardened `tools/systemd/tete-service-linux.service` unit template.
 - `crates/firewall-service`: Windows adapter (`tete-service.exe`) implementing WFP, ETW, SCM, Authenticode, Named Pipe server, OS Hardening (`hardening.rs`: NTFS `(D;OIIO;0x20;;;BU)` W^X Data Lock, DLL/WSH lock, backup/rollback), Enterprise AppLocker/WDAC orchestration (`enterprise_policy.rs`), and platform hooks.
-- `crates/firewall-ui`: Lipos desktop client (`tete.exe`) with all Win32 desktop integration (`Shell_NotifyIconW`, `ShellExecuteW`, Named Pipe client, single-instance mutex, OS locale, Explorer reveal) isolated under `src/platform/`.
+- `crates/firewall-ui`: Cross-platform Lipos desktop client (`tete` / `tete.exe`, builds natively on Windows and Linux) with OS-specific desktop integration (`Shell_NotifyIconW`, `ShellExecuteW`, Named Pipe / Unix Domain Socket client, single-instance lock, OS locale) isolated under `src/platform/`.
 
 ```text
 +-----------------------------------------------------------------------+
@@ -49,9 +49,9 @@ The Cargo workspace is modularized into 4 crates so pure detection logic and UI 
                                  |
           Local Named Pipe: \\.\pipe\TeteV1
           Transport: Bounded Async Tokio NDJSON (1 MiB client / 16 MiB server cap)
-          DACL: D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)
-          Flags: PIPE_REJECT_REMOTE_CLIENTS + FILE_FLAG_FIRST_PIPE_INSTANCE
-          Mutual Auth: Client opens with SECURITY_IDENTIFICATION + verifies server PID
+          DACL: D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU) + S:(ML;;NW;;;ME)
+          Flags: PIPE_REJECT_REMOTE_CLIENTS + FILE_FLAG_FIRST_PIPE_INSTANCE (strips FILE_CREATE_PIPE_INSTANCE from IU)
+          Mutual Auth: Client opens least-privilege (0x0012019B + SECURITY_IDENTIFICATION) & verifies server PID
                        is elevated Admin/SYSTEM; server authenticates client via
                        ImpersonateNamedPipeClient + OpenThreadToken on first frame
                                  |
@@ -110,7 +110,7 @@ All filters live in `SUBLAYER_KEY` with a strict fail-closed priority hierarchy 
 | Zero-Leak Bootstrap | `ALE_AUTH_CONNECT_V4/V6` | `svchost.exe` UDP DNS/DHCP (`53`/`67`/`68`/`546`/`547`) & ICMPv6 (`58`) | `4` |
 | Zero-Leak Default Block | `ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6` | Catch-all default block (`FwpmNetEventSubscribe4` drop alerts) | `3` |
 
-In Managed Mode (`persistent == true`), `WfpEngine::open(true)` preserves pre-existing persistent filters across service restarts via `enumerate_tagged_filter_ids` until the first `sync_rules` atomically replaces them inside a single WFP transaction (eliminating boot/restart open windows), and retries transient BFE boot RPC errors (`1722`/`1753`/`FWP_E_BFE_NOT_RUNNING`). Runtime quarantine/auto-IP updates use incremental `sync_dynamic_blocks` deltas without rebuilding static rules.
+In Managed Mode (`persistent == true`), `WfpEngine::open(true)` preserves pre-existing persistent filters across service restarts via `enumerate_tagged_filter_ids` until the first `sync_rules` atomically replaces them inside a single WFP transaction (eliminating boot/restart open windows), and retries transient BFE boot RPC errors (`1722`/`1753`/`FWP_E_BFE_NOT_RUNNING`). Ephemeral runtime filters (`auto_blocked_ips`, temporary `quarantine_apps`, and `session_allow_apps`) never set `FWPM_FILTER_FLAG_PERSISTENT` so transient blocks/permits do not survive reboots, and updates use incremental `sync_dynamic_blocks` deltas without rebuilding static rules.
 
 ---
 

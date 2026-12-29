@@ -298,13 +298,35 @@ impl EngineState {
                     dns_ev.domain.clone(),
                 );
                 if emitted_finding_keys.insert(key) {
+                    // For exact Threat Intel IOC hits, verify the binary signature when not yet
+                    // in `trust_by_path` so an unsigned process cannot evade auto-quarantine.
+                    let (ti_trust, ti_signed) = match trust_by_path.get(&norm_dns_path).copied() {
+                        Some(pair) => pair,
+                        None if !app_path.is_empty()
+                            && std::path::Path::new(&app_path).is_absolute() =>
+                        {
+                            match trust.verify_signature(std::path::Path::new(&app_path)) {
+                                SignatureStatus::Signed {
+                                    is_microsoft: true, ..
+                                } => (TrustLevel::SystemTrusted, true),
+                                SignatureStatus::Signed { .. } => {
+                                    (TrustLevel::VerifiedPublisher, true)
+                                }
+                                SignatureStatus::Invalid { .. } => (TrustLevel::HighRisk, false),
+                                SignatureStatus::Unsigned | SignatureStatus::Pending => {
+                                    (TrustLevel::Unsigned, false)
+                                }
+                            }
+                        }
+                        None => (TrustLevel::Unsigned, false),
+                    };
                     let auto_blocked = settings.auto_block_threats
                         && wfp.is_some()
                         && try_auto_quarantine_app(
                             host.as_ref(),
                             &app_path,
-                            dns_trust,
-                            dns_signed,
+                            ti_trust,
+                            ti_signed,
                             false,
                             rules,
                             quarantine_apps,

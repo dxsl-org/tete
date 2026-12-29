@@ -40,7 +40,7 @@ impl Default for ServiceSettings {
     fn default() -> Self {
         Self {
             alert_mode: false,
-            quarantine_unknown: true,
+            quarantine_unknown: false,
             lockdown: false,
             zero_leak_whitelist: false,
             block_doh_bypass: false,
@@ -49,7 +49,7 @@ impl Default for ServiceSettings {
             monitor_signed_apps: true,
             managed_mode: false,
             network_profile: NetworkProfile::HomePrivate,
-            security_profile: firewall_ipc::SecurityProfile::Home,
+            security_profile: firewall_ipc::SecurityProfile::Dev,
             learning_mode_until: None,
         }
     }

@@ -35,8 +35,32 @@ pub const RECHECK_AFTER: Duration = Duration::from_secs(120);
 const CHUNK: usize = 1024 * 1024;
 const CACHE_LIMIT: usize = 8192;
 const QUEUE_LIMIT: usize = 512;
+const MAX_IMPORT_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_USER_YARA_SOURCES: usize = 64;
 /// Upper bound on stored hash IOCs (keeps memory around 40 MB worst case).
 pub const MAX_HASHES: usize = 400_000;
+
+/// Returns `true` only for local, non-UNC regular files (rejecting SMB UNC paths, Win32
+/// device paths, POSIX FIFOs/pipes/sockets, and symlinks so the background worker can
+/// never stall or leak NTLM hashes over the network).
+fn is_safe_regular_local_file(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        // Allow local verbatim drive paths `\\?\C:\...`, reject `\\?\UNC\...` and `\\server\...`.
+        let rest = trimmed.strip_prefix(r"\\?\");
+        let is_local_drive = rest.is_some_and(|r| {
+            let b = r.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        });
+        if !is_local_drive {
+            return false;
+        }
+    }
+    std::fs::symlink_metadata(trimmed).is_ok_and(|m| m.file_type().is_file())
+}
 
 /// Conservative built-in rules. Strings are written as hex on purpose so Tete's own binary
 /// never contains the plain-text signatures it hunts for.
@@ -545,6 +569,9 @@ fn depth_for(
 /// # Errors
 /// Returns the I/O error when the file cannot be opened or read.
 pub fn scan_file(path: &Path, db: &IocDatabase, depth: ScanDepth) -> std::io::Result<FileVerdict> {
+    if !is_safe_regular_local_file(&path.to_string_lossy()) {
+        return Ok(FileVerdict::Clean);
+    }
     let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     scan_opened_file(path, &file, size, db, depth)
@@ -982,9 +1009,21 @@ impl FileScanner {
             was_yara: looks_like_yara(text),
             ..Default::default()
         };
+        if text.len() > MAX_IMPORT_TEXT_BYTES {
+            summary
+                .errors
+                .push("Import text exceeds 4 MiB limit".into());
+            return summary;
+        }
         let mut next = (*self.db()).clone();
         let mut persisted = Vec::new();
         if summary.was_yara {
+            if next.yara_sources.len() >= MAX_USER_YARA_SOURCES {
+                summary.errors.push(format!(
+                    "Maximum custom YARA source packs ({MAX_USER_YARA_SOURCES}) reached"
+                ));
+                return summary;
+            }
             let (rules, errors) = RuleSet::compile(&[text]);
             summary.errors = errors;
             summary.rules_added = rules.rule_count();
@@ -1067,6 +1106,9 @@ fn scan_new_image_now(shared: &Shared, path: &str, key: &str) {
 }
 
 fn scan_and_cache(shared: &Shared, path: &str, key: &str, depth: ScanDepth) -> FileVerdict {
+    if !is_safe_regular_local_file(path) {
+        return FileVerdict::Clean;
+    }
     let db = shared.db.read().map(|g| Arc::clone(&g)).unwrap_or_default();
     let Ok(file) = std::fs::File::open(path) else {
         return FileVerdict::Clean;

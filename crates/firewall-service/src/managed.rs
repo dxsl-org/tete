@@ -10,11 +10,11 @@ use firewall_ipc::{
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetNamedSecurityInfoW,
+    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, DuplicateToken, GetSecurityDescriptorDacl,
+    CheckTokenMembership, CreateWellKnownSid, DuplicateToken, EqualSid, GetSecurityDescriptorDacl,
     GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, GetTokenInformation,
     SecurityDelegation, SecurityIdentification, SecurityImpersonation, TokenElevation,
     TokenImpersonationLevel, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
@@ -430,10 +430,19 @@ pub fn authorize_client_request(
     match req {
         ClientRequest::Subscribe
         | ClientRequest::QueryHistory { .. }
-        | ClientRequest::UpdateRulePack
         | ClientRequest::ScanAutoruns
         | ClientRequest::ExportRules
         | ClientRequest::CheckForUpdates => Ok(()),
+
+        ClientRequest::UpdateRulePack => {
+            if crate::feeds::PINNED_RULE_PACK_PUBKEY.is_none() {
+                return Err(
+                    "Managed Mode: Administrator privilege required to update YARA rule pack without a pinned public key."
+                        .into(),
+                );
+            }
+            Ok(())
+        }
 
         ClientRequest::UpdateMalwareFeed { auth_key } => {
             if auth_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
@@ -915,7 +924,7 @@ fn create_start_menu_shortcut(target_exe: &Path) {
 }
 
 fn copy_dir_recursive_best_effort(src: &Path, dst: &Path) {
-    if !src.is_dir() {
+    if !std::fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir()) {
         return;
     }
     let _ = std::fs::create_dir_all(dst);
@@ -924,17 +933,27 @@ fn copy_dir_recursive_best_effort(src: &Path, dst: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
         let target = dst.join(entry.file_name());
-        if path.is_dir() {
+        if ft.is_dir() {
             copy_dir_recursive_best_effort(&path, &target);
-        } else if path.is_file() && !target.exists() {
+        } else if ft.is_file() && !target.exists() {
             let _ = std::fs::copy(&path, &target);
         }
     }
 }
 
-fn migrate_portable_data_if_needed(source_exe_dir: &Path, target_db_path: &Path) {
-    if target_db_path.exists() {
+fn migrate_portable_data_if_needed(
+    source_exe_dir: &Path,
+    target_db_path: &Path,
+    enable_managed_lock: bool,
+) {
+    // Never migrate an untrusted user-writable portable / `%LOCALAPPDATA%` DB into a fresh
+    // Managed Mode install where `lock_all_existing_rules_as_admin()` would promote user rules.
+    if enable_managed_lock || target_db_path.exists() {
         return;
     }
     let Some(target_data_dir) = target_db_path.parent() else {
@@ -947,15 +966,20 @@ fn migrate_portable_data_if_needed(source_exe_dir: &Path, target_db_path: &Path)
         }
     }
     for src_dir in candidate_dirs {
+        if !std::fs::symlink_metadata(&src_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
         let src_db = src_dir.join("firewall.db");
-        if !src_db.is_file() {
+        if !std::fs::symlink_metadata(&src_db).is_ok_and(|m| m.file_type().is_file()) {
             continue;
         }
         let _ = std::fs::create_dir_all(target_data_dir);
         for suffix in ["", "-wal", "-shm"] {
             let src_file = src_dir.join(format!("firewall.db{suffix}"));
             let dst_file = target_data_dir.join(format!("firewall.db{suffix}"));
-            if src_file.is_file() && !dst_file.exists() {
+            if std::fs::symlink_metadata(&src_file).is_ok_and(|m| m.file_type().is_file())
+                && !dst_file.exists()
+            {
                 let _ = std::fs::copy(&src_file, &dst_file);
             }
         }
@@ -1052,7 +1076,7 @@ fn install_service_pc(prompt_uac_if_needed: bool, enable_managed_lock: bool) -> 
     harden_directory_dacl(&data_dir, false)?;
 
     let db_path = FirewallDb::managed_db_path();
-    migrate_portable_data_if_needed(&source_dir, &db_path);
+    migrate_portable_data_if_needed(&source_dir, &db_path, enable_managed_lock);
     let db = FirewallDb::open(&db_path).map_err(|e| {
         format!(
             "Failed to initialize service DB at {}: {e}",
@@ -1197,6 +1221,41 @@ pub unsafe fn harden_process_handle_against_user_kill(process_handle: HANDLE) {
     }
 }
 
+unsafe fn is_process_owned_by_local_system(process_handle: HANDLE) -> bool {
+    let mut owner_sid = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let rc = GetSecurityInfo(
+        process_handle,
+        SE_KERNEL_OBJECT,
+        OWNER_SECURITY_INFORMATION,
+        Some(&mut owner_sid),
+        None,
+        None,
+        None,
+        Some(&mut sd),
+    );
+    if rc != ERROR_SUCCESS || owner_sid.0.is_null() {
+        if !sd.0.is_null() {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        return false;
+    }
+    let mut sys_sid_buf = [0u8; 68];
+    let mut sys_sid_len = sys_sid_buf.len() as u32;
+    let is_sys = CreateWellKnownSid(
+        WinLocalSystemSid,
+        None,
+        Some(PSID(sys_sid_buf.as_mut_ptr() as *mut c_void)),
+        &mut sys_sid_len,
+    )
+    .is_ok()
+        && EqualSid(owner_sid, PSID(sys_sid_buf.as_mut_ptr() as *mut c_void)).is_ok();
+    if !sd.0.is_null() {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    is_sys
+}
+
 /// Session-0 Watchdog (invoked by `TeteService` in Managed Mode):
 /// Ensures the genuine `C:\Program Files\Tete\tete.exe --minimized` is running inside the active
 /// interactive user desktop session with the user's own environment block (`CreateEnvironmentBlock`)
@@ -1232,7 +1291,9 @@ pub fn ensure_user_session_ui_running(ui_exe_override: Option<&Path>) {
             }
         }
 
-        // Check if the genuine `tete.exe` (verified by full image path) is already running in `session_id`.
+        // Check if the genuine `tete.exe` (verified by full image path AND SYSTEM kernel object
+        // owner) is already running in `session_id`. If a Standard User pre-spawned `tete.exe`
+        // (e.g. `CREATE_SUSPENDED` decoy), terminate it and launch a genuine hardened instance.
         if let Some((existing_pid, ct)) =
             find_process_in_session_by_path(&expected_ui_norm, session_id)
         {
@@ -1249,16 +1310,19 @@ pub fn ensure_user_session_ui_running(ui_exe_override: Option<&Path>) {
                     && len > 0
                     && normalize_rule_path(&String::from_utf16_lossy(&buf[..len as usize]))
                         .eq_ignore_ascii_case(&expected_ui_norm);
-                if matches_expected {
+                if matches_expected && is_process_owned_by_local_system(h) {
                     harden_process_handle_against_user_kill(h);
-                }
-                let _ = CloseHandle(h);
-                if matches_expected {
+                    let _ = CloseHandle(h);
                     if let Ok(mut guard) = WATCHDOG_TRACKED.lock() {
                         *guard = Some((session_id, existing_pid, ct));
                     }
                     return;
                 }
+                if matches_expected {
+                    let _ = TerminateProcess(h, 1);
+                    let _ = WaitForSingleObject(h, 1500);
+                }
+                let _ = CloseHandle(h);
             }
         }
 
@@ -1809,6 +1873,14 @@ mod tests {
             &ClientRequest::ImportThreatFeed {
                 indicators_text: "rule KillAll { condition: true }".into(),
             },
+            &admin_rules
+        )
+        .is_err());
+        // - Cannot update unpinned YARA rule pack as StandardUser in Managed Mode
+        assert!(authorize_client_request(
+            true,
+            ClientRole::StandardUser,
+            &ClientRequest::UpdateRulePack,
             &admin_rules
         )
         .is_err());

@@ -53,6 +53,12 @@ pub enum PendingConfirm {
         name: String,
     },
     EnableLockdown,
+    ApplyStrictHardening {
+        disable_wsh: bool,
+    },
+    ApplyAppLockerEnforce,
+    ApplyWdacEnforce,
+    ApplyLinuxExecEnforce,
 }
 
 #[derive(Clone)]
@@ -353,6 +359,22 @@ impl UiState {
                     "Xác nhận: Bật Khóa toàn bộ (chặn MỌI kết nối mạng trừ localhost)?".into()
                 }
             },
+            Some(PendingConfirm::ApplyStrictHardening { .. }) => match l {
+                Lang::En => "Confirm: Apply Strict Workstation Lock (+Temp)? User-folder installers and apps in Temp will be blocked until you open an Install Window or Rollback.".into(),
+                Lang::Vi => "Xác nhận: Bật Khóa cực hạn (+Temp)? Trình cài đặt và ứng dụng chạy trong Temp/thư mục dữ liệu sẽ bị chặn cho tới khi mở Cửa sổ cài đặt hoặc Khôi phục gốc.".into(),
+            },
+            Some(PendingConfirm::ApplyAppLockerEnforce) => match l {
+                Lang::En => "Confirm: Enable AppLocker ENFORCE mode? Only Windows, Program Files, and Administrators can execute binaries; test Audit mode first.".into(),
+                Lang::Vi => "Xác nhận: Bật AppLocker chế độ CHẶN (Enforce)? Chỉ ứng dụng trong Windows, Program Files và Admin được chạy; nên thử Audit trước.".into(),
+            },
+            Some(PendingConfirm::ApplyWdacEnforce) => match l {
+                Lang::En => "Confirm: Enable WDAC / App Control ENFORCE mode? Unsigned user-space apps outside Program Files/Windows will be blocked (reboot required to activate/remove).".into(),
+                Lang::Vi => "Xác nhận: Bật WDAC chế độ CHẶN (Enforce)? Ứng dụng chưa ký ngoài Program Files/Windows sẽ bị chặn (cần khởi động lại máy để áp dụng/gỡ bỏ).".into(),
+            },
+            Some(PendingConfirm::ApplyLinuxExecEnforce) => match l {
+                Lang::En => "Confirm: Enable Linux fanotify Exec Guard ENFORCE mode? Execution from /tmp, /var/tmp, /dev/shm, and /home will be blocked in kernel space.".into(),
+                Lang::Vi => "Xác nhận: Bật Linux fanotify Exec Guard chế độ CHẶN (Enforce)? Mọi thực thi từ /tmp, /var/tmp, /dev/shm và /home sẽ bị chặn ở mức nhân.".into(),
+            },
         });
 
         let selected_finding: Signal<Option<SecurityFinding>> = Signal::new(None);
@@ -405,7 +427,7 @@ impl UiState {
             active_summary_text: Signal::new(format_active_summary(initial_lang, 0, 0, 0, 0)),
 
             alert_mode: Signal::new(false),
-            quarantine_unknown: Signal::new(true),
+            quarantine_unknown: Signal::new(false),
             lockdown_mode: Signal::new(false),
             zero_leak_whitelist: Signal::new(false),
             block_doh_bypass: Signal::new(false),
@@ -414,7 +436,7 @@ impl UiState {
             monitor_signed_apps: Signal::new(true),
             network_profile: Signal::new(NetworkProfile::HomePrivate),
             public_strict_enabled: Signal::new(false),
-            security_profile: Signal::new(SecurityProfile::Home),
+            security_profile: Signal::new(SecurityProfile::Dev),
             os_capabilities: Signal::new(OsHardeningCapabilities::default()),
             hardening_status: Signal::new(HardeningStatus::default()),
             hardening_disable_wsh: Signal::new(false),
@@ -1163,6 +1185,10 @@ impl UiState {
 
     pub fn apply_hardening(&self, level: HardeningLevel) {
         let disable_wsh = *self.hardening_disable_wsh.get();
+        if level == HardeningLevel::StrictWorkstation {
+            self.request_confirm(PendingConfirm::ApplyStrictHardening { disable_wsh });
+            return;
+        }
         self.emit(UiAction::SendRequest(ClientRequest::ApplyHardening {
             level,
             disable_wsh,
@@ -1180,13 +1206,31 @@ impl UiState {
     }
 
     pub fn apply_applocker_policy(&self, mode: firewall_ipc::EnterprisePolicyMode) {
+        if mode == firewall_ipc::EnterprisePolicyMode::Enforce {
+            self.request_confirm(PendingConfirm::ApplyAppLockerEnforce);
+            return;
+        }
         self.emit(UiAction::SendRequest(ClientRequest::ApplyAppLockerPolicy {
             mode,
         }));
     }
 
     pub fn apply_wdac_policy(&self, mode: firewall_ipc::EnterprisePolicyMode) {
+        if mode == firewall_ipc::EnterprisePolicyMode::Enforce {
+            self.request_confirm(PendingConfirm::ApplyWdacEnforce);
+            return;
+        }
         self.emit(UiAction::SendRequest(ClientRequest::ApplyWdacPolicy {
+            mode,
+        }));
+    }
+
+    pub fn apply_linux_exec_guard(&self, mode: firewall_ipc::EnterprisePolicyMode) {
+        if mode == firewall_ipc::EnterprisePolicyMode::Enforce {
+            self.request_confirm(PendingConfirm::ApplyLinuxExecEnforce);
+            return;
+        }
+        self.emit(UiAction::SendRequest(ClientRequest::ApplyLinuxExecGuard {
             mode,
         }));
     }
@@ -1246,6 +1290,27 @@ impl UiState {
             PendingConfirm::EnableLockdown => {
                 self.emit(UiAction::SendRequest(ClientRequest::SetLockdown {
                     enabled: true,
+                }));
+            }
+            PendingConfirm::ApplyStrictHardening { disable_wsh } => {
+                self.emit(UiAction::SendRequest(ClientRequest::ApplyHardening {
+                    level: HardeningLevel::StrictWorkstation,
+                    disable_wsh,
+                }));
+            }
+            PendingConfirm::ApplyAppLockerEnforce => {
+                self.emit(UiAction::SendRequest(ClientRequest::ApplyAppLockerPolicy {
+                    mode: firewall_ipc::EnterprisePolicyMode::Enforce,
+                }));
+            }
+            PendingConfirm::ApplyWdacEnforce => {
+                self.emit(UiAction::SendRequest(ClientRequest::ApplyWdacPolicy {
+                    mode: firewall_ipc::EnterprisePolicyMode::Enforce,
+                }));
+            }
+            PendingConfirm::ApplyLinuxExecEnforce => {
+                self.emit(UiAction::SendRequest(ClientRequest::ApplyLinuxExecGuard {
+                    mode: firewall_ipc::EnterprisePolicyMode::Enforce,
                 }));
             }
         }

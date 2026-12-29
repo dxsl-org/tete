@@ -59,7 +59,7 @@ const RULES_SHA256_PATH: &str =
     "/dxsl-org/tete-rules/releases/latest/download/tete-rules.pack.sha256";
 const RULES_SIG_PATH: &str = "/dxsl-org/tete-rules/releases/latest/download/tete-rules.pack.sig";
 /// Optional pinned ECDSA P-256 uncompressed public key (X||Y, 64 bytes) for rule-pack signatures.
-const PINNED_RULE_PACK_PUBKEY: Option<[u8; 64]> = None;
+pub(crate) const PINNED_RULE_PACK_PUBKEY: Option<[u8; 64]> = None;
 /// Local guard against hammering GitHub with repeated clicks.
 pub const RULES_MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// A download compiling to fewer rules is not a real pack (error page, truncated file).

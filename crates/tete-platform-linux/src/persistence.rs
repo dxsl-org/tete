@@ -295,18 +295,71 @@ impl LinuxPersistenceScanner {
     }
 }
 
+/// Parse `/etc/passwd` lines into deduplicated home directories for root (`uid == 0`)
+/// and interactive human users (`1000 <= uid < 65534`), ignoring `/nonexistent` and `/dev/null`.
+pub fn parse_passwd_user_homes(passwd_content: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in passwd_content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let _name = fields.next();
+        let _pw = fields.next();
+        let Some(uid_str) = fields.next() else {
+            continue;
+        };
+        let _gid = fields.next();
+        let _gecos = fields.next();
+        let Some(home) = fields.next() else {
+            continue;
+        };
+        let Ok(uid) = uid_str.parse::<u32>() else {
+            continue;
+        };
+        if !(uid == 0 || (1000..65534).contains(&uid)) {
+            continue;
+        }
+        let home = home.trim();
+        if !home.starts_with('/') || home == "/nonexistent" || home == "/dev/null" {
+            continue;
+        }
+        if seen.insert(home.to_string()) {
+            out.push(std::path::PathBuf::from(home));
+        }
+    }
+    out
+}
+
 impl PersistenceScanner for LinuxPersistenceScanner {
     fn scan_autoruns(&self, scanner: &FileScanner) -> Vec<AutorunEntry> {
         let mut entries = Vec::new();
         #[cfg(target_os = "linux")]
         {
+            use std::collections::HashSet;
             use std::fs;
             use std::path::PathBuf;
 
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut homes: Vec<PathBuf> = Vec::new();
+            let mut seen_homes: HashSet<PathBuf> = HashSet::new();
+            if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+                if seen_homes.insert(h.clone()) {
+                    homes.push(h);
+                }
+            }
+            if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+                for h in parse_passwd_user_homes(&passwd) {
+                    if seen_homes.insert(h.clone()) {
+                        homes.push(h);
+                    }
+                }
+            }
+
             let mut systemd_dirs = vec![PathBuf::from("/etc/systemd/system")];
             let mut desktop_dirs = vec![PathBuf::from("/etc/xdg/autostart")];
-            if let Some(ref h) = home {
+            for h in &homes {
                 systemd_dirs.push(h.join(".config/systemd/user"));
                 desktop_dirs.push(h.join(".config/autostart"));
             }
@@ -370,6 +423,22 @@ impl PersistenceScanner for LinuxPersistenceScanner {
                     }
                 }
             }
+            for spool_dir in ["/var/spool/cron/crontabs", "/var/spool/cron"] {
+                if let Ok(rd) = fs::read_dir(spool_dir) {
+                    for item in rd.flatten() {
+                        let path = item.path();
+                        if path.is_file() {
+                            if let Ok(content) = fs::read_to_string(&path) {
+                                entries.extend(parse_crontab_lines(
+                                    &path.to_string_lossy(),
+                                    &content,
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             if let Ok(content) = fs::read_to_string("/etc/ld.so.preload") {
                 entries.extend(parse_ld_so_preload("/etc/ld.so.preload", &content));
             }
@@ -409,6 +478,23 @@ mod tests {
         let cron = "SHELL=/bin/sh\n# comment\n*/5 * * * * root /tmp/beacon.sh --quiet\n@reboot root /usr/local/bin/job\n";
         let jobs = parse_crontab_lines("/etc/crontab", cron, true);
         assert_eq!(jobs.len(), 2);
+
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+alice:x:1000:1000:Alice:/home/alice:/bin/bash
+bob:x:1001:1001:Bob:/home/bob:/bin/zsh
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+";
+        let homes = parse_passwd_user_homes(passwd);
+        assert_eq!(
+            homes,
+            vec![
+                std::path::PathBuf::from("/root"),
+                std::path::PathBuf::from("/home/alice"),
+                std::path::PathBuf::from("/home/bob"),
+            ]
+        );
         assert_eq!(jobs[0].image_path.as_deref(), Some("/tmp/beacon.sh"));
         assert_eq!(jobs[1].image_path.as_deref(), Some("/usr/local/bin/job"));
 

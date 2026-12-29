@@ -59,21 +59,23 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn build_properties(name_wide: &[u16]) -> Vec<u8> {
+fn build_properties(name_wide: &[u16]) -> Vec<u64> {
     let prop_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let name_bytes = std::mem::size_of_val(name_wide);
     let total_size = prop_size + name_bytes;
-    let mut buf = vec![0u8; total_size];
+    let u64_len = total_size.div_ceil(8);
+    let aligned_bytes = u64_len * 8;
+    let mut buf = vec![0u64; u64_len];
     unsafe {
         let props = &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
-        props.Wnode.BufferSize = total_size as u32;
+        props.Wnode.BufferSize = aligned_bytes as u32;
         props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         props.Wnode.ClientContext = 1; // QPC clock resolution
         props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
         props.LoggerNameOffset = prop_size as u32;
         std::ptr::copy_nonoverlapping(
             name_wide.as_ptr() as *const u8,
-            buf.as_mut_ptr().add(prop_size),
+            (buf.as_mut_ptr() as *mut u8).add(prop_size),
             name_bytes,
         );
     }

@@ -893,7 +893,7 @@ pub fn collect_all_sockets() -> Vec<RawSocket> {
 fn collect_tcp4(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size: u32 = 0;
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf: Vec<u64> = Vec::new();
         for _ in 0..4 {
             let rc = GetExtendedTcpTable(
                 if buf.is_empty() {
@@ -908,9 +908,14 @@ fn collect_tcp4(out: &mut Vec<RawSocket>) {
                 0,
             );
             if rc == NO_ERROR.0 && !buf.is_empty() {
+                let buf_bytes = buf.len() * 8;
                 let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-                let rows =
-                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                let rows_offset =
+                    (table.table.as_ptr() as usize).saturating_sub(buf.as_ptr() as usize);
+                let max_rows =
+                    buf_bytes.saturating_sub(rows_offset) / std::mem::size_of_val(&table.table[0]);
+                let count = (table.dwNumEntries as usize).min(max_rows);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
                 for row in rows {
                     out.push(RawSocket {
                         protocol: Protocol::TcpV4,
@@ -925,8 +930,8 @@ fn collect_tcp4(out: &mut Vec<RawSocket>) {
                 return;
             }
             if rc == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 {
-                buf.resize(size as usize + 2048, 0);
-                size = buf.len() as u32;
+                buf.resize((size as usize + 2048).div_ceil(8), 0);
+                size = (buf.len() * 8) as u32;
             } else {
                 return;
             }
@@ -937,7 +942,7 @@ fn collect_tcp4(out: &mut Vec<RawSocket>) {
 fn collect_tcp6(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size: u32 = 0;
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf: Vec<u64> = Vec::new();
         for _ in 0..4 {
             let rc = GetExtendedTcpTable(
                 if buf.is_empty() {
@@ -952,9 +957,14 @@ fn collect_tcp6(out: &mut Vec<RawSocket>) {
                 0,
             );
             if rc == NO_ERROR.0 && !buf.is_empty() {
+                let buf_bytes = buf.len() * 8;
                 let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-                let rows =
-                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                let rows_offset =
+                    (table.table.as_ptr() as usize).saturating_sub(buf.as_ptr() as usize);
+                let max_rows =
+                    buf_bytes.saturating_sub(rows_offset) / std::mem::size_of_val(&table.table[0]);
+                let count = (table.dwNumEntries as usize).min(max_rows);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
                 for row in rows {
                     out.push(RawSocket {
                         protocol: Protocol::TcpV6,
@@ -969,8 +979,8 @@ fn collect_tcp6(out: &mut Vec<RawSocket>) {
                 return;
             }
             if rc == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 {
-                buf.resize(size as usize + 2048, 0);
-                size = buf.len() as u32;
+                buf.resize((size as usize + 2048).div_ceil(8), 0);
+                size = (buf.len() * 8) as u32;
             } else {
                 return;
             }
@@ -981,7 +991,7 @@ fn collect_tcp6(out: &mut Vec<RawSocket>) {
 fn collect_udp4(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size: u32 = 0;
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf: Vec<u64> = Vec::new();
         for _ in 0..4 {
             let rc = GetExtendedUdpTable(
                 if buf.is_empty() {
@@ -996,9 +1006,14 @@ fn collect_udp4(out: &mut Vec<RawSocket>) {
                 0,
             );
             if rc == NO_ERROR.0 && !buf.is_empty() {
+                let buf_bytes = buf.len() * 8;
                 let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-                let rows =
-                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                let rows_offset =
+                    (table.table.as_ptr() as usize).saturating_sub(buf.as_ptr() as usize);
+                let max_rows =
+                    buf_bytes.saturating_sub(rows_offset) / std::mem::size_of_val(&table.table[0]);
+                let count = (table.dwNumEntries as usize).min(max_rows);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
                 for row in rows {
                     out.push(RawSocket {
                         protocol: Protocol::UdpV4,
@@ -1013,8 +1028,8 @@ fn collect_udp4(out: &mut Vec<RawSocket>) {
                 return;
             }
             if rc == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 {
-                buf.resize(size as usize + 2048, 0);
-                size = buf.len() as u32;
+                buf.resize((size as usize + 2048).div_ceil(8), 0);
+                size = (buf.len() * 8) as u32;
             } else {
                 return;
             }
@@ -1025,7 +1040,7 @@ fn collect_udp4(out: &mut Vec<RawSocket>) {
 fn collect_udp6(out: &mut Vec<RawSocket>) {
     unsafe {
         let mut size: u32 = 0;
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf: Vec<u64> = Vec::new();
         for _ in 0..4 {
             let rc = GetExtendedUdpTable(
                 if buf.is_empty() {
@@ -1040,9 +1055,14 @@ fn collect_udp6(out: &mut Vec<RawSocket>) {
                 0,
             );
             if rc == NO_ERROR.0 && !buf.is_empty() {
+                let buf_bytes = buf.len() * 8;
                 let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-                let rows =
-                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                let rows_offset =
+                    (table.table.as_ptr() as usize).saturating_sub(buf.as_ptr() as usize);
+                let max_rows =
+                    buf_bytes.saturating_sub(rows_offset) / std::mem::size_of_val(&table.table[0]);
+                let count = (table.dwNumEntries as usize).min(max_rows);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
                 for row in rows {
                     out.push(RawSocket {
                         protocol: Protocol::UdpV6,
@@ -1057,8 +1077,8 @@ fn collect_udp6(out: &mut Vec<RawSocket>) {
                 return;
             }
             if rc == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 {
-                buf.resize(size as usize + 2048, 0);
-                size = buf.len() as u32;
+                buf.resize((size as usize + 2048).div_ceil(8), 0);
+                size = (buf.len() * 8) as u32;
             } else {
                 return;
             }

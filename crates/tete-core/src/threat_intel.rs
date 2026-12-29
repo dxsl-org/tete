@@ -274,6 +274,27 @@ impl ThreatIntelStore {
         added
     }
 
+    fn is_non_routable_or_private_v6(v6: Ipv6Addr, strict_user_import: bool) -> bool {
+        let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+        let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
+        if v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_multicast()
+            || is_link_local
+            || (strict_user_import && is_ula)
+        {
+            return true;
+        }
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || (strict_user_import && v4.is_private());
+        }
+        false
+    }
+
     fn insert_indicator(&mut self, indicator: &str, tag: String, strict_user_import: bool) -> bool {
         let min_v4_prefix = if strict_user_import { 16 } else { 8 };
         let min_v6_prefix = if strict_user_import { 32 } else { 16 };
@@ -294,13 +315,9 @@ impl ThreatIntelStore {
                 }
             } else if let Ok(v6) = ip_part.parse::<Ipv6Addr>() {
                 if let Ok(p) = prefix_part.parse::<u8>() {
-                    let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
                     if p >= min_v6_prefix
                         && p <= 128
-                        && !v6.is_loopback()
-                        && !v6.is_unspecified()
-                        && !v6.is_multicast()
-                        && !is_link_local
+                        && !Self::is_non_routable_or_private_v6(v6, strict_user_import)
                     {
                         return self.ips.insert_v6(v6, p, tag);
                     }
@@ -321,15 +338,18 @@ impl ThreatIntelStore {
             return self.ips.insert_v4(v4, 32, tag);
         }
         if let Ok(v6) = indicator.parse::<Ipv6Addr>() {
-            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_link_local {
+            if Self::is_non_routable_or_private_v6(v6, strict_user_import) {
                 return false;
             }
             return self.ips.insert_v6(v6, 128, tag);
         }
 
         // Otherwise treat as domain suffix if valid hostname syntax (reject bare 2-level ccTLDs).
-        let clean = indicator.trim().trim_matches('.').to_lowercase();
+        let clean = indicator
+            .trim()
+            .trim_start_matches("*.")
+            .trim_matches('.')
+            .to_lowercase();
         if clean.len() >= 4
             && clean.contains('.')
             && !crate::intrusion::is_multi_part_tld(&clean)
@@ -403,5 +423,25 @@ mod tests {
             store.check_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
             Some("Custom-C2")
         );
+
+        // Wildcard domains strip `*.`, while IPv6 ULA and IPv4-mapped loopback/private are rejected.
+        let strict_added = store.import_text(
+            "
+            *.wildcard.evil.example ; Wildcard-C2
+            fd00::1 ; Local-ULA
+            ::ffff:127.0.0.1 ; Mapped-Loopback
+            ::ffff:192.168.1.5 ; Mapped-Private
+            ",
+            true,
+        );
+        assert_eq!(strict_added, 1);
+        assert_eq!(
+            store.check_domain("c2.wildcard.evil.example"),
+            Some("Wildcard-C2")
+        );
+        assert!(store.check_ip("fd00::1".parse().unwrap()).is_none());
+        assert!(store
+            .check_ip("::ffff:127.0.0.1".parse().unwrap())
+            .is_none());
     }
 }

@@ -45,7 +45,7 @@ SOURCES = [
 
 MAX_ASSET_BYTES = 80 * 1024 * 1024
 USER_AGENT = "Tete-seed-builder/1.0"
-SEED_MASK = 0xA5  # must match `SEED_MASK` in crates/firewall-service/src/filescan.rs
+SEED_MASK = 0xA5  # must match `SEED_MASK` in crates/tete-core/src/filescan.rs
 
 
 def http_get(url: str, accept: str = "*/*") -> bytes:

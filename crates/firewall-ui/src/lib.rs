@@ -969,6 +969,36 @@ mod tests {
         assert!(state.hardening_status.get().has_backup);
         assert!(!harness.frame().is_empty());
 
+        // High-impact enforcement controls require explicit confirmation before dispatching.
+        state.apply_hardening(firewall_ipc::HardeningLevel::StrictWorkstation);
+        assert!(matches!(
+            *state.pending_confirm.get(),
+            Some(crate::state::PendingConfirm::ApplyStrictHardening { .. })
+        ));
+        state.confirm_pending();
+        state.apply_wdac_policy(firewall_ipc::EnterprisePolicyMode::Enforce);
+        assert_eq!(
+            *state.pending_confirm.get(),
+            Some(crate::state::PendingConfirm::ApplyWdacEnforce)
+        );
+        state.confirm_pending();
+
+        // Linux capabilities render the Linux Exec Guard controls cleanly and require confirm on Enforce.
+        state.os_capabilities.set(OsHardeningCapabilities {
+            os_edition: "Ubuntu 24.04".into(),
+            supports_wx_data_lock: false,
+            supports_applocker: false,
+            supports_wdac: false,
+            supports_fanotify_exec: true,
+        });
+        state.apply_linux_exec_guard(firewall_ipc::EnterprisePolicyMode::Enforce);
+        assert_eq!(
+            *state.pending_confirm.get(),
+            Some(crate::state::PendingConfirm::ApplyLinuxExecEnforce)
+        );
+        state.confirm_pending();
+        assert!(!harness.frame().is_empty());
+
         let sent = dispatched.borrow();
         assert!(sent.iter().any(|a| matches!(
             a,
@@ -980,6 +1010,25 @@ mod tests {
             a,
             UiAction::SendRequest(ClientRequest::SetSecurityProfile {
                 profile: SecurityProfile::Custom
+            })
+        )));
+        assert!(sent.iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::ApplyHardening {
+                level: firewall_ipc::HardeningLevel::StrictWorkstation,
+                ..
+            })
+        )));
+        assert!(sent.iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::ApplyWdacPolicy {
+                mode: firewall_ipc::EnterprisePolicyMode::Enforce
+            })
+        )));
+        assert!(sent.iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::ApplyLinuxExecGuard {
+                mode: firewall_ipc::EnterprisePolicyMode::Enforce
             })
         )));
     }

@@ -27,7 +27,8 @@ OutputDir=..\..\dist\installer
 OutputBaseFilename=TeteSecurity-{#AppVersion}-Setup-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
-UninstallDisplayIcon={app}\tete.exe
+; `tete-service.exe --install-personal` registers the single authoritative HKLM\...\Uninstall\Tete entry.
+CreateUninstallRegKey=no
 LicenseFile=..\..\LICENSE-MIT
 
 [Languages]
@@ -46,4 +47,4 @@ Filename: "{app}\tete-service.exe"; Parameters: "--install-personal --no-uac"; F
 Filename: "{app}\tete.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{app}\tete-service.exe"; Parameters: "--uninstall-managed"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallTeteService"
+Filename: "{app}\tete-service.exe"; Parameters: "--uninstall-managed --no-uac"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallTeteService"

@@ -300,6 +300,7 @@ pub struct Strings {
     pub btn_install_window: &'static str,
     pub btn_hardening_rollback: &'static str,
     pub enterprise_policy_header: &'static str,
+    pub linux_exec_guard_label: &'static str,
     pub btn_policy_audit: &'static str,
     pub btn_policy_enforce: &'static str,
     pub btn_policy_off: &'static str,
@@ -508,6 +509,7 @@ pub const EN: Strings = Strings {
     btn_install_window: "Install Window (15m)",
     btn_hardening_rollback: "Rollback",
     enterprise_policy_header: "Enterprise App Control (AppLocker / WDAC)",
+    linux_exec_guard_label: "Linux Exec Guard (fanotify):",
     btn_policy_audit: "Audit",
     btn_policy_enforce: "Enforce",
     btn_policy_off: "Off",
@@ -717,6 +719,7 @@ pub const VI: Strings = Strings {
     btn_install_window: "Mở cài đặt (15p)",
     btn_hardening_rollback: "Khôi phục gốc",
     enterprise_policy_header: "Kiểm soát ứng dụng Doanh nghiệp (AppLocker / WDAC)",
+    linux_exec_guard_label: "Khóa thực thi Linux (fanotify):",
     btn_policy_audit: "Kiểm toán (Audit)",
     btn_policy_enforce: "Bật chặn (Enforce)",
     btn_policy_off: "Tắt",
@@ -1351,21 +1354,38 @@ pub fn profile_desc(lang: Lang, profile: SecurityProfile) -> &'static str {
     }
 }
 
-pub fn format_hardening_status(lang: Lang, st: &firewall_ipc::HardeningStatus) -> String {
+pub fn format_hardening_status(
+    lang: Lang,
+    st: &firewall_ipc::HardeningStatus,
+    caps: &firewall_ipc::OsHardeningCapabilities,
+) -> String {
     use firewall_ipc::HardeningLevel;
-    let level_label = match (lang, st.level) {
-        (Lang::Vi, HardeningLevel::Off) => "Chưa bật (Mặc định Windows)",
-        (Lang::Vi, HardeningLevel::SafeDataLock) => {
-            "Khóa an toàn (Downloads/Desktop/Documents/Public)"
-        }
-        (Lang::Vi, HardeningLevel::StrictWorkstation) => "Khóa cực hạn (+ Temp)",
-        (Lang::En, HardeningLevel::Off) => "Off (Windows defaults)",
-        (Lang::En, HardeningLevel::SafeDataLock) => {
-            "Safe Data Lock (Downloads/Desktop/Documents/Public)"
-        }
-        (Lang::En, HardeningLevel::StrictWorkstation) => "Strict Workstation (+ Temp)",
-    };
-    let mut parts = vec![level_label.to_string()];
+    let mut parts = Vec::new();
+    if caps.supports_wx_data_lock || st.level != HardeningLevel::Off || st.has_backup {
+        let level_label = match (lang, st.level) {
+            (Lang::Vi, HardeningLevel::Off) => "Chưa bật (Mặc định Windows)",
+            (Lang::Vi, HardeningLevel::SafeDataLock) => {
+                "Khóa an toàn (Downloads/Desktop/Documents/Public)"
+            }
+            (Lang::Vi, HardeningLevel::StrictWorkstation) => "Khóa cực hạn (+ Temp)",
+            (Lang::En, HardeningLevel::Off) => "Off (Windows defaults)",
+            (Lang::En, HardeningLevel::SafeDataLock) => {
+                "Safe Data Lock (Downloads/Desktop/Documents/Public)"
+            }
+            (Lang::En, HardeningLevel::StrictWorkstation) => "Strict Workstation (+ Temp)",
+        };
+        parts.push(level_label.to_string());
+    } else if caps.supports_fanotify_exec {
+        parts.push(match lang {
+            Lang::Vi => format!("Linux Exec Guard: {}", st.linux_exec_guard_mode.as_str()),
+            Lang::En => format!("Linux Exec Guard: {}", st.linux_exec_guard_mode.as_str()),
+        });
+    } else {
+        parts.push(match lang {
+            Lang::Vi => "Chưa bật".into(),
+            Lang::En => "Off".into(),
+        });
+    }
     if !st.locked_dirs.is_empty() {
         parts.push(match lang {
             Lang::Vi => format!("{} thư mục", st.locked_dirs.len()),
@@ -1387,7 +1407,9 @@ pub fn format_hardening_status(lang: Lang, st: &firewall_ipc::HardeningStatus) -
     if st.wdac_mode != firewall_ipc::EnterprisePolicyMode::Off {
         parts.push(format!("WDAC: {}", st.wdac_mode.as_str()));
     }
-    if st.linux_exec_guard_mode != firewall_ipc::EnterprisePolicyMode::Off {
+    if st.linux_exec_guard_mode != firewall_ipc::EnterprisePolicyMode::Off
+        && (caps.supports_wx_data_lock || !caps.supports_fanotify_exec)
+    {
         parts.push(format!("ExecGuard: {}", st.linux_exec_guard_mode.as_str()));
     }
     parts.join(" · ")

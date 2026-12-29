@@ -29,7 +29,8 @@ pub fn collect_protected_infrastructure_ips() -> HashSet<IpAddr> {
     unsafe {
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
         let mut size: u32 = 16 * 1024;
-        let mut buf = vec![0u8; size as usize];
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        size = (buf.len() * 8) as u32;
         let mut rc = GetAdaptersAddresses(
             AF_UNSPEC.0 as u32,
             flags,
@@ -38,8 +39,8 @@ pub fn collect_protected_infrastructure_ips() -> HashSet<IpAddr> {
             &mut size,
         );
         if rc == ERROR_BUFFER_OVERFLOW.0 && size > 0 && size <= 8 * 1024 * 1024 {
-            buf.resize(size as usize + 512, 0);
-            size = buf.len() as u32;
+            buf.resize((size as usize + 512).div_ceil(8), 0);
+            size = (buf.len() * 8) as u32;
             rc = GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
                 flags,
@@ -108,8 +109,9 @@ pub fn collect_system_arp_and_gateways() -> (HashMap<u32, Ipv4Addr>, Vec<ArpEntr
         let mut size: u32 = 0;
         let rc = GetIpForwardTable(None, &mut size, false);
         if (rc == ERROR_INSUFFICIENT_BUFFER.0 || rc == NO_ERROR.0) && size > 0 {
-            let mut buf = vec![0u8; size as usize + 512];
-            size = buf.len() as u32;
+            let mut buf = vec![0u64; (size as usize + 512).div_ceil(8)];
+            let buf_bytes = buf.len() * 8;
+            size = buf_bytes as u32;
             if GetIpForwardTable(
                 Some(buf.as_mut_ptr() as *mut MIB_IPFORWARDTABLE),
                 &mut size,
@@ -117,8 +119,12 @@ pub fn collect_system_arp_and_gateways() -> (HashMap<u32, Ipv4Addr>, Vec<ArpEntr
             ) == NO_ERROR.0
             {
                 let table = &*(buf.as_ptr() as *const MIB_IPFORWARDTABLE);
-                let rows =
-                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                let rows_offset =
+                    (table.table.as_ptr() as usize).saturating_sub(buf.as_ptr() as usize);
+                let max_rows =
+                    buf_bytes.saturating_sub(rows_offset) / std::mem::size_of_val(&table.table[0]);
+                let count = (table.dwNumEntries as usize).min(max_rows);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
                 for row in rows {
                     if row.dwForwardDest == 0 && row.dwForwardMask == 0 && row.dwForwardNextHop != 0
                     {
@@ -143,8 +149,9 @@ pub fn collect_system_arp_and_gateways() -> (HashMap<u32, Ipv4Addr>, Vec<ArpEntr
         let mut net_size: u32 = 0;
         let rc = GetIpNetTable(None, &mut net_size, false);
         if (rc == ERROR_INSUFFICIENT_BUFFER.0 || rc == NO_ERROR.0) && net_size > 0 {
-            let mut buf = vec![0u8; net_size as usize + 512];
-            net_size = buf.len() as u32;
+            let mut buf = vec![0u64; (net_size as usize + 512).div_ceil(8)];
+            let buf_bytes = buf.len() * 8;
+            net_size = buf_bytes as u32;
             if GetIpNetTable(
                 Some(buf.as_mut_ptr() as *mut MIB_IPNETTABLE),
                 &mut net_size,
@@ -152,8 +159,12 @@ pub fn collect_system_arp_and_gateways() -> (HashMap<u32, Ipv4Addr>, Vec<ArpEntr
             ) == NO_ERROR.0
             {
                 let table = &*(buf.as_ptr() as *const MIB_IPNETTABLE);
-                let rows =
-                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                let rows_offset =
+                    (table.table.as_ptr() as usize).saturating_sub(buf.as_ptr() as usize);
+                let max_rows =
+                    buf_bytes.saturating_sub(rows_offset) / std::mem::size_of_val(&table.table[0]);
+                let count = (table.dwNumEntries as usize).min(max_rows);
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
                 for row in rows {
                     let dw_type = row.Anonymous.dwType;
                     // 3 = MIB_IPNET_TYPE_DYNAMIC, 4 = MIB_IPNET_TYPE_STATIC

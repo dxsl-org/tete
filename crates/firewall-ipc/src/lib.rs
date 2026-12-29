@@ -266,8 +266,8 @@ impl NetworkProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SecurityProfile {
-    Dev,
     #[default]
+    Dev,
     Home,
     Enterprise,
     Custom,
@@ -292,10 +292,10 @@ impl SecurityProfile {
 
     pub fn from_db_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "dev" => SecurityProfile::Dev,
+            "home" => SecurityProfile::Home,
             "enterprise" => SecurityProfile::Enterprise,
             "custom" => SecurityProfile::Custom,
-            _ => SecurityProfile::Home,
+            _ => SecurityProfile::Dev,
         }
     }
 }
@@ -1004,7 +1004,7 @@ pub enum ServerEvent {
         zero_leak_whitelist: bool,
         #[serde(default)]
         block_doh_bypass: bool,
-        #[serde(default)]
+        #[serde(default = "default_true")]
         auto_block_threats: bool,
         #[serde(default)]
         auto_block_heuristics: bool,
@@ -1069,7 +1069,7 @@ pub enum ServerEvent {
         zero_leak_whitelist: bool,
         #[serde(default)]
         block_doh_bypass: bool,
-        #[serde(default)]
+        #[serde(default = "default_true")]
         auto_block_threats: bool,
         #[serde(default)]
         auto_block_heuristics: bool,

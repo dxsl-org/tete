@@ -104,9 +104,32 @@ pub fn compute_file_sha256(path: &Path) -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Snapshot of Windows parent-child process relationships via `CreateToolhelp32Snapshot`.
+fn query_pid_create_time_fast(pid: u32) -> u64 {
+    if pid <= 4 {
+        return 0;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return 0;
+        };
+        let mut create = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ct = if GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user).is_ok() {
+            ((create.dwHighDateTime as u64) << 32) | (create.dwLowDateTime as u64)
+        } else {
+            0
+        };
+        let _ = CloseHandle(h);
+        ct
+    }
+}
+
+/// Snapshot of Windows parent-child process relationships via `CreateToolhelp32Snapshot`,
+/// guarded against PID recycling via `GetProcessTimes` creation timestamps.
 pub struct ProcessLineageTable {
-    entries: HashMap<u32, (String, u32)>,
+    entries: HashMap<u32, (String, u32, u64)>,
     last_refresh: Instant,
 }
 
@@ -145,7 +168,8 @@ impl ProcessLineageTable {
                         .position(|&c| c == 0)
                         .unwrap_or(pe.szExeFile.len());
                     let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-                    map.insert(pe.th32ProcessID, (name, pe.th32ParentProcessID));
+                    let ct = query_pid_create_time_fast(pe.th32ProcessID);
+                    map.insert(pe.th32ProcessID, (name, pe.th32ParentProcessID, ct));
                     if Process32NextW(snap, &mut pe).is_err() {
                         break;
                     }
@@ -157,8 +181,13 @@ impl ProcessLineageTable {
     }
 
     pub fn parent_name_of(&self, pid: u32) -> Option<String> {
-        let &(_, ppid) = self.entries.get(&pid)?;
-        self.entries.get(&ppid).map(|(name, _)| name.clone())
+        let &(_, ppid, child_ct) = self.entries.get(&pid)?;
+        let (parent_name, _, parent_ct) = self.entries.get(&ppid)?;
+        // Reject recycled parent PIDs created strictly after the child process started.
+        if child_ct > 0 && *parent_ct > 0 && *parent_ct > child_ct {
+            return None;
+        }
+        Some(parent_name.clone())
     }
 }
 

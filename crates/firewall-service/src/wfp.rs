@@ -343,6 +343,14 @@ pub fn layers_for_direction(direction: RuleDirection) -> Vec<GUID> {
 ///   reaps all provider, sublayer, and filter objects if the process exits or crashes.
 /// - `persistent == true` (Managed Mode): Registers `FWPM_*_FLAG_PERSISTENT` objects so blocking
 ///   rules stay enforced across service restarts and early boot until explicit Admin uninstall/teardown.
+struct EphemeralFilterScope<'a>(&'a std::cell::Cell<bool>);
+
+impl Drop for EphemeralFilterScope<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 pub struct WfpEngine {
     handle: HANDLE,
     net_event_handle: Option<HANDLE>,
@@ -351,6 +359,7 @@ pub struct WfpEngine {
     auto_ip_filter_ids: HashMap<IpAddr, Vec<u64>>,
     session_allow_filter_ids: HashMap<String, Vec<u64>>,
     persistent: bool,
+    ephemeral_override: std::cell::Cell<bool>,
 }
 
 // SAFETY: All WFP calls are serialized by the engine owning `WfpEngine`.
@@ -589,7 +598,13 @@ impl WfpEngine {
             // Capture any pre-existing persistent filters so the next `sync_rules` atomically
             // replaces them without leaving a wide-open gap during boot/DNS resolution.
             let active_filter_ids = if persistent {
-                Self::enumerate_tagged_filter_ids(handle).unwrap_or_default()
+                match Self::enumerate_tagged_filter_ids(handle) {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        let _ = FwpmEngineClose0(handle);
+                        return Err(err);
+                    }
+                }
             } else {
                 Vec::new()
             };
@@ -628,6 +643,7 @@ impl WfpEngine {
                 auto_ip_filter_ids: HashMap::new(),
                 session_allow_filter_ids: HashMap::new(),
                 persistent,
+                ephemeral_override: std::cell::Cell::new(false),
             })
         }
     }
@@ -802,71 +818,80 @@ impl WfpEngine {
                     }
                 }
 
-                // 6. Auto-blocked Threat Intel / Inbound-Attack IPs (weight 13 > Allow 10).
-                for ip in &options.auto_blocked_ips {
-                    let start = new_ids.len();
-                    if let Err(e) = self.add_ip_string_filters(
-                        &ip.to_string(),
-                        RuleAction::Block,
-                        RuleDirection::Both,
-                        WEIGHT_QUARANTINE_BLOCK,
-                        &mut new_ids,
-                    ) {
-                        tracing::warn!(%ip, error = %e, "Skipping WFP auto-blocked IP filter");
-                    } else if new_ids.len() > start {
-                        for &id in &new_ids[start..] {
-                            new_block_filters.insert(
-                                id,
-                                BlockFilterMeta {
-                                    rule_id: None,
-                                    reason: format!("Auto-blocked IP ({ip})"),
-                                    is_zero_leak: false,
-                                },
-                            );
-                        }
-                        new_auto_ip_ids.insert(*ip, new_ids[start..].to_vec());
-                    }
-                }
+                // 6–7b. Ephemeral runtime filters (auto-blocked IPs, temporary quarantine blocks,
+                // and session-only "Allow Once" permits) MUST NOT carry `FWPM_FILTER_FLAG_PERSISTENT`
+                // so transient runtime blocks/permits never survive a reboot in BFE.
+                {
+                    self.ephemeral_override.set(true);
+                    let _ephemeral_guard = EphemeralFilterScope(&self.ephemeral_override);
 
-                // 7. Temporary Alert Mode & runtime threat quarantine blocks (weight 13 > Allow 10, both directions).
-                for app_path in quarantine_apps {
-                    let start = new_ids.len();
-                    if let Err(e) = self.add_app_rule_filters(
-                        app_path,
-                        RuleAction::Block,
-                        RuleDirection::Both,
-                        WEIGHT_QUARANTINE_BLOCK,
-                        &mut new_ids,
-                    ) {
-                        tracing::warn!(%app_path, error = %e, "Skipping WFP quarantine filter for path");
-                    } else if new_ids.len() > start {
-                        for &id in &new_ids[start..] {
-                            new_block_filters.insert(
-                                id,
-                                BlockFilterMeta {
-                                    rule_id: None,
-                                    reason: "Quarantined app".into(),
-                                    is_zero_leak: false,
-                                },
-                            );
+                    // 6. Auto-blocked Threat Intel / Inbound-Attack IPs (weight 13 > Allow 10).
+                    for ip in &options.auto_blocked_ips {
+                        let start = new_ids.len();
+                        if let Err(e) = self.add_ip_string_filters(
+                            &ip.to_string(),
+                            RuleAction::Block,
+                            RuleDirection::Both,
+                            WEIGHT_QUARANTINE_BLOCK,
+                            &mut new_ids,
+                        ) {
+                            tracing::warn!(%ip, error = %e, "Skipping WFP auto-blocked IP filter");
+                        } else if new_ids.len() > start {
+                            for &id in &new_ids[start..] {
+                                new_block_filters.insert(
+                                    id,
+                                    BlockFilterMeta {
+                                        rule_id: None,
+                                        reason: format!("Auto-blocked IP ({ip})"),
+                                        is_zero_leak: false,
+                                    },
+                                );
+                            }
+                            new_auto_ip_ids.insert(*ip, new_ids[start..].to_vec());
                         }
-                        new_quarantine_ids.insert(app_path.clone(), new_ids[start..].to_vec());
                     }
-                }
 
-                // 7b. Session-only "Allow Once" permits (weight 10, not persisted in SQLite).
-                for app_path in session_allow_apps {
-                    let start = new_ids.len();
-                    if let Err(e) = self.add_app_rule_filters(
-                        app_path,
-                        RuleAction::Allow,
-                        RuleDirection::Both,
-                        WEIGHT_EXPLICIT_ALLOW,
-                        &mut new_ids,
-                    ) {
-                        tracing::warn!(%app_path, error = %e, "Skipping WFP session-allow filter");
-                    } else if new_ids.len() > start {
-                        new_session_allow_ids.insert(app_path.clone(), new_ids[start..].to_vec());
+                    // 7. Temporary Alert Mode & runtime threat quarantine blocks (weight 13 > Allow 10, both directions).
+                    for app_path in quarantine_apps {
+                        let start = new_ids.len();
+                        if let Err(e) = self.add_app_rule_filters(
+                            app_path,
+                            RuleAction::Block,
+                            RuleDirection::Both,
+                            WEIGHT_QUARANTINE_BLOCK,
+                            &mut new_ids,
+                        ) {
+                            tracing::warn!(%app_path, error = %e, "Skipping WFP quarantine filter for path");
+                        } else if new_ids.len() > start {
+                            for &id in &new_ids[start..] {
+                                new_block_filters.insert(
+                                    id,
+                                    BlockFilterMeta {
+                                        rule_id: None,
+                                        reason: "Quarantined app".into(),
+                                        is_zero_leak: false,
+                                    },
+                                );
+                            }
+                            new_quarantine_ids.insert(app_path.clone(), new_ids[start..].to_vec());
+                        }
+                    }
+
+                    // 7b. Session-only "Allow Once" permits (weight 10, not persisted in SQLite).
+                    for app_path in session_allow_apps {
+                        let start = new_ids.len();
+                        if let Err(e) = self.add_app_rule_filters(
+                            app_path,
+                            RuleAction::Allow,
+                            RuleDirection::Both,
+                            WEIGHT_EXPLICIT_ALLOW,
+                            &mut new_ids,
+                        ) {
+                            tracing::warn!(%app_path, error = %e, "Skipping WFP session-allow filter");
+                        } else if new_ids.len() > start {
+                            new_session_allow_ids
+                                .insert(app_path.clone(), new_ids[start..].to_vec());
+                        }
                     }
                 }
 
@@ -1031,33 +1056,38 @@ impl WfpEngine {
                     }
                 }
 
-                for ip in &added_ips {
-                    let mut ids = Vec::new();
-                    if let Err(e) = self.add_ip_string_filters(
-                        &ip.to_string(),
-                        RuleAction::Block,
-                        RuleDirection::Both,
-                        WEIGHT_QUARANTINE_BLOCK,
-                        &mut ids,
-                    ) {
-                        tracing::warn!(%ip, error = %e, "Skipping incremental WFP auto-blocked IP filter");
-                    } else if !ids.is_empty() {
-                        added_ip_entries.push((*ip, ids));
-                    }
-                }
+                {
+                    self.ephemeral_override.set(true);
+                    let _ephemeral_guard = EphemeralFilterScope(&self.ephemeral_override);
 
-                for app in &added_apps {
-                    let mut ids = Vec::new();
-                    if let Err(e) = self.add_app_rule_filters(
-                        app,
-                        RuleAction::Block,
-                        RuleDirection::Both,
-                        WEIGHT_QUARANTINE_BLOCK,
-                        &mut ids,
-                    ) {
-                        tracing::warn!(%app, error = %e, "Skipping incremental WFP quarantine filter");
-                    } else if !ids.is_empty() {
-                        added_app_entries.push((app.clone(), ids));
+                    for ip in &added_ips {
+                        let mut ids = Vec::new();
+                        if let Err(e) = self.add_ip_string_filters(
+                            &ip.to_string(),
+                            RuleAction::Block,
+                            RuleDirection::Both,
+                            WEIGHT_QUARANTINE_BLOCK,
+                            &mut ids,
+                        ) {
+                            tracing::warn!(%ip, error = %e, "Skipping incremental WFP auto-blocked IP filter");
+                        } else if !ids.is_empty() {
+                            added_ip_entries.push((*ip, ids));
+                        }
+                    }
+
+                    for app in &added_apps {
+                        let mut ids = Vec::new();
+                        if let Err(e) = self.add_app_rule_filters(
+                            app,
+                            RuleAction::Block,
+                            RuleDirection::Both,
+                            WEIGHT_QUARANTINE_BLOCK,
+                            &mut ids,
+                        ) {
+                            tracing::warn!(%app, error = %e, "Skipping incremental WFP quarantine filter");
+                        } else if !ids.is_empty() {
+                            added_app_entries.push((app.clone(), ids));
+                        }
                     }
                 }
 
@@ -1653,7 +1683,7 @@ impl WfpEngine {
                 name: PWSTR(name_w.as_mut_ptr()),
                 description: PWSTR::null(),
             },
-            flags: if self.persistent {
+            flags: if self.persistent && !self.ephemeral_override.get() {
                 FWPM_FILTER_FLAG_PERSISTENT
             } else {
                 FWPM_FILTER_FLAGS::default()
