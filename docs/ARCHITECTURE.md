@@ -28,7 +28,7 @@ The Cargo workspace is modularized into 4 crates so pure detection logic and UI 
 - `crates/firewall-ipc`: shared wire types, CIDR/IP parsers, and NDJSON framing.
 - `crates/tete-core`: zero-Win32 core engine (`behavior`, `db`, `engine/`, `filescan`, `intrusion`, `logging`, `threat_intel`, `trust_types`, `types`, `yara/`), 5 cross-platform traits (`FirewallBackend`, `TelemetrySource`, `TrustVerifier`, `PersistenceScanner`, `HostPlatform`), and admin-free `MockPlatform` integration tests.
 - `crates/tete-platform-linux`: Linux backend (`tete-service-linux`) implementing the 5 traits via `/proc` telemetry & resource monitor (`sysres`), `fanotify` Vault Guard, atomic `nftables` (`table inet tete` + `socket cgroupv2` per-app rules), package-ownership trust (`dpkg`/`rpm`/`pacman`), `systemd`/XDG/cron/`ld.so.preload` persistence scanners, Unix Domain Socket IPC (`SO_PEERCRED`), and a hardened `tools/systemd/tete-service-linux.service` unit template.
-- `crates/firewall-service`: Windows adapter (`tete-service.exe`) implementing WFP, ETW, SCM, Authenticode, Named Pipe server, and platform hooks.
+- `crates/firewall-service`: Windows adapter (`tete-service.exe`) implementing WFP, ETW, SCM, Authenticode, Named Pipe server, OS Hardening (`hardening.rs`: NTFS `(D;OIIO;0x20;;;BU)` W^X Data Lock, DLL/WSH lock, backup/rollback), Enterprise AppLocker/WDAC orchestration (`enterprise_policy.rs`), and platform hooks.
 - `crates/firewall-ui`: Lipos desktop client (`tete.exe`) with all Win32 desktop integration (`Shell_NotifyIconW`, `ShellExecuteW`, Named Pipe client, single-instance mutex, OS locale, Explorer reveal) isolated under `src/platform/`.
 
 ```text

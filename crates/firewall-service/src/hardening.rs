@@ -424,7 +424,8 @@ fn delete_hklm_value(subkey: &str, value_name: &str) {
     }
 }
 
-fn backup_to_status(b: &HardeningBackup) -> HardeningStatus {
+fn backup_to_status(b: &HardeningBackup, data_dir: &Path) -> HardeningStatus {
+    let ent = crate::enterprise_policy::load_state(data_dir);
     HardeningStatus {
         level: b.level,
         locked_dirs: b.folders.iter().map(|f| f.path.clone()).collect(),
@@ -433,13 +434,24 @@ fn backup_to_status(b: &HardeningBackup) -> HardeningStatus {
         has_backup: true,
         install_window_until: b.install_window_until,
         preflight_apps: b.preflight_apps.clone(),
+        applocker_mode: ent.applocker_mode,
+        wdac_mode: ent.wdac_mode,
+        wdac_reboot_required: ent.wdac_reboot_required,
+        linux_exec_guard_mode: firewall_ipc::EnterprisePolicyMode::Off,
     }
 }
 
 pub fn current_status(data_dir: &Path) -> HardeningStatus {
-    load_backup(data_dir)
-        .map(|b| backup_to_status(&b))
-        .unwrap_or_default()
+    if let Some(b) = load_backup(data_dir) {
+        return backup_to_status(&b, data_dir);
+    }
+    let ent = crate::enterprise_policy::load_state(data_dir);
+    HardeningStatus {
+        applocker_mode: ent.applocker_mode,
+        wdac_mode: ent.wdac_mode,
+        wdac_reboot_required: ent.wdac_reboot_required,
+        ..HardeningStatus::default()
+    }
 }
 
 pub fn run_preflight(data_dir: &Path) -> Result<HardeningStatus, String> {
@@ -539,7 +551,7 @@ pub fn apply_hardening(
         let _ = write_hklm_dword(REG_WSH_SETTINGS, "Enabled", 0);
     }
 
-    let status = backup_to_status(&backup);
+    let status = backup_to_status(&backup, data_dir);
     Ok((
         status,
         format!(
@@ -570,7 +582,7 @@ pub fn open_install_window(
     backup.install_window_until = Some(now_unix().saturating_add((clamped as i64) * 60));
     save_backup(data_dir, &backup)?;
     Ok((
-        backup_to_status(&backup),
+        backup_to_status(&backup, data_dir),
         format!(
             "Admin Install Window opened for {clamped} min (folders will re-lock automatically)."
         ),
@@ -593,7 +605,7 @@ pub fn check_install_window_expiry(data_dir: &Path, now: i64) -> Option<Hardenin
     }
     backup.install_window_until = None;
     let _ = save_backup(data_dir, &backup);
-    Some(backup_to_status(&backup))
+    Some(backup_to_status(&backup, data_dir))
 }
 
 pub fn rollback_hardening(data_dir: &Path) -> Result<(HardeningStatus, String), String> {
@@ -623,6 +635,7 @@ pub fn rollback_hardening(data_dir: &Path) -> Result<(HardeningStatus, String), 
         }
     }
     let _ = std::fs::remove_file(backup_path(data_dir));
+    crate::enterprise_policy::rollback_enterprise_policies(data_dir);
     Ok((
         HardeningStatus::default(),
         format!("OS Hardening rolled back: restored {restored} folder ACL(s) and original registry values."),

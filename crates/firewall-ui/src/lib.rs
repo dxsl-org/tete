@@ -960,6 +960,10 @@ mod tests {
                 has_backup: true,
                 install_window_until: None,
                 preflight_apps: vec!["Code.exe".into()],
+                applocker_mode: firewall_ipc::EnterprisePolicyMode::Audit,
+                wdac_mode: firewall_ipc::EnterprisePolicyMode::Audit,
+                wdac_reboot_required: true,
+                linux_exec_guard_mode: firewall_ipc::EnterprisePolicyMode::Off,
             },
         });
         assert!(state.hardening_status.get().has_backup);

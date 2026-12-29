@@ -274,6 +274,34 @@ impl HardeningLevel {
     }
 }
 
+/// Enforcement mode for OS-level application-control policies (AppLocker, WDAC, Linux fanotify exec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EnterprisePolicyMode {
+    #[default]
+    Off,
+    Audit,
+    Enforce,
+}
+
+impl EnterprisePolicyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnterprisePolicyMode::Off => "off",
+            EnterprisePolicyMode::Audit => "audit",
+            EnterprisePolicyMode::Enforce => "enforce",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "audit" => EnterprisePolicyMode::Audit,
+            "enforce" => EnterprisePolicyMode::Enforce,
+            _ => EnterprisePolicyMode::Off,
+        }
+    }
+}
+
 /// Live state of OS W^X hardening, backup snapshot, pre-flight app inventory, and install window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HardeningStatus {
@@ -284,6 +312,14 @@ pub struct HardeningStatus {
     pub has_backup: bool,
     pub install_window_until: Option<i64>,
     pub preflight_apps: Vec<String>,
+    #[serde(default)]
+    pub applocker_mode: EnterprisePolicyMode,
+    #[serde(default)]
+    pub wdac_mode: EnterprisePolicyMode,
+    #[serde(default)]
+    pub wdac_reboot_required: bool,
+    #[serde(default)]
+    pub linux_exec_guard_mode: EnterprisePolicyMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -692,6 +728,15 @@ pub enum ClientRequest {
         minutes: u32,
     },
     RollbackHardening,
+    ApplyAppLockerPolicy {
+        mode: EnterprisePolicyMode,
+    },
+    ApplyWdacPolicy {
+        mode: EnterprisePolicyMode,
+    },
+    ApplyLinuxExecGuard {
+        mode: EnterprisePolicyMode,
+    },
     SetManagedMode {
         enabled: bool,
     },
@@ -1146,6 +1191,15 @@ mod tests {
             ClientRequest::RunHardeningPreflight,
             ClientRequest::OpenInstallWindow { minutes: 15 },
             ClientRequest::RollbackHardening,
+            ClientRequest::ApplyAppLockerPolicy {
+                mode: EnterprisePolicyMode::Audit,
+            },
+            ClientRequest::ApplyWdacPolicy {
+                mode: EnterprisePolicyMode::Audit,
+            },
+            ClientRequest::ApplyLinuxExecGuard {
+                mode: EnterprisePolicyMode::Enforce,
+            },
             ClientRequest::ScanAutoruns,
             ClientRequest::UpdateMalwareFeed {
                 auth_key: Some("k".repeat(32)),

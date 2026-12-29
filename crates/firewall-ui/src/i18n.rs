@@ -299,6 +299,11 @@ pub struct Strings {
     pub btn_hardening_strict: &'static str,
     pub btn_install_window: &'static str,
     pub btn_hardening_rollback: &'static str,
+    pub enterprise_policy_header: &'static str,
+    pub btn_policy_audit: &'static str,
+    pub btn_policy_enforce: &'static str,
+    pub btn_policy_off: &'static str,
+    pub wdac_reboot_notice: &'static str,
     pub toast_launching_elevated: &'static str,
     pub toast_admin_required: &'static str,
     pub toast_launching_admin_console: &'static str,
@@ -502,6 +507,11 @@ pub const EN: Strings = Strings {
     btn_hardening_strict: "Strict Lock (+Temp)",
     btn_install_window: "Install Window (15m)",
     btn_hardening_rollback: "Rollback",
+    enterprise_policy_header: "Enterprise App Control (AppLocker / WDAC)",
+    btn_policy_audit: "Audit",
+    btn_policy_enforce: "Enforce",
+    btn_policy_off: "Off",
+    wdac_reboot_notice: "WDAC policy changed — reboot Windows to complete activation or removal.",
     toast_launching_elevated: "Launching elevated WFP Firewall Service...",
     toast_admin_required:
         "Managed Mode: Administrator privilege required — click 'Unlock Admin (UAC)'",
@@ -706,6 +716,11 @@ pub const VI: Strings = Strings {
     btn_hardening_strict: "Khóa cực hạn (+Temp)",
     btn_install_window: "Mở cài đặt (15p)",
     btn_hardening_rollback: "Khôi phục gốc",
+    enterprise_policy_header: "Kiểm soát ứng dụng Doanh nghiệp (AppLocker / WDAC)",
+    btn_policy_audit: "Kiểm toán (Audit)",
+    btn_policy_enforce: "Bật chặn (Enforce)",
+    btn_policy_off: "Tắt",
+    wdac_reboot_notice: "Đã thay đổi chính sách WDAC — nên khởi động lại Windows để áp dụng/gỡ bỏ hoàn toàn.",
     toast_launching_elevated: "Đang khởi chạy dịch vụ tường lửa WFP với quyền Quản trị...",
     toast_admin_required:
         "Chế độ Quản lý: Cần quyền Quản trị (Admin) — bấm 'Mở khóa Quản trị (Admin)'",
@@ -1365,6 +1380,15 @@ pub fn format_hardening_status(lang: Lang, st: &firewall_ipc::HardeningStatus) -
     }
     if st.wsh_disabled {
         parts.push("WSH OFF".into());
+    }
+    if st.applocker_mode != firewall_ipc::EnterprisePolicyMode::Off {
+        parts.push(format!("AppLocker: {}", st.applocker_mode.as_str()));
+    }
+    if st.wdac_mode != firewall_ipc::EnterprisePolicyMode::Off {
+        parts.push(format!("WDAC: {}", st.wdac_mode.as_str()));
+    }
+    if st.linux_exec_guard_mode != firewall_ipc::EnterprisePolicyMode::Off {
+        parts.push(format!("ExecGuard: {}", st.linux_exec_guard_mode.as_str()));
     }
     parts.join(" · ")
 }

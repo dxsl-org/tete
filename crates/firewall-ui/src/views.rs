@@ -2090,7 +2090,119 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                                     move || s.rollback_hardening()
                                 }),
                         )),
-                ),
+                )
+                .child(When::new(
+                    state.security_profile.map(|p| {
+                        matches!(
+                            *p,
+                            firewall_ipc::SecurityProfile::Enterprise
+                                | firewall_ipc::SecurityProfile::Custom
+                        )
+                    }),
+                    FlexBox::column()
+                        .width(Length::Fill)
+                        .gap(6.0)
+                        .child(
+                            Text::new(t(state, |s| s.enterprise_policy_header))
+                                .font_size(11.0)
+                                .font_weight(FontWeight::SemiBold)
+                                .color(palette::CYAN_RX),
+                        )
+                        .child(
+                            FlexBox::row()
+                                .width(Length::Fill)
+                                .align_items(AlignItems::Center)
+                                .gap(6.0)
+                                .child(
+                                    Text::new("AppLocker:")
+                                        .font_size(11.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .child(
+                                    Button::new(t(state, |s| s.btn_policy_audit))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || {
+                                                s.apply_applocker_policy(
+                                                    firewall_ipc::EnterprisePolicyMode::Audit,
+                                                )
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(t(state, |s| s.btn_policy_enforce))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || {
+                                                s.apply_applocker_policy(
+                                                    firewall_ipc::EnterprisePolicyMode::Enforce,
+                                                )
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(t(state, |s| s.btn_policy_off))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || {
+                                                s.apply_applocker_policy(
+                                                    firewall_ipc::EnterprisePolicyMode::Off,
+                                                )
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Text::new("  WDAC:")
+                                        .font_size(11.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .child(
+                                    Button::new(t(state, |s| s.btn_policy_audit))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || {
+                                                s.apply_wdac_policy(
+                                                    firewall_ipc::EnterprisePolicyMode::Audit,
+                                                )
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(t(state, |s| s.btn_policy_enforce))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || {
+                                                s.apply_wdac_policy(
+                                                    firewall_ipc::EnterprisePolicyMode::Enforce,
+                                                )
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(t(state, |s| s.btn_policy_off))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || {
+                                                s.apply_wdac_policy(
+                                                    firewall_ipc::EnterprisePolicyMode::Off,
+                                                )
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(When::new(
+                            state.hardening_status.map(|st| st.wdac_reboot_required),
+                            Text::new(t(state, |s| s.wdac_reboot_notice))
+                                .font_size(11.0)
+                                .color(palette::AMBER_ALERT),
+                        )),
+                )),
         )
         .padding(10.0)
         .background(palette::BG_SURFACE)

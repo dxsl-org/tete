@@ -278,6 +278,22 @@ impl HostPlatform for WindowsHostPlatform {
         crate::hardening::check_install_window_expiry(data_dir, now_unix)
     }
 
+    fn apply_applocker_policy(
+        &self,
+        data_dir: &Path,
+        mode: firewall_ipc::EnterprisePolicyMode,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        crate::enterprise_policy::apply_applocker_policy(data_dir, mode)
+    }
+
+    fn apply_wdac_policy(
+        &self,
+        data_dir: &Path,
+        mode: firewall_ipc::EnterprisePolicyMode,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        crate::enterprise_policy::apply_wdac_policy(data_dir, mode)
+    }
+
     fn update_malware_feed(
         &self,
         scanner: &FileScanner,

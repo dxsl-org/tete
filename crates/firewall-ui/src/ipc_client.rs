@@ -772,7 +772,10 @@ async fn handle_local_fallback_request(
         }
         ClientRequest::ApplyHardening { .. }
         | ClientRequest::OpenInstallWindow { .. }
-        | ClientRequest::RollbackHardening => {
+        | ClientRequest::RollbackHardening
+        | ClientRequest::ApplyAppLockerPolicy { .. }
+        | ClientRequest::ApplyWdacPolicy { .. }
+        | ClientRequest::ApplyLinuxExecGuard { .. } => {
             on_event(ServerEvent::OperationResult {
                 ok: false,
                 message: "Elevate WFP Service (Admin) to apply or roll back OS W^X hardening."

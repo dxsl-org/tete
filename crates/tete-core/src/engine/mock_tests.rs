@@ -278,6 +278,7 @@ impl HostPlatform for MockHost {
             has_backup: level != firewall_ipc::HardeningLevel::Off,
             install_window_until: None,
             preflight_apps: vec![],
+            ..Default::default()
         };
         Ok((st.hardening.clone(), "mock hardening applied".into()))
     }
@@ -294,9 +295,39 @@ impl HostPlatform for MockHost {
         &self,
         _data_dir: &Path,
     ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        self.state.lock().unwrap().hardening = firewall_ipc::HardeningStatus::default();
+        Ok((
+            self.state.lock().unwrap().hardening.clone(),
+            "mock rolled back".into(),
+        ))
+    }
+    fn apply_applocker_policy(
+        &self,
+        _data_dir: &Path,
+        mode: firewall_ipc::EnterprisePolicyMode,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
         let mut st = self.state.lock().unwrap();
-        st.hardening = firewall_ipc::HardeningStatus::default();
-        Ok((st.hardening.clone(), "mock rolled back".into()))
+        st.hardening.applocker_mode = mode;
+        Ok((st.hardening.clone(), "mock applocker".into()))
+    }
+    fn apply_wdac_policy(
+        &self,
+        _data_dir: &Path,
+        mode: firewall_ipc::EnterprisePolicyMode,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        let mut st = self.state.lock().unwrap();
+        st.hardening.wdac_mode = mode;
+        st.hardening.wdac_reboot_required = mode != firewall_ipc::EnterprisePolicyMode::Off;
+        Ok((st.hardening.clone(), "mock wdac".into()))
+    }
+    fn apply_linux_exec_guard(
+        &self,
+        _data_dir: &Path,
+        mode: firewall_ipc::EnterprisePolicyMode,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        let mut st = self.state.lock().unwrap();
+        st.hardening.linux_exec_guard_mode = mode;
+        Ok((st.hardening.clone(), "mock linux exec guard".into()))
     }
     fn check_install_window_expiry(
         &self,
@@ -1066,4 +1097,44 @@ async fn mock_hardening_apply_install_window_expiry_and_rollback() {
         .await;
     assert_eq!(h.host.lock().unwrap().hardening.level, HardeningLevel::Off);
     assert!(!h.host.lock().unwrap().hardening.has_backup);
+
+    // Enterprise AppLocker / WDAC / Linux exec guard transitions.
+    use firewall_ipc::EnterprisePolicyMode;
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::ApplyAppLockerPolicy {
+                mode: EnterprisePolicyMode::Audit,
+            },
+        )
+        .await;
+    assert_eq!(
+        h.host.lock().unwrap().hardening.applocker_mode,
+        EnterprisePolicyMode::Audit
+    );
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::ApplyWdacPolicy {
+                mode: EnterprisePolicyMode::Enforce,
+            },
+        )
+        .await;
+    assert_eq!(
+        h.host.lock().unwrap().hardening.wdac_mode,
+        EnterprisePolicyMode::Enforce
+    );
+    assert!(h.host.lock().unwrap().hardening.wdac_reboot_required);
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::ApplyLinuxExecGuard {
+                mode: EnterprisePolicyMode::Enforce,
+            },
+        )
+        .await;
+    assert_eq!(
+        h.host.lock().unwrap().hardening.linux_exec_guard_mode,
+        EnterprisePolicyMode::Enforce
+    );
 }

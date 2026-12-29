@@ -6,7 +6,61 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use firewall_ipc::EnterprisePolicyMode;
+use tete_core::trust_types::SignatureStatus;
 use tete_core::types::SensitiveFileEvent;
+
+/// Decision returned by the Linux `FAN_OPEN_EXEC_PERM` policy evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecDecision {
+    Allow,
+    AuditAlert,
+    Deny,
+}
+
+/// Evaluate whether a Linux binary execution should be allowed, audited, or denied
+/// under the active `EnterprisePolicyMode`.
+pub fn evaluate_linux_exec_permission(
+    path: &str,
+    mode: EnterprisePolicyMode,
+    trust: &SignatureStatus,
+) -> ExecDecision {
+    if mode == EnterprisePolicyMode::Off {
+        return ExecDecision::Allow;
+    }
+    if matches!(trust, SignatureStatus::Signed { .. }) {
+        return ExecDecision::Allow;
+    }
+    let lower = path.trim().to_lowercase();
+    let in_sys_bin = [
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/bin/",
+        "/sbin/",
+        "/usr/lib/",
+        "/lib/",
+        "/lib64/",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p));
+    if in_sys_bin && !matches!(trust, SignatureStatus::Invalid { .. }) {
+        return ExecDecision::Allow;
+    }
+    match mode {
+        EnterprisePolicyMode::Audit => ExecDecision::AuditAlert,
+        EnterprisePolicyMode::Enforce => ExecDecision::Deny,
+        EnterprisePolicyMode::Off => ExecDecision::Allow,
+    }
+}
+
+/// Encode Linux `struct fanotify_response { fd: i32, response: u32 }` (`FAN_ALLOW=1`, `FAN_DENY=2`).
+pub fn encode_fanotify_response(fd: i32, allow: bool) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&fd.to_ne_bytes());
+    let resp: u32 = if allow { 0x01 } else { 0x02 };
+    out[4..8].copy_from_slice(&resp.to_ne_bytes());
+    out
+}
 
 /// Minimum size of Linux `struct fanotify_event_metadata` (ABI v3).
 pub const FANOTIFY_METADATA_SIZE: usize = 24;
@@ -268,6 +322,238 @@ impl FanotifyVaultGuard {
     pub fn stop(&mut self) {}
 }
 
+/// Permission-based Linux `fanotify` (`FAN_CLASS_CONTENT` + `FAN_OPEN_EXEC_PERM`) guard
+/// allowing or denying untrusted binary execution at the kernel boundary (fail-open on exit).
+#[cfg(target_os = "linux")]
+pub struct FanotifyExecGuard {
+    mode: Arc<std::sync::atomic::AtomicU8>,
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+fn mode_to_u8(mode: EnterprisePolicyMode) -> u8 {
+    match mode {
+        EnterprisePolicyMode::Off => 0,
+        EnterprisePolicyMode::Audit => 1,
+        EnterprisePolicyMode::Enforce => 2,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn u8_to_mode(v: u8) -> EnterprisePolicyMode {
+    match v {
+        1 => EnterprisePolicyMode::Audit,
+        2 => EnterprisePolicyMode::Enforce,
+        _ => EnterprisePolicyMode::Off,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl FanotifyExecGuard {
+    pub fn start(initial_mode: EnterprisePolicyMode) -> Result<Self, String> {
+        use std::collections::HashSet;
+        use std::ffi::CString;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use tete_core::platform::TrustVerifier;
+
+        const FAN_CLASS_CONTENT: libc::c_uint = 0x0000_0004;
+        const FAN_CLOEXEC: libc::c_uint = 0x0000_0001;
+        const FAN_NONBLOCK: libc::c_uint = 0x0000_0002;
+        const FAN_MARK_ADD: libc::c_uint = 0x0000_0001;
+        const FAN_MARK_MOUNT: libc::c_uint = 0x0000_0010;
+        const FAN_OPEN_EXEC_PERM: u64 = 0x0004_0000;
+
+        let fan_fd = unsafe {
+            libc::fanotify_init(
+                FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK,
+                (libc::O_RDONLY | libc::O_LARGEFILE) as libc::c_uint,
+            )
+        };
+        if fan_fd < 0 {
+            return Err(format!(
+                "fanotify_init(CONTENT) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let mut marked_devs = HashSet::new();
+        let mut marked_any = false;
+        let mut last_err = None;
+        for mount in ["/home", "/tmp"] {
+            let Ok(meta) = std::fs::metadata(mount) else {
+                continue;
+            };
+            if !marked_devs.insert(meta.dev()) {
+                continue;
+            }
+            let Ok(c_path) = CString::new(mount) else {
+                continue;
+            };
+            let rc = unsafe {
+                libc::fanotify_mark(
+                    fan_fd,
+                    FAN_MARK_ADD | FAN_MARK_MOUNT,
+                    FAN_OPEN_EXEC_PERM,
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                )
+            };
+            if rc == 0 {
+                marked_any = true;
+            } else {
+                last_err = Some(std::io::Error::last_os_error().to_string());
+            }
+        }
+        if !marked_any {
+            unsafe {
+                libc::close(fan_fd);
+            }
+            return Err(format!(
+                "fanotify_mark(OPEN_EXEC_PERM) failed: {}",
+                last_err.unwrap_or_else(|| "no mounts marked".into())
+            ));
+        }
+
+        let mode = Arc::new(AtomicU8::new(mode_to_u8(initial_mode)));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+        let mode_bg = Arc::clone(&mode);
+        let stop_bg = Arc::clone(&stop_flag);
+        let run_bg = Arc::clone(&running);
+        let self_pid = std::process::id();
+        let trust = crate::trust::LinuxTrustVerifier::new();
+
+        let worker = std::thread::Builder::new()
+            .name("tete-linux-fanotify-exec".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; 8 * 1024];
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let mut pfd = libc::pollfd {
+                        fd: fan_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let prc = unsafe { libc::poll(&mut pfd, 1, 250) };
+                    if prc <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                        continue;
+                    }
+                    let n = unsafe {
+                        libc::read(fan_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        continue;
+                    }
+                    let cur_mode = u8_to_mode(mode_bg.load(Ordering::Relaxed));
+                    for rec in parse_fanotify_metadata_records(&buf[..n as usize]) {
+                        if rec.fd < 0 {
+                            continue;
+                        }
+                        let mut allow = true;
+                        if rec.pid > 0 && rec.pid as u32 != self_pid {
+                            if let Ok(resolved) =
+                                std::fs::read_link(format!("/proc/self/fd/{}", rec.fd))
+                            {
+                                let path_str = resolved.to_string_lossy();
+                                let sig = trust.verify_signature(Path::new(path_str.as_ref()));
+                                match evaluate_linux_exec_permission(&path_str, cur_mode, &sig) {
+                                    ExecDecision::Allow => allow = true,
+                                    ExecDecision::AuditAlert => {
+                                        tracing::warn!(
+                                            pid = rec.pid,
+                                            path = %path_str,
+                                            "Audit: untrusted execution intercepted"
+                                        );
+                                        allow = true;
+                                    }
+                                    ExecDecision::Deny => {
+                                        tracing::warn!(
+                                            pid = rec.pid,
+                                            path = %path_str,
+                                            "Blocked untrusted execution (FAN_DENY)"
+                                        );
+                                        allow = false;
+                                    }
+                                }
+                            }
+                        }
+                        let resp = encode_fanotify_response(rec.fd, allow);
+                        unsafe {
+                            let _ = libc::write(
+                                fan_fd,
+                                resp.as_ptr() as *const libc::c_void,
+                                resp.len(),
+                            );
+                            libc::close(rec.fd);
+                        }
+                    }
+                }
+                unsafe {
+                    libc::close(fan_fd);
+                }
+                run_bg.store(false, Ordering::Relaxed);
+            })
+            .map_err(|e| {
+                unsafe {
+                    libc::close(fan_fd);
+                }
+                format!("spawn fanotify exec thread failed: {e}")
+            })?;
+
+        Ok(Self {
+            mode,
+            stop_flag,
+            running,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn set_mode(&self, mode: EnterprisePolicyMode) {
+        self.mode
+            .store(mode_to_u8(mode), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for FanotifyExecGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct FanotifyExecGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl FanotifyExecGuard {
+    pub fn start(_initial_mode: EnterprisePolicyMode) -> Result<Self, String> {
+        Err("fanotify execution guard is only available on Linux".into())
+    }
+
+    pub fn set_mode(&self, _mode: EnterprisePolicyMode) {}
+
+    pub fn is_running(&self) -> bool {
+        false
+    }
+
+    pub fn stop(&mut self) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,6 +614,99 @@ mod tests {
                 assert!(
                     err.contains("fanotify_init") || err.contains("fanotify_mark"),
                     "unexpected fanotify error: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn evaluates_linux_exec_policy_and_encodes_fanotify_response() {
+        let pkg_signed = SignatureStatus::Signed {
+            publisher: "Linux Package (coreutils)".into(),
+            is_microsoft: true,
+            thumbprint: None,
+        };
+        assert_eq!(
+            evaluate_linux_exec_permission(
+                "/tmp/evil",
+                EnterprisePolicyMode::Off,
+                &SignatureStatus::Unsigned
+            ),
+            ExecDecision::Allow
+        );
+        assert_eq!(
+            evaluate_linux_exec_permission(
+                "/usr/bin/ls",
+                EnterprisePolicyMode::Enforce,
+                &pkg_signed
+            ),
+            ExecDecision::Allow
+        );
+        assert_eq!(
+            evaluate_linux_exec_permission(
+                "/tmp/dropper",
+                EnterprisePolicyMode::Audit,
+                &SignatureStatus::Unsigned
+            ),
+            ExecDecision::AuditAlert
+        );
+        assert_eq!(
+            evaluate_linux_exec_permission(
+                "/tmp/dropper",
+                EnterprisePolicyMode::Enforce,
+                &SignatureStatus::Unsigned
+            ),
+            ExecDecision::Deny
+        );
+        assert_eq!(
+            evaluate_linux_exec_permission(
+                "/usr/bin/tampered",
+                EnterprisePolicyMode::Enforce,
+                &SignatureStatus::Invalid { code: 2 }
+            ),
+            ExecDecision::Deny
+        );
+
+        let allow_bytes = encode_fanotify_response(7, true);
+        assert_eq!(
+            i32::from_ne_bytes([
+                allow_bytes[0],
+                allow_bytes[1],
+                allow_bytes[2],
+                allow_bytes[3]
+            ]),
+            7
+        );
+        assert_eq!(
+            u32::from_ne_bytes([
+                allow_bytes[4],
+                allow_bytes[5],
+                allow_bytes[6],
+                allow_bytes[7]
+            ]),
+            1
+        );
+        let deny_bytes = encode_fanotify_response(9, false);
+        assert_eq!(
+            u32::from_ne_bytes([deny_bytes[4], deny_bytes[5], deny_bytes[6], deny_bytes[7]]),
+            2
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fanotify_exec_guard_start_succeeds_or_reports_permission_error() {
+        match FanotifyExecGuard::start(EnterprisePolicyMode::Audit) {
+            Ok(mut guard) => {
+                assert!(guard.is_running());
+                guard.set_mode(EnterprisePolicyMode::Enforce);
+                guard.stop();
+                assert!(!guard.is_running());
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("fanotify_init") || err.contains("fanotify_mark"),
+                    "unexpected fanotify exec error: {err}"
                 );
             }
         }

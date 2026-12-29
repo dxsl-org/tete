@@ -1179,6 +1179,18 @@ impl UiState {
         self.emit(UiAction::SendRequest(ClientRequest::RollbackHardening));
     }
 
+    pub fn apply_applocker_policy(&self, mode: firewall_ipc::EnterprisePolicyMode) {
+        self.emit(UiAction::SendRequest(ClientRequest::ApplyAppLockerPolicy {
+            mode,
+        }));
+    }
+
+    pub fn apply_wdac_policy(&self, mode: firewall_ipc::EnterprisePolicyMode) {
+        self.emit(UiAction::SendRequest(ClientRequest::ApplyWdacPolicy {
+            mode,
+        }));
+    }
+
     pub fn send_protection_settings(&self) {
         self.security_profile.set(SecurityProfile::Custom);
         self.emit(UiAction::SendRequest(

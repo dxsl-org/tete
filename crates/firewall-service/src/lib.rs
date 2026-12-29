@@ -1,6 +1,7 @@
 pub mod autoruns;
 pub mod banner;
 pub mod engine;
+pub mod enterprise_policy;
 pub mod etw;
 pub mod feeds;
 pub mod forensics;

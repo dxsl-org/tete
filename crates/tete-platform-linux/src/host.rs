@@ -2,9 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use firewall_ipc::{ClientRequest, ClientRole, FirewallRule, RuleAction, RuleTarget};
+use firewall_ipc::{
+    ClientRequest, ClientRole, EnterprisePolicyMode, FirewallRule, HardeningStatus, RuleAction,
+    RuleTarget,
+};
 use tete_core::intrusion::ArpEntry;
 use tete_core::platform::{FirewallBackend, HostPlatform, PlatformBundle};
 
@@ -22,7 +26,25 @@ const PROTECTED_SYSTEM_BINS: &[&str] = &[
     "/usr/bin/dbus-daemon",
 ];
 
-pub struct LinuxHostPlatform;
+pub struct LinuxHostPlatform {
+    exec_guard: Mutex<Option<crate::fanotify::FanotifyExecGuard>>,
+    exec_guard_mode: Mutex<EnterprisePolicyMode>,
+}
+
+impl Default for LinuxHostPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxHostPlatform {
+    pub fn new() -> Self {
+        Self {
+            exec_guard: Mutex::new(None),
+            exec_guard_mode: Mutex::new(EnterprisePolicyMode::Off),
+        }
+    }
+}
 
 impl HostPlatform for LinuxHostPlatform {
     fn is_elevated(&self) -> bool {
@@ -193,6 +215,65 @@ impl HostPlatform for LinuxHostPlatform {
             supports_fanotify_exec: true,
         }
     }
+
+    fn hardening_status(&self, _data_dir: &Path) -> HardeningStatus {
+        let mode = self
+            .exec_guard_mode
+            .lock()
+            .map(|m| *m)
+            .unwrap_or(EnterprisePolicyMode::Off);
+        HardeningStatus {
+            linux_exec_guard_mode: mode,
+            has_backup: mode != EnterprisePolicyMode::Off,
+            ..HardeningStatus::default()
+        }
+    }
+
+    fn apply_linux_exec_guard(
+        &self,
+        data_dir: &Path,
+        mode: EnterprisePolicyMode,
+    ) -> Result<(HardeningStatus, String), String> {
+        let mut guard_slot = self
+            .exec_guard
+            .lock()
+            .map_err(|_| "exec guard mutex poisoned".to_string())?;
+        let mut mode_slot = self
+            .exec_guard_mode
+            .lock()
+            .map_err(|_| "exec guard mode mutex poisoned".to_string())?;
+
+        if mode == EnterprisePolicyMode::Off {
+            if let Some(mut old) = guard_slot.take() {
+                old.stop();
+            }
+            *mode_slot = EnterprisePolicyMode::Off;
+            drop(guard_slot);
+            drop(mode_slot);
+            return Ok((
+                self.hardening_status(data_dir),
+                "Linux fanotify execution guard stopped.".into(),
+            ));
+        }
+
+        if let Some(ref existing) = *guard_slot {
+            existing.set_mode(mode);
+        } else {
+            let started = crate::fanotify::FanotifyExecGuard::start(mode)?;
+            *guard_slot = Some(started);
+        }
+        *mode_slot = mode;
+        drop(guard_slot);
+        drop(mode_slot);
+        Ok((
+            self.hardening_status(data_dir),
+            format!("Linux fanotify execution guard set to {}.", mode.as_str()),
+        ))
+    }
+
+    fn rollback_hardening(&self, data_dir: &Path) -> Result<(HardeningStatus, String), String> {
+        self.apply_linux_exec_guard(data_dir, EnterprisePolicyMode::Off)
+    }
 }
 
 /// Extract `PRETTY_NAME="..."` from `/etc/os-release`.
@@ -230,7 +311,7 @@ pub fn register_linux_platform_hooks() {
 pub fn build_linux_platform_bundle() -> PlatformBundle {
     register_linux_platform_hooks();
     PlatformBundle {
-        host: Arc::new(LinuxHostPlatform),
+        host: Arc::new(LinuxHostPlatform::new()),
         telemetry: Box::new(LinuxTelemetrySource::new()),
         trust: Arc::new(LinuxTrustVerifier::new()),
         persistence: Arc::new(LinuxPersistenceScanner::new()),

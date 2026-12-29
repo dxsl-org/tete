@@ -491,6 +491,9 @@ pub fn authorize_client_request(
         | ClientRequest::RunHardeningPreflight
         | ClientRequest::OpenInstallWindow { .. }
         | ClientRequest::RollbackHardening
+        | ClientRequest::ApplyAppLockerPolicy { .. }
+        | ClientRequest::ApplyWdacPolicy { .. }
+        | ClientRequest::ApplyLinuxExecGuard { .. }
         | ClientRequest::SetManagedMode { .. }
         | ClientRequest::SetLearningMode { .. }
         | ClientRequest::SetNetworkProfile { .. }

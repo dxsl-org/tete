@@ -129,6 +129,27 @@ pub trait HostPlatform: Send + Sync {
     ) -> Option<firewall_ipc::HardeningStatus> {
         None
     }
+    fn apply_applocker_policy(
+        &self,
+        _data_dir: &Path,
+        _mode: firewall_ipc::EnterprisePolicyMode,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        Err("AppLocker policy orchestration is only supported on Windows Pro/Enterprise".into())
+    }
+    fn apply_wdac_policy(
+        &self,
+        _data_dir: &Path,
+        _mode: firewall_ipc::EnterprisePolicyMode,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        Err("WDAC policy orchestration is only supported on Windows".into())
+    }
+    fn apply_linux_exec_guard(
+        &self,
+        _data_dir: &Path,
+        _mode: firewall_ipc::EnterprisePolicyMode,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        Err("fanotify execution guard is only supported on Linux".into())
+    }
     fn update_malware_feed(
         &self,
         _scanner: &FileScanner,

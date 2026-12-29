@@ -520,6 +520,31 @@ impl EngineState {
                 }
                 Err(e) => send_reply(incoming.reply_tx, false, e),
             },
+            ClientRequest::ApplyAppLockerPolicy { mode } => {
+                match host.apply_applocker_policy(db_dir, mode) {
+                    Ok((status, msg)) => {
+                        let _ = event_tx.send(ServerEvent::HardeningStatusUpdated { status });
+                        send_reply(incoming.reply_tx, true, msg);
+                    }
+                    Err(e) => send_reply(incoming.reply_tx, false, e),
+                }
+            }
+            ClientRequest::ApplyWdacPolicy { mode } => match host.apply_wdac_policy(db_dir, mode) {
+                Ok((status, msg)) => {
+                    let _ = event_tx.send(ServerEvent::HardeningStatusUpdated { status });
+                    send_reply(incoming.reply_tx, true, msg);
+                }
+                Err(e) => send_reply(incoming.reply_tx, false, e),
+            },
+            ClientRequest::ApplyLinuxExecGuard { mode } => {
+                match host.apply_linux_exec_guard(db_dir, mode) {
+                    Ok((status, msg)) => {
+                        let _ = event_tx.send(ServerEvent::HardeningStatusUpdated { status });
+                        send_reply(incoming.reply_tx, true, msg);
+                    }
+                    Err(e) => send_reply(incoming.reply_tx, false, e),
+                }
+            }
             ClientRequest::SetManagedMode { enabled } => {
                 if enabled && config.storage_mode != StorageMode::ManagedProgramData {
                     send_reply(
