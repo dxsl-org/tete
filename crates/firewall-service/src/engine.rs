@@ -16,11 +16,11 @@ use crate::autoruns::{is_alert_worthy, scan_autoruns_with};
 use crate::behavior::{BeaconAnalyzer, DnsBehaviorAnalyzer, TrafficAnomalyAnalyzer};
 use crate::db::{now_unix, FirewallDb, KnownAppState, ServiceSettings, UsageAccumulator};
 use crate::etw::EtwNetworkCollector;
-use crate::filescan::{is_ioc_reason, looks_like_yara, FileScanner};
+use crate::filescan::{is_ioc_reason, is_standard_program_dir, looks_like_yara, FileScanner};
 use crate::forensics::{check_binary_mutation, detect_suspicious_lineage, MutationCheck};
 use crate::intrusion::{
     collect_protected_infrastructure_ips, ArpSpoofDetector, C2EvasionAndMinerAnalyzer,
-    HomographAnalyzer, InboundAttackDetector, ListenerExposureAnalyzer,
+    HomographAnalyzer, InboundAttackDetector, ListenerExposureAnalyzer, SignedRmmTunnelDetector,
 };
 use crate::ipc_server::{run_pipe_server, IncomingClientCommand};
 #[cfg(not(test))]
@@ -34,7 +34,7 @@ use crate::monitor::{resolve_domain_ips, NetworkMonitor};
 use crate::service_scm::harden_current_process_dacl;
 use crate::sysres::{spawn_process_sampler, terminate_process};
 use crate::threat_intel::ThreatIntelStore;
-use crate::trust::SignatureStatus;
+use crate::trust::{verify_file_signature, SignatureStatus};
 use crate::wfp::{WfpEngine, WfpProtectionOptions};
 
 pub struct ServiceConfig {
@@ -107,6 +107,7 @@ pub async fn run_engine(
     // Offline file IOCs (SHA-256 list + YARA-lite rules) shared by the process sampler and
     // the autoruns sweep; only running images and autostart files are ever scanned.
     let file_scanner = FileScanner::load(&db_dir);
+    file_scanner.set_monitor_signed_apps(settings.monitor_signed_apps);
 
     // Open WFP session (Persistent in Managed Mode; Dynamic otherwise; gracefully degrades if unprivileged).
     let mut wfp = match WfpEngine::open(settings.managed_mode) {
@@ -210,6 +211,9 @@ pub async fn run_engine(
     let mut listener_analyzer = ListenerExposureAnalyzer::default();
     let mut homograph_analyzer = HomographAnalyzer::default();
     let mut evasion_miner_analyzer = C2EvasionAndMinerAnalyzer::default();
+    let mut rmm_detector = SignedRmmTunnelDetector::default();
+    let mut vault_sig_cache: HashMap<String, (SignatureStatus, i64)> = HashMap::new();
+    let mut signed_risk_signals: HashMap<String, HashSet<SecurityFindingKind>> = HashMap::new();
     let initial_ips = domain_ip_cache.all_ips();
     if !initial_ips.is_empty() {
         evasion_miner_analyzer.record_dns_resolution(initial_now, &initial_ips);
@@ -415,11 +419,12 @@ pub async fn run_engine(
                     HashMap::with_capacity(sample.app_forensics.len());
                 let mut trust_by_path: HashMap<String, (TrustLevel, bool)> =
                     HashMap::with_capacity(sample.app_forensics.len());
+                let mut sig_by_path: HashMap<String, SignatureStatus> =
+                    HashMap::with_capacity(sample.app_forensics.len());
                 for meta in &sample.app_forensics {
-                    trust_by_path.insert(
-                        normalize_rule_path(&meta.app_path).to_lowercase(),
-                        (meta.trust_level, meta.signature_is_signed),
-                    );
+                    let norm_k = normalize_rule_path(&meta.app_path).to_lowercase();
+                    trust_by_path.insert(norm_k.clone(), (meta.trust_level, meta.signature_is_signed));
+                    sig_by_path.insert(norm_k, meta.signature.clone());
                     for &pid in &meta.all_pids {
                         app_by_pid.insert(
                             pid,
@@ -432,7 +437,8 @@ pub async fn run_engine(
                     }
                 }
 
-                // ── Phase 2: Infostealer Credential / Browser Vault Guard ──
+                // ── Phase 2: Hardened Infostealer Credential / Browser Vault Guard ──
+                let mut corroborated_apps: HashSet<String> = HashSet::new();
                 for sev in sensitive_file_events {
                     let (app_path, app_name) = match crate::sysres::process_image_path(sev.pid) {
                         Some(p) => {
@@ -447,10 +453,40 @@ pub async fn run_engine(
                     };
                     let app_lower = app_name.to_lowercase();
                     let file_lower = sev.file_path.to_lowercase();
-                    if is_authorized_vault_reader(&app_lower, sev.category, &file_lower) {
+                    let norm_path = normalize_rule_path(&app_path).to_lowercase();
+                    let sig = if let Some(s) = sig_by_path.get(&norm_path) {
+                        s.clone()
+                    } else if let Some((cached_sig, ts)) = vault_sig_cache.get(&norm_path) {
+                        if now.saturating_sub(*ts) < 300 {
+                            cached_sig.clone()
+                        } else {
+                            let fresh = verify_file_signature(std::path::Path::new(&app_path));
+                            vault_sig_cache.insert(norm_path.clone(), (fresh.clone(), now));
+                            fresh
+                        }
+                    } else {
+                        let fresh = verify_file_signature(std::path::Path::new(&app_path));
+                        if vault_sig_cache.len() > 512 {
+                            vault_sig_cache.retain(|_, (_, ts)| now.saturating_sub(*ts) < 300);
+                        }
+                        vault_sig_cache.insert(norm_path.clone(), (fresh.clone(), now));
+                        fresh
+                    };
+                    if is_authorized_vault_reader(
+                        &app_path,
+                        &app_lower,
+                        &sig,
+                        sev.category,
+                        &file_lower,
+                    ) {
                         continue;
                     }
-                    let norm_path = normalize_rule_path(&app_path).to_lowercase();
+                    let cred_signed = matches!(sig, SignatureStatus::Signed { .. });
+                    // Respect monitor_signed_apps toggle for vendor-signed vault readers.
+                    if cred_signed && !settings.monitor_signed_apps {
+                        continue;
+                    }
+                    corroborated_apps.insert(norm_path.clone());
                     let key = (
                         norm_path.clone(),
                         SecurityFindingKind::CredentialAccess,
@@ -459,10 +495,15 @@ pub async fn run_engine(
                     if !emitted_finding_keys.insert(key) {
                         continue;
                     }
-                    let (cred_trust, cred_signed) = trust_by_path
+                    let cred_trust = trust_by_path
                         .get(&norm_path)
-                        .copied()
-                        .unwrap_or((TrustLevel::Unsigned, false));
+                        .map(|&(tl, _)| tl)
+                        .unwrap_or(if cred_signed {
+                            TrustLevel::VerifiedPublisher
+                        } else {
+                            TrustLevel::Unsigned
+                        });
+                    // Signed apps are strictly audit-only (never auto-quarantined).
                     let auto_blocked = settings.auto_block_threats
                         && !cred_signed
                         && wfp.is_some()
@@ -478,6 +519,16 @@ pub async fn run_engine(
                         wfp_dirty = true;
                         active_blocks_changed = true;
                     }
+                    let detail = match &sig {
+                        SignatureStatus::Signed { publisher, .. } => format!(
+                            "Signed app {app_name} (Publisher: {publisher}) accessed {} ({})",
+                            sev.category, sev.file_path
+                        ),
+                        _ => format!(
+                            "Unauthorized process {app_name} accessed {} ({})",
+                            sev.category, sev.file_path
+                        ),
+                    };
                     new_findings.push(SecurityFinding {
                         id: next_finding_id,
                         timestamp_unix: now,
@@ -487,10 +538,7 @@ pub async fn run_engine(
                         app_name: app_name.clone(),
                         pid: sev.pid,
                         target: sev.category.to_string(),
-                        detail: format!(
-                            "Unauthorized process {app_name} accessed {} ({})",
-                            sev.category, sev.file_path
-                        ),
+                        detail,
                         auto_blocked,
                     });
                     next_finding_id += 1;
@@ -1110,11 +1158,49 @@ pub async fn run_engine(
                         }
                     }
 
+                    if settings.monitor_signed_apps {
+                        if let Some((severity, target, detail)) = rmm_detector.inspect(
+                            now,
+                            &meta.app_path,
+                            &meta.app_name,
+                            &meta.signature,
+                            &meta.remote_endpoints,
+                        ) {
+                            // Strictly audit-only: never auto-block legitimate RMM/tunnel tools.
+                            new_findings.push(SecurityFinding {
+                                id: next_finding_id,
+                                timestamp_unix: now,
+                                kind: SecurityFindingKind::RemoteAccessTool,
+                                severity,
+                                app_path: meta.app_path.clone(),
+                                app_name: meta.app_name.clone(),
+                                pid: meta.primary_pid,
+                                target,
+                                detail,
+                                auto_blocked: false,
+                            });
+                            next_finding_id += 1;
+                        }
+                    }
+
+                    let norm_meta_path = normalize_rule_path(&meta.app_path).to_lowercase();
+                    let has_corroborating_signal = !is_standard_program_dir(&norm_meta_path)
+                        || meta.dll_sideload.is_some()
+                        || meta.suspicious_lineage.is_some()
+                        || meta.suspicious_cmdline.is_some()
+                        || corroborated_apps.contains(&norm_meta_path)
+                        || signed_risk_signals
+                            .get(&norm_meta_path)
+                            .is_some_and(|s| !s.is_empty());
+
                     if etw.is_some() {
                         if let Some((target, detail)) = evasion_miner_analyzer.check_direct_ip_c2(
                             now,
                             &meta.app_path,
+                            &meta.app_name,
                             meta.trust_level,
+                            settings.monitor_signed_apps,
+                            has_corroborating_signal,
                             &meta.unattributed_public_tcp,
                         ) {
                             new_findings.push(SecurityFinding {
@@ -1174,6 +1260,7 @@ pub async fn run_engine(
                         now,
                         &meta.app_path,
                         meta.trust_level,
+                        settings.monitor_signed_apps,
                         meta.cpu_percent,
                         meta.high_cpu_streak,
                         meta.rx_bps.saturating_add(meta.tx_bps),
@@ -1213,6 +1300,13 @@ pub async fn run_engine(
                 for finding in new_findings {
                     if is_excluded(&exclusions, &finding.app_path, finding.kind, &finding.target) {
                         continue;
+                    }
+                    let norm_fp = normalize_rule_path(&finding.app_path).to_lowercase();
+                    if finding.kind != SecurityFindingKind::RemoteAccessTool {
+                        signed_risk_signals
+                            .entry(norm_fp)
+                            .or_default()
+                            .insert(finding.kind);
                     }
                     if let Some(row) = sample
                         .active_apps
@@ -1414,6 +1508,13 @@ pub async fn run_engine(
 
                 if emitted_finding_keys.len() > 8192 {
                     emitted_finding_keys.clear();
+                }
+                if vault_sig_cache.len() > 512 {
+                    let now_hk = now_unix();
+                    vault_sig_cache.retain(|_, (_, ts)| now_hk.saturating_sub(*ts) < 300);
+                }
+                if signed_risk_signals.len() > 1024 {
+                    signed_risk_signals.clear();
                 }
                 if pending_alerts.len() > 256 {
                     let excess = pending_alerts.len() - 256;
@@ -1674,6 +1775,7 @@ pub async fn run_engine(
                             block_doh_bypass: settings.block_doh_bypass,
                             auto_block_threats: settings.auto_block_threats,
                             auto_block_heuristics: settings.auto_block_heuristics,
+                            monitor_signed_apps: settings.monitor_signed_apps,
                             network_profile: settings.network_profile,
                             learning_mode_until: settings.learning_mode_until,
                             managed_mode: settings.managed_mode,
@@ -2027,6 +2129,7 @@ pub async fn run_engine(
                         block_doh_bypass,
                         auto_block_threats,
                         auto_block_heuristics,
+                        monitor_signed_apps,
                     } => {
                         settings = ServiceSettings {
                             alert_mode,
@@ -2036,10 +2139,12 @@ pub async fn run_engine(
                             block_doh_bypass,
                             auto_block_threats,
                             auto_block_heuristics,
+                            monitor_signed_apps,
                             managed_mode: settings.managed_mode,
                             network_profile: settings.network_profile,
                             learning_mode_until: settings.learning_mode_until,
                         };
+                        file_scanner.set_monitor_signed_apps(settings.monitor_signed_apps);
                         let _ = db.set_settings(settings);
                         let opts = make_wfp_opts(settings, &auto_blocked_ips);
                         let snap = domain_ip_cache.snapshot_active(now_unix());
@@ -2519,6 +2624,7 @@ fn broadcast_settings(event_tx: &broadcast::Sender<ServerEvent>, settings: Servi
         block_doh_bypass: settings.block_doh_bypass,
         auto_block_threats: settings.auto_block_threats,
         auto_block_heuristics: settings.auto_block_heuristics,
+        monitor_signed_apps: settings.monitor_signed_apps,
         network_profile: settings.network_profile,
         learning_mode_until: settings.learning_mode_until,
         managed_mode: settings.managed_mode,
@@ -2788,49 +2894,150 @@ impl DomainIpCache {
     }
 }
 
-fn is_authorized_vault_reader(app_name_lower: &str, category: &str, file_lower: &str) -> bool {
+fn is_in_trusted_system_dir(path_lower: &str) -> bool {
+    path_lower.starts_with(r"c:\windows\system32\")
+        || path_lower.starts_with(r"c:\windows\syswow64\")
+        || path_lower.starts_with(r"c:\windows\explorer.exe")
+        || path_lower.starts_with(r"c:\programdata\microsoft\windows defender\")
+        || path_lower.starts_with(r"c:\program files\windows defender\")
+}
+
+fn is_in_standard_install_dir(path_lower: &str) -> bool {
+    is_standard_program_dir(path_lower)
+        || path_lower.contains(r"\appdata\local\programs\")
+        || path_lower.contains(r"\appdata\local\google\chrome\")
+        || path_lower.contains(r"\appdata\local\bravesoftware\")
+        || path_lower.contains(r"\appdata\local\vivaldi\")
+        || path_lower.contains(r"\appdata\local\discord\")
+        || path_lower.contains(r"\appdata\local\discordcanary\")
+        || path_lower.contains(r"\appdata\local\discordptb\")
+        || path_lower.contains(r"\appdata\roaming\telegram desktop\")
+        || path_lower.contains(r"\appdata\local\exodus\")
+        || path_lower.contains(r"\appdata\local\atomic\")
+}
+
+fn signer_matches(sig: &SignatureStatus, expected_substr: &str) -> bool {
+    matches!(
+        sig,
+        SignatureStatus::Signed { publisher, .. }
+            if publisher.to_lowercase().contains(expected_substr)
+    )
+}
+
+fn is_microsoft_signed(sig: &SignatureStatus) -> bool {
+    matches!(
+        sig,
+        SignatureStatus::Signed {
+            is_microsoft: true,
+            ..
+        }
+    )
+}
+
+fn is_tete_self_dir(path_lower: &str) -> bool {
+    if path_lower.starts_with(r"c:\program files\tete\") {
+        return true;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let dir_lower = dir.to_string_lossy().to_lowercase();
+            let prefix = format!("{}\\", dir_lower.trim_end_matches('\\'));
+            return path_lower.starts_with(&prefix);
+        }
+    }
+    false
+}
+
+/// Hardened Credential Vault Guard authorization: requires matching filename, legitimate
+/// install/system directory, AND valid Authenticode signature / expected publisher so
+/// masquerading binaries and unrelated signed apps cannot silently read credentials.
+pub(crate) fn is_authorized_vault_reader(
+    app_path: &str,
+    app_name_lower: &str,
+    sig: &SignatureStatus,
+    category: &str,
+    file_lower: &str,
+) -> bool {
+    let path_lower = normalize_rule_path(app_path).to_lowercase();
+    if app_name_lower == "system" && path_lower == "system" {
+        return true;
+    }
     if matches!(
         app_name_lower,
-        "system"
-            | "msmpeng.exe"
+        "msmpeng.exe"
             | "searchindexer.exe"
             | "searchprotocolhost.exe"
             | "svchost.exe"
             | "explorer.exe"
-            | "tete.exe"
-            | "tete-service.exe"
     ) {
-        return true;
+        return is_in_trusted_system_dir(&path_lower) && is_microsoft_signed(sig);
     }
+    if matches!(app_name_lower, "tete.exe" | "tete-service.exe") {
+        return is_tete_self_dir(&path_lower);
+    }
+    if !is_in_standard_install_dir(&path_lower) {
+        return false;
+    }
+    let is_any_signed = matches!(sig, SignatureStatus::Signed { .. });
     match category {
         "Browser Credentials/Cookies" => {
-            (file_lower.contains(r"\google\chrome\") && app_name_lower == "chrome.exe")
+            (file_lower.contains(r"\google\chrome\")
+                && app_name_lower == "chrome.exe"
+                && signer_matches(sig, "google"))
                 || (file_lower.contains(r"\microsoft\edge\")
-                    && matches!(app_name_lower, "msedge.exe" | "msedgewebview2.exe"))
-                || (file_lower.contains(r"\bravesoftware\") && app_name_lower == "brave.exe")
-                || (file_lower.contains(r"\mozilla\firefox\") && app_name_lower == "firefox.exe")
-                || (file_lower.contains(r"\opera software\") && app_name_lower == "opera.exe")
-                || (file_lower.contains(r"\vivaldi\") && app_name_lower == "vivaldi.exe")
+                    && matches!(app_name_lower, "msedge.exe" | "msedgewebview2.exe")
+                    && is_microsoft_signed(sig))
+                || (file_lower.contains(r"\bravesoftware\")
+                    && app_name_lower == "brave.exe"
+                    && signer_matches(sig, "brave"))
+                || (file_lower.contains(r"\mozilla\firefox\")
+                    && app_name_lower == "firefox.exe"
+                    && signer_matches(sig, "mozilla"))
+                || (file_lower.contains(r"\opera software\")
+                    && app_name_lower == "opera.exe"
+                    && signer_matches(sig, "opera"))
+                || (file_lower.contains(r"\vivaldi\")
+                    && app_name_lower == "vivaldi.exe"
+                    && signer_matches(sig, "vivaldi"))
         }
-        "Crypto Wallet" => matches!(app_name_lower, "exodus.exe" | "electrum.exe" | "atomic.exe"),
-        "SSH/Cloud Credentials" => matches!(
-            app_name_lower,
-            "ssh.exe"
-                | "ssh-agent.exe"
-                | "ssh-keygen.exe"
-                | "git.exe"
-                | "git-remote-https.exe"
-                | "code.exe"
-                | "cursor.exe"
-                | "aws.exe"
-                | "kubectl.exe"
-                | "docker.exe"
-                | "gh.exe"
-                | "putty.exe"
-                | "pageant.exe"
-                | "winscp.exe"
-                | "openssh.exe"
-        ),
+        "Crypto Wallet" => match app_name_lower {
+            "exodus.exe" => signer_matches(sig, "exodus"),
+            "atomic.exe" => is_any_signed,
+            "electrum.exe" => is_any_signed,
+            _ => false,
+        },
+        "Messaging Session/Tokens" => {
+            (file_lower.contains(r"\discord")
+                && matches!(
+                    app_name_lower,
+                    "discord.exe" | "discordcanary.exe" | "discordptb.exe"
+                )
+                && signer_matches(sig, "discord"))
+                || (file_lower.contains(r"\telegram desktop\")
+                    && app_name_lower == "telegram.exe"
+                    && signer_matches(sig, "telegram"))
+        }
+        "SSH/Cloud Credentials" => {
+            is_any_signed
+                && matches!(
+                    app_name_lower,
+                    "ssh.exe"
+                        | "ssh-agent.exe"
+                        | "ssh-keygen.exe"
+                        | "git.exe"
+                        | "git-remote-https.exe"
+                        | "code.exe"
+                        | "cursor.exe"
+                        | "aws.exe"
+                        | "kubectl.exe"
+                        | "docker.exe"
+                        | "gh.exe"
+                        | "putty.exe"
+                        | "pageant.exe"
+                        | "winscp.exe"
+                        | "openssh.exe"
+                )
+        }
         _ => false,
     }
 }
@@ -3130,5 +3337,78 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn hardened_vault_guard_verifies_path_and_publisher() {
+        let chrome_vault =
+            r"c:\users\alice\appdata\local\google\chrome\user data\default\login data";
+        let discord_vault =
+            r"c:\users\alice\appdata\roaming\discord\local storage\leveldb\000005.ldb";
+        let ssh_key = r"c:\users\alice\.ssh\id_rsa";
+
+        let ms_sig = SignatureStatus::Signed {
+            publisher: "Microsoft Windows".into(),
+            is_microsoft: true,
+            thumbprint: None,
+        };
+        let google_sig = SignatureStatus::Signed {
+            publisher: "Google LLC".into(),
+            is_microsoft: false,
+            thumbprint: None,
+        };
+        let acme_sig = SignatureStatus::Signed {
+            publisher: "Acme Corp".into(),
+            is_microsoft: false,
+            thumbprint: None,
+        };
+
+        // Fake unsigned svchost.exe in Temp reading Chrome vault -> REJECTED
+        assert!(!is_authorized_vault_reader(
+            r"C:\Users\bob\AppData\Local\Temp\svchost.exe",
+            "svchost.exe",
+            &SignatureStatus::Unsigned,
+            "Browser Credentials/Cookies",
+            chrome_vault,
+        ));
+        // Real Microsoft-signed System32 svchost.exe -> ALLOWED
+        assert!(is_authorized_vault_reader(
+            r"C:\Windows\System32\svchost.exe",
+            "svchost.exe",
+            &ms_sig,
+            "Browser Credentials/Cookies",
+            chrome_vault,
+        ));
+        // Third-party signed updater reading Chrome vault or Discord tokens -> REJECTED
+        assert!(!is_authorized_vault_reader(
+            r"C:\Program Files\Acme\AcmeUpdater.exe",
+            "acmeupdater.exe",
+            &acme_sig,
+            "Browser Credentials/Cookies",
+            chrome_vault,
+        ));
+        assert!(!is_authorized_vault_reader(
+            r"C:\Program Files\Acme\AcmeUpdater.exe",
+            "acmeupdater.exe",
+            &acme_sig,
+            "Messaging Session/Tokens",
+            discord_vault,
+        ));
+        // Legitimate Google-signed Chrome reading Chrome vault -> ALLOWED
+        assert!(is_authorized_vault_reader(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "chrome.exe",
+            &google_sig,
+            "Browser Credentials/Cookies",
+            chrome_vault,
+        ));
+        // Chrome reading SSH private key -> REJECTED
+        assert!(!is_authorized_vault_reader(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "chrome.exe",
+            &google_sig,
+            "SSH/Cloud Credentials",
+            ssh_key,
+        ));
     }
 }

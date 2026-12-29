@@ -1,5 +1,16 @@
 # Tete Security — Visual Firewall & Real-Time Network Monitor — Architecture
 
+```text
+   ▄▄███████▄▄
+ ▄█▀▀       ▀▀█▄   Tete Security
+ ██  ███████  ██   User-Mode WFP Firewall & Behavior Monitor
+ ██    ███    ██   100% Offline · Zero Kernel Driver · Rust
+  ▀█▄  ███  ▄█▀
+    ▀█▄ ▀ ▄█▀
+      ▀███▀
+        ▀
+```
+
 ## 1. Design Philosophy & Stack
 - **100% User-Mode Windows Implementation (Zero Kernel Drivers):** Avoids WHQL / EV code-signing overhead and BSOD risks by relying exclusively on Microsoft's official User-Mode APIs:
   - **Windows Filtering Platform (WFP)** (`fwpuclnt` via `windows::Win32::NetworkManagement::WindowsFilteringPlatform`) for deterministic App, Domain, IP/CIDR, and Lockdown blocking.
@@ -205,3 +216,7 @@ Ideas adapted from the open-source Argus task manager (no code copied).
   - Composite & timed firewall rules (`remote_port`, `protocol`, `expires_at`), `NetworkProfile::PublicStrict` (inbound default block), false-positive `exclusions` table, persisted `security_findings` (30d / 2,000-row cap), rule search, JSON export/import (`rules_export.json`), inline confirmation banner (`PurgeWfp`, `DeleteRule`, `EndProcess`, `EnableLockdown`), and finding detail inspector (`Inspect` / `Ignore App` / `Open Folder`).
   - State-colored tray shield icon (Coral/Amber/Cyan+Emerald), non-focus-stealing throttled Alert Mode tray balloons, occlusion- and tab-gated UI rebuilds, and per-tick PID deduplication in `monitor.rs`.
   - **24h Learning Mode** (`learning_mode_until`) to suppress onboarding popups while keeping hard IOC blocks active, and an **opt-in manual Update Check** (`ClientRequest::CheckForUpdates` → GitHub Releases API, never automatic). Packaging templates live in `tools/installer/tete-security.iss` and `tools/winget/dxsl-org.TeteSecurity.yaml`.
+- **Signed-App Sensitive Activity Monitoring (`monitor_signed_apps`, default `true`, audit-only):**
+  - **Hardened Credential Vault Guard (`engine.rs`, `etw.rs`):** Authorizing vault reads now requires matching filename, standard install/system directory, and valid Authenticode signature/publisher (blocking masquerading binaries and unrelated signed apps). Extends targets with **Messaging Session/Tokens** (Discord `leveldb`, Telegram `tdata`) and developer credentials (`.git-credentials`, `.npmrc`, `.pypirc`, `.azure\accessTokens.json`, `gcloud\credentials.db`).
+  - **Signed RMM & Reverse-Tunnel Watch (`intrusion.rs`):** `SignedRmmTunnelDetector` audits externally active or Temp/AppData-resident RMM/tunnel tools (`AnyDesk`, `ScreenConnect`, `RustDesk`, `TeamViewer`, `MeshAgent`, `cloudflared`, `ngrok`, `frpc`, etc.) as `SecurityFindingKind::RemoteAccessTool` (`RMM / TUNNEL`) with `auto_blocked: false`.
+  - **Expanded DLL Side-Loading & Selective Deep Inspection (`forensics.rs`, `trust.rs`, `filescan.rs`):** Flags unsigned/invalid DLLs co-located beside signed executables outside `C:\Windows\` / `C:\Program Files*`, removes signed-JIT exemption from `unbacked_rwx` scans in risky dropper folders, raises signed-in-Temp risk score (`Suspicious`), runs full YARA-lite on vendor-signed binaries outside trusted roots, and enables corroborated `DirectIpC2` & Stratum-port `Cryptomining` checks for signed apps without ever auto-blocking them.

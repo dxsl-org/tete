@@ -307,10 +307,7 @@ pub fn is_protected_critical_binary(path_str: &str) -> bool {
     }
 
     let defender_root = format!(r"{prog_data}\microsoft\windows defender\");
-    if lower.starts_with(&defender_root) && PROTECTED_DEFENDER_EXES.contains(&fname.as_str()) {
-        return true;
-    }
-    false
+    lower.starts_with(&defender_root) && PROTECTED_DEFENDER_EXES.contains(&fname.as_str())
 }
 
 fn is_broad_or_reserved_standard_user_ip(ip_or_cidr: &str) -> Result<(), String> {

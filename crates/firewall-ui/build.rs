@@ -108,12 +108,17 @@ fn build_ico_dib(size: usize) -> Vec<u8> {
                 if border {
                     // Neon Cyan (#22D3EE) in BGRA
                     [238, 211, 34, 255]
-                } else if dx < (size as f32) * 0.11 && fy > 0.33 && fy < 0.72 {
-                    // Emerald core (#34D399) in BGRA
-                    [153, 211, 52, 255]
                 } else {
-                    // Deep Obsidian (#0B1324) in BGRA
-                    [36, 19, 11, 255]
+                    // 4E inner "T" monogram in Emerald (#34D399) BGRA
+                    let in_t_bar = (0.26..=0.39).contains(&fy) && dx <= (size as f32) * 0.23;
+                    let in_t_stem =
+                        (0.36..=0.74).contains(&fy) && dx <= ((size as f32) * 0.075).max(1.0);
+                    if in_t_bar || in_t_stem {
+                        [153, 211, 52, 255]
+                    } else {
+                        // Deep Obsidian (#0B1324) in BGRA
+                        [36, 19, 11, 255]
+                    }
                 }
             } else {
                 // Transparent pixel -> set AND mask bit to 1

@@ -1,6 +1,8 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use firewall_ipc::{StorageMode, DEFAULT_PIPE_NAME};
+use firewall_service::banner::{render_cli_banner, stdout_supports_color};
 use firewall_service::db::FirewallDb;
 use firewall_service::engine::{run_engine, ServiceConfig};
 use firewall_service::logging::init_file_and_stderr_logging;
@@ -16,7 +18,7 @@ use tokio::sync::watch;
 
 fn print_help() {
     println!(
-        "Tete Security Service (100% User-Mode WFP + ETW + IP Helper)\n\
+        "{}\n\n\
          Usage:\n\
            tete-service [--daemon] [--pipe <name>] [--db <path>]\n\
            tete-service --service\n\
@@ -26,7 +28,8 @@ fn print_help() {
            tete-service --install-managed [--no-uac]\n\
            tete-service --uninstall-managed [--no-uac]\n\
            tete-service --teardown\n\
-           tete-service --help"
+           tete-service --help",
+        render_cli_banner(env!("CARGO_PKG_VERSION"), stdout_supports_color())
     );
 }
 
@@ -150,6 +153,12 @@ fn main() {
             }
         }
         _ => {
+            if std::io::stdout().is_terminal() {
+                println!(
+                    "{}\n",
+                    render_cli_banner(env!("CARGO_PKG_VERSION"), stdout_supports_color())
+                );
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()

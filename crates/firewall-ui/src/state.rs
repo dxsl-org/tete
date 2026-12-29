@@ -195,6 +195,7 @@ pub struct UiState {
     pub block_doh_bypass: Signal<bool>,
     pub auto_block_threats: Signal<bool>,
     pub auto_block_heuristics: Signal<bool>,
+    pub monitor_signed_apps: Signal<bool>,
     pub network_profile: Signal<NetworkProfile>,
     pub public_strict_enabled: Signal<bool>,
     pub learning_mode_until: Signal<Option<i64>>,
@@ -404,6 +405,7 @@ impl UiState {
             block_doh_bypass: Signal::new(false),
             auto_block_threats: Signal::new(true),
             auto_block_heuristics: Signal::new(false),
+            monitor_signed_apps: Signal::new(true),
             network_profile: Signal::new(NetworkProfile::HomePrivate),
             public_strict_enabled: Signal::new(false),
             learning_mode_until,
@@ -682,6 +684,7 @@ impl UiState {
                 block_doh_bypass,
                 auto_block_threats,
                 auto_block_heuristics,
+                monitor_signed_apps,
                 network_profile,
                 learning_mode_until,
                 managed_mode,
@@ -710,6 +713,7 @@ impl UiState {
                 self.block_doh_bypass.set(block_doh_bypass);
                 self.auto_block_threats.set(auto_block_threats);
                 self.auto_block_heuristics.set(auto_block_heuristics);
+                self.monitor_signed_apps.set(monitor_signed_apps);
                 self.network_profile.set(network_profile);
                 self.public_strict_enabled
                     .set(network_profile == NetworkProfile::PublicStrict);
@@ -812,6 +816,7 @@ impl UiState {
                 block_doh_bypass,
                 auto_block_threats,
                 auto_block_heuristics,
+                monitor_signed_apps,
                 network_profile,
                 learning_mode_until,
                 managed_mode,
@@ -823,6 +828,7 @@ impl UiState {
                 self.block_doh_bypass.set(block_doh_bypass);
                 self.auto_block_threats.set(auto_block_threats);
                 self.auto_block_heuristics.set(auto_block_heuristics);
+                self.monitor_signed_apps.set(monitor_signed_apps);
                 self.network_profile.set(network_profile);
                 self.public_strict_enabled
                     .set(network_profile == NetworkProfile::PublicStrict);
@@ -1120,6 +1126,7 @@ impl UiState {
                 block_doh_bypass: *self.block_doh_bypass.get(),
                 auto_block_threats: *self.auto_block_threats.get(),
                 auto_block_heuristics: *self.auto_block_heuristics.get(),
+                monitor_signed_apps: *self.monitor_signed_apps.get(),
             },
         ));
     }

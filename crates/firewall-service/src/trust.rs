@@ -725,6 +725,18 @@ pub fn evaluate_app_risk(
         ) {
             score += 55;
             reasons.push("Unsigned executable running from Temp/Downloads/Public folder".into());
+        } else if matches!(
+            sig,
+            SignatureStatus::Signed {
+                is_microsoft: false,
+                ..
+            }
+        ) {
+            score += 40;
+            reasons.push(
+                "Signed executable running from Temp/Downloads/Public folder (possible side-loading or abused certificate)"
+                    .into(),
+            );
         } else {
             score += 35;
             reasons.push("Executable running from Temp/Downloads/Public folder".into());

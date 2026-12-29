@@ -531,8 +531,10 @@ unsafe fn create_shield_icon_for_state(
                 if border {
                     bgra[idx..idx + 4].copy_from_slice(&border_bgra);
                 } else {
-                    // Deep Obsidian fill (#0B1324) with status-colored center bar
-                    let inner_core = dx < 3.5 && fy > 0.34 && fy < 0.72;
+                    // Deep Obsidian fill (#0B1324) with status-colored 4E "T" monogram
+                    let in_t_bar = (0.26..=0.39).contains(&fy) && dx <= 7.2;
+                    let in_t_stem = (0.36..=0.74).contains(&fy) && dx <= 2.4;
+                    let inner_core = in_t_bar || in_t_stem;
                     if inner_core {
                         bgra[idx..idx + 4].copy_from_slice(&core_bgra);
                     } else {

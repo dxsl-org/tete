@@ -12,7 +12,7 @@ use firewall_service::db::{now_unix, FirewallDb, UsageAccumulator};
 use firewall_service::filescan::FileScanner;
 use firewall_service::intrusion::{
     ArpSpoofDetector, C2EvasionAndMinerAnalyzer, HomographAnalyzer, InboundAttackDetector,
-    ListenerExposureAnalyzer,
+    ListenerExposureAnalyzer, SignedRmmTunnelDetector,
 };
 use firewall_service::ipc_server::read_bounded_line;
 use firewall_service::managed::{is_current_process_elevated_admin, is_pid_elevated_admin};
@@ -187,6 +187,8 @@ struct FallbackEngine {
     listener: ListenerExposureAnalyzer,
     homograph: HomographAnalyzer,
     c2_miner: C2EvasionAndMinerAnalyzer,
+    rmm_detector: SignedRmmTunnelDetector,
+    monitor_signed_apps: bool,
     proc: ProcessMonitor,
     last_proc_sample: tokio::time::Instant,
     last_flush: tokio::time::Instant,
@@ -207,6 +209,12 @@ impl FallbackEngine {
         let db = FirewallDb::open(&local_db_path).ok();
         let threat_intel = ThreatIntelStore::load_default(&db_dir);
         let scanner = FileScanner::load(&db_dir);
+        let monitor_signed_apps = db
+            .as_ref()
+            .and_then(|d| d.get_settings().ok())
+            .map(|s| s.monitor_signed_apps)
+            .unwrap_or(true);
+        scanner.set_monitor_signed_apps(monitor_signed_apps);
         let proc = ProcessMonitor::with_scanner(scanner.clone());
         let now = tokio::time::Instant::now();
         Self {
@@ -223,6 +231,8 @@ impl FallbackEngine {
             listener: ListenerExposureAnalyzer::default(),
             homograph: HomographAnalyzer::default(),
             c2_miner: C2EvasionAndMinerAnalyzer::default(),
+            rmm_detector: SignedRmmTunnelDetector::default(),
+            monitor_signed_apps,
             proc,
             last_proc_sample: now - Duration::from_secs(10),
             last_flush: now,
@@ -349,6 +359,7 @@ pub fn spawn_backend_bridge(
                                         block_doh_bypass: settings.block_doh_bypass,
                                         auto_block_threats: settings.auto_block_threats,
                                         auto_block_heuristics: settings.auto_block_heuristics,
+                                        monitor_signed_apps: settings.monitor_signed_apps,
                                         network_profile: settings.network_profile,
                                         learning_mode_until: settings.learning_mode_until,
                                         managed_mode: settings.managed_mode,
@@ -646,12 +657,38 @@ pub fn spawn_backend_bridge(
                                         });
                                         fb.local_finding_id += 1;
                                     }
+                                    if fb.monitor_signed_apps {
+                                        if let Some((severity, target, detail)) =
+                                            fb.rmm_detector.inspect(
+                                                now,
+                                                &meta.app_path,
+                                                &meta.app_name,
+                                                &meta.signature,
+                                                &meta.remote_endpoints,
+                                            )
+                                        {
+                                            new_findings.push(SecurityFinding {
+                                                id: fb.local_finding_id,
+                                                timestamp_unix: now,
+                                                kind: SecurityFindingKind::RemoteAccessTool,
+                                                severity,
+                                                app_path: meta.app_path.clone(),
+                                                app_name: meta.app_name.clone(),
+                                                pid: meta.primary_pid,
+                                                target,
+                                                detail,
+                                                auto_blocked: false,
+                                            });
+                                            fb.local_finding_id += 1;
+                                        }
+                                    }
                                     if let Some((target, detail)) = fb
                                         .c2_miner
                                         .check_process_cryptomining(
                                             now,
                                             &meta.app_path,
                                             meta.trust_level,
+                                            fb.monitor_signed_apps,
                                             meta.cpu_percent,
                                             meta.high_cpu_streak,
                                             meta.rx_bps.saturating_add(meta.tx_bps),
@@ -885,6 +922,7 @@ async fn handle_local_fallback_request(
                         block_doh_bypass,
                         auto_block_threats,
                         auto_block_heuristics,
+                        monitor_signed_apps,
                     } => {
                         st.alert_mode = alert_mode;
                         st.quarantine_unknown = quarantine_unknown;
@@ -893,6 +931,9 @@ async fn handle_local_fallback_request(
                         st.block_doh_bypass = block_doh_bypass;
                         st.auto_block_threats = auto_block_threats;
                         st.auto_block_heuristics = auto_block_heuristics;
+                        st.monitor_signed_apps = monitor_signed_apps;
+                        fb.monitor_signed_apps = monitor_signed_apps;
+                        fb.scanner.set_monitor_signed_apps(monitor_signed_apps);
                     }
                     _ => {}
                 }
@@ -905,6 +946,7 @@ async fn handle_local_fallback_request(
                     block_doh_bypass: st.block_doh_bypass,
                     auto_block_threats: st.auto_block_threats,
                     auto_block_heuristics: st.auto_block_heuristics,
+                    monitor_signed_apps: st.monitor_signed_apps,
                     network_profile: st.network_profile,
                     learning_mode_until: st.learning_mode_until,
                     managed_mode: st.managed_mode,
@@ -1008,6 +1050,7 @@ async fn handle_local_fallback_request(
                 block_doh_bypass: st.block_doh_bypass,
                 auto_block_threats: st.auto_block_threats,
                 auto_block_heuristics: st.auto_block_heuristics,
+                monitor_signed_apps: st.monitor_signed_apps,
                 network_profile: st.network_profile,
                 learning_mode_until: st.learning_mode_until,
                 managed_mode: st.managed_mode,

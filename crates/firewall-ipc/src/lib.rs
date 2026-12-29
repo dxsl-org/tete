@@ -313,6 +313,8 @@ pub enum SecurityFindingKind {
     KnownMalware,
     /// Unauthorized process accessed browser credentials/cookies, crypto wallet, or SSH/cloud keys.
     CredentialAccess,
+    /// Signed or unsigned remote-access (RMM) or reverse-tunnel tool active externally.
+    RemoteAccessTool,
 }
 
 impl SecurityFindingKind {
@@ -342,6 +344,7 @@ impl SecurityFindingKind {
             SecurityFindingKind::SuspiciousPersistence => "PERSISTENCE",
             SecurityFindingKind::KnownMalware => "MALWARE IOC",
             SecurityFindingKind::CredentialAccess => "CRED THEFT",
+            SecurityFindingKind::RemoteAccessTool => "RMM / TUNNEL",
         }
     }
 
@@ -480,6 +483,10 @@ impl ServiceMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientRequest {
@@ -533,6 +540,8 @@ pub enum ClientRequest {
         auto_block_threats: bool,
         #[serde(default)]
         auto_block_heuristics: bool,
+        #[serde(default = "default_true")]
+        monitor_signed_apps: bool,
     },
     SetManagedMode {
         enabled: bool,
@@ -741,6 +750,8 @@ pub enum ServerEvent {
         auto_block_threats: bool,
         #[serde(default)]
         auto_block_heuristics: bool,
+        #[serde(default = "default_true")]
+        monitor_signed_apps: bool,
         #[serde(default)]
         network_profile: NetworkProfile,
         #[serde(default)]
@@ -798,6 +809,8 @@ pub enum ServerEvent {
         auto_block_threats: bool,
         #[serde(default)]
         auto_block_heuristics: bool,
+        #[serde(default = "default_true")]
+        monitor_signed_apps: bool,
         #[serde(default)]
         network_profile: NetworkProfile,
         #[serde(default)]
@@ -961,6 +974,7 @@ mod tests {
                 block_doh_bypass: false,
                 auto_block_threats: true,
                 auto_block_heuristics: false,
+                monitor_signed_apps: true,
             },
             ClientRequest::ScanAutoruns,
             ClientRequest::UpdateMalwareFeed {
@@ -974,6 +988,10 @@ mod tests {
             ClientRequest::SetLearningMode { hours: Some(24) },
             ClientRequest::CheckForUpdates,
         ];
+        assert_eq!(
+            SecurityFindingKind::RemoteAccessTool.badge_label(),
+            "RMM / TUNNEL"
+        );
 
         for req in requests {
             let encoded = encode_frame(&req).expect("encode");

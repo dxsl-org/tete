@@ -138,8 +138,21 @@ pub fn classify_sensitive_file_path(path_lower: &str) -> Option<&'static str> {
         || path_lower.ends_with(r"\.ssh\id_ed25519")
         || path_lower.ends_with(r"\.aws\credentials")
         || path_lower.ends_with(r"\.kube\config")
+        || path_lower.ends_with(r"\.git-credentials")
+        || path_lower.ends_with(r"\.npmrc")
+        || path_lower.ends_with(r"\.pypirc")
+        || path_lower.ends_with(r"\.azure\accesstokens.json")
+        || path_lower.ends_with(r"\gcloud\credentials.db")
     {
         return Some("SSH/Cloud Credentials");
+    }
+
+    if path_lower.contains(r"\discord\local storage\leveldb\")
+        || path_lower.contains(r"\discordcanary\local storage\leveldb\")
+        || path_lower.contains(r"\discordptb\local storage\leveldb\")
+        || path_lower.contains(r"\telegram desktop\tdata\")
+    {
+        return Some("Messaging Session/Tokens");
     }
 
     None
@@ -759,6 +772,26 @@ mod tests {
         assert_eq!(
             classify_sensitive_file_path(r"c:\users\alice\.ssh\id_ed25519"),
             Some("SSH/Cloud Credentials")
+        );
+        assert_eq!(
+            classify_sensitive_file_path(r"c:\users\alice\.git-credentials"),
+            Some("SSH/Cloud Credentials")
+        );
+        assert_eq!(
+            classify_sensitive_file_path(r"c:\users\alice\.npmrc"),
+            Some("SSH/Cloud Credentials")
+        );
+        assert_eq!(
+            classify_sensitive_file_path(
+                r"c:\users\alice\appdata\roaming\discord\local storage\leveldb\000005.ldb"
+            ),
+            Some("Messaging Session/Tokens")
+        );
+        assert_eq!(
+            classify_sensitive_file_path(
+                r"c:\users\alice\appdata\roaming\telegram desktop\tdata\d877f783d5d3ef8cs"
+            ),
+            Some("Messaging Session/Tokens")
         );
         assert_eq!(
             classify_sensitive_file_path(r"c:\projects\app\src\main.rs"),

@@ -13,6 +13,7 @@ use windows::Win32::Networking::WinSock::{
 };
 
 use crate::monitor::{iphelper_u32_to_ipv4, RawSocket};
+use crate::trust::SignatureStatus;
 
 // ============================================================================
 // 1. L2 ARP Spoofing / MITM & Gateway Impersonation Detector
@@ -1286,15 +1287,27 @@ impl C2EvasionAndMinerAnalyzer {
         }
     }
 
-    /// Detect Direct-to-IP (No-DNS) raw public TCP connections from unsigned/risky processes.
+    /// Detect Direct-to-IP (No-DNS) raw public TCP connections from unsigned/risky processes,
+    /// or from signed non-browser apps with corroborated risk signals when `monitor_signed_apps` is enabled.
+    #[allow(clippy::too_many_arguments)]
     pub fn check_direct_ip_c2(
         &mut self,
         now_unix: i64,
         app_path: &str,
+        app_name: &str,
         trust_level: TrustLevel,
+        monitor_signed_apps: bool,
+        has_corroborating_signal: bool,
         unattributed_public_tcp: &[(IpAddr, u16)],
     ) -> Option<(String, String)> {
-        if !trust_level.is_risky_or_unsigned() {
+        let is_browser = KNOWN_BROWSERS
+            .iter()
+            .any(|&b| b == app_name.to_lowercase().as_str());
+        let signed_corroborated = monitor_signed_apps
+            && trust_level == TrustLevel::VerifiedPublisher
+            && has_corroborating_signal
+            && !is_browser;
+        if !trust_level.is_risky_or_unsigned() && !signed_corroborated {
             return None;
         }
         let app_key = app_path.to_lowercase();
@@ -1316,12 +1329,16 @@ impl C2EvasionAndMinerAnalyzer {
                 .unwrap_or(0);
             if now_unix.saturating_sub(last) >= 300 {
                 self.direct_ip_cooldown.insert((app_key, ip), now_unix);
-                return Some((
-                    format!("{ip}:{port}"),
+                let msg = if signed_corroborated {
+                    format!(
+                        "Direct-to-IP C2 (signed app with corroborated risk): connected to raw public IP {ip}:{port} with no DNS or PTR record"
+                    )
+                } else {
                     format!(
                         "Direct-to-IP C2 evasion: untrusted process connected to raw public IP {ip}:{port} with no DNS or PTR record"
-                    ),
-                ));
+                    )
+                };
+                return Some((format!("{ip}:{port}"), msg));
             }
         }
         None
@@ -1414,12 +1431,14 @@ impl C2EvasionAndMinerAnalyzer {
         now_unix: i64,
         app_path: &str,
         trust_level: TrustLevel,
+        monitor_signed_apps: bool,
         cpu_percent: f32,
         high_cpu_secs: u8,
         total_bps: u64,
         remote_endpoints: &[(IpAddr, u16)],
     ) -> Option<(String, String)> {
-        if !trust_level.is_risky_or_unsigned() || high_cpu_secs < 30 {
+        let is_signed_watch = monitor_signed_apps && trust_level == TrustLevel::VerifiedPublisher;
+        if high_cpu_secs < 30 || (!trust_level.is_risky_or_unsigned() && !is_signed_watch) {
             return None;
         }
         let public_ep = remote_endpoints
@@ -1428,6 +1447,12 @@ impl C2EvasionAndMinerAnalyzer {
             .find(|&(ip, port)| port != 0 && is_global_public_ip(ip))?;
 
         let on_stratum_port = STRATUM_PORTS.contains(&public_ep.1);
+        let path_lower = app_path.to_lowercase();
+        let in_risky_dir = path_lower.contains(r"\appdata\local\temp\")
+            || path_lower.contains(r"\windows\temp\")
+            || path_lower.contains(r"\downloads\")
+            || path_lower.contains(r"\users\public\")
+            || path_lower.contains(r"\$recycle.bin\");
         let name_lower = std::path::Path::new(app_path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -1450,7 +1475,12 @@ impl C2EvasionAndMinerAnalyzer {
                 | "llama-server.exe"
         );
         let is_micro_flow = !is_dev_compute_tool && total_bps > 0 && total_bps <= 12_288;
-        if !on_stratum_port && !is_micro_flow {
+        let flow_matched = if is_signed_watch {
+            on_stratum_port || (is_micro_flow && in_risky_dir)
+        } else {
+            on_stratum_port || is_micro_flow
+        };
+        if !flow_matched {
             return None;
         }
 
@@ -1468,6 +1498,133 @@ impl C2EvasionAndMinerAnalyzer {
                 cpu_percent, public_ep.0, public_ep.1
             ),
         ))
+    }
+}
+
+// ============================================================================
+// 7. Signed RMM & Reverse-Tunnel Watch (Audit-First)
+// ============================================================================
+
+const RMM_EXES: &[&str] = &[
+    "anydesk.exe",
+    "screenconnect.clientservice.exe",
+    "screenconnect.windowsclient.exe",
+    "rustdesk.exe",
+    "teamviewer.exe",
+    "teamviewer_service.exe",
+    "meshagent.exe",
+    "ateraagent.exe",
+    "splashtop.exe",
+    "srservice.exe",
+    "srusermgr.exe",
+    "tacticalrmm.exe",
+    "alpemix.exe",
+    "ammyy.exe",
+    "supremo.exe",
+    "ultraviewer_desktop.exe",
+    "ultraviewer_service.exe",
+    "awesun.exe",
+    "sunloginclient.exe",
+    "todesk.exe",
+    "todesk_service.exe",
+    "simplehelp.exe",
+    "action1_agent.exe",
+    "pdqconnectagent.exe",
+    "radmin.exe",
+    "rserver3.exe",
+    "netsupport.exe",
+];
+
+const TUNNEL_EXES: &[&str] = &[
+    "cloudflared.exe",
+    "ngrok.exe",
+    "frpc.exe",
+    "chisel.exe",
+    "bore.exe",
+    "playit.exe",
+    "rathole.exe",
+    "ligolo.exe",
+];
+
+const RMM_COOLDOWN_SECS: i64 = 3600;
+
+/// Audit-first detector for legitimate (often Authenticode-signed) Remote Monitoring &
+/// Management (RMM) agents and reverse-tunnel utilities commonly abused for stealth access.
+#[derive(Default)]
+pub struct SignedRmmTunnelDetector {
+    cooldown: HashMap<String, i64>,
+}
+
+impl SignedRmmTunnelDetector {
+    pub fn inspect(
+        &mut self,
+        now_unix: i64,
+        app_path: &str,
+        app_name: &str,
+        sig: &SignatureStatus,
+        remote_endpoints: &[(IpAddr, u16)],
+    ) -> Option<(TrustLevel, String, String)> {
+        let name_lower = app_name.to_lowercase();
+        let path_lower = app_path.to_lowercase();
+        let pub_opt = match sig {
+            SignatureStatus::Signed { publisher, .. } => Some(publisher.as_str()),
+            _ => None,
+        };
+        let is_netsupport_client = name_lower == "client32.exe"
+            && pub_opt.is_some_and(|p| p.to_lowercase().contains("netsupport"));
+        let is_rmm = RMM_EXES.contains(&name_lower.as_str()) || is_netsupport_client;
+        let is_tunnel = TUNNEL_EXES.contains(&name_lower.as_str());
+        if !is_rmm && !is_tunnel {
+            return None;
+        }
+
+        let ext_ep = remote_endpoints
+            .iter()
+            .copied()
+            .find(|&(ip, port)| port != 0 && !ip.is_loopback() && !ip.is_unspecified());
+        let in_risky_dir = path_lower.contains(r"\temp\")
+            || path_lower.contains(r"\downloads\")
+            || path_lower.contains(r"\users\public\")
+            || path_lower.contains(r"\appdata\");
+        if ext_ep.is_none() && !in_risky_dir {
+            return None;
+        }
+
+        if self.cooldown.len() >= 512 {
+            self.cooldown
+                .retain(|_, &mut ts| now_unix.saturating_sub(ts) < RMM_COOLDOWN_SECS);
+        }
+        if let Some(&last) = self.cooldown.get(&path_lower) {
+            if now_unix.saturating_sub(last) < RMM_COOLDOWN_SECS {
+                return None;
+            }
+        }
+        self.cooldown.insert(path_lower, now_unix);
+
+        let is_signed = pub_opt.is_some();
+        let severity = if !is_signed || in_risky_dir {
+            TrustLevel::HighRisk
+        } else {
+            TrustLevel::Suspicious
+        };
+        let target = match ext_ep {
+            Some((ip, port)) => format!("{ip}:{port}"),
+            None => app_name.to_string(),
+        };
+        let category = match (is_signed, is_tunnel) {
+            (true, true) => "Signed reverse-tunnel tool",
+            (true, false) => "Signed RMM tool",
+            (false, true) => "Unsigned reverse-tunnel tool",
+            (false, false) => "Unsigned RMM tool",
+        };
+        let pub_clause = match pub_opt {
+            Some(p) => format!(" (Publisher: {p})"),
+            None => String::new(),
+        };
+        let detail = format!(
+            "{category} {app_name}{pub_clause} active targeting {target} — add to Exclusions if authorized"
+        );
+        Some((severity, target, detail))
     }
 }
 
@@ -1657,7 +1814,10 @@ mod tests {
             .check_direct_ip_c2(
                 1005,
                 r"C:\Temp\a.exe",
+                "a.exe",
                 TrustLevel::Unsigned,
+                true,
+                false,
                 &[(dns_ip, 443)]
             )
             .is_none());
@@ -1666,10 +1826,49 @@ mod tests {
             .check_direct_ip_c2(
                 1005,
                 r"C:\Temp\a.exe",
+                "a.exe",
                 TrustLevel::Unsigned,
+                true,
+                false,
                 &[(raw_ip, 8443)]
             )
             .is_some());
+        // Signed app WITHOUT corroborating signal -> skipped
+        assert!(c2
+            .check_direct_ip_c2(
+                1006,
+                r"C:\Program Files\Acme\app.exe",
+                "app.exe",
+                TrustLevel::VerifiedPublisher,
+                true,
+                false,
+                &[(raw_ip, 8443)]
+            )
+            .is_none());
+        // Signed app WITH corroborating signal and monitor_signed_apps=true -> flagged
+        assert!(c2
+            .check_direct_ip_c2(
+                1006,
+                r"C:\Program Files\Acme\app.exe",
+                "app.exe",
+                TrustLevel::VerifiedPublisher,
+                true,
+                true,
+                &[(raw_ip, 8443)]
+            )
+            .is_some());
+        // Signed app WITH corroborating signal but monitor_signed_apps=false -> skipped
+        assert!(c2
+            .check_direct_ip_c2(
+                1500,
+                r"C:\Program Files\Acme\app.exe",
+                "app.exe",
+                TrustLevel::VerifiedPublisher,
+                false,
+                true,
+                &[(raw_ip, 8443)]
+            )
+            .is_none());
 
         // Botnet /24 fan-out across 18 distinct public /24 subnets
         let fan_eps: Vec<(IpAddr, u16)> = (1..=18)
@@ -1695,23 +1894,101 @@ mod tests {
                 1025,
                 r"C:\Temp\xmrig.exe",
                 TrustLevel::Unsigned,
+                true,
                 92.0,
                 45,
                 512,
                 &[(raw_ip, 3333)]
             )
             .is_some());
+        // Signed app hitting Stratum port with monitor_signed_apps=true -> flagged
+        assert!(c2
+            .check_process_cryptomining(
+                1026,
+                r"C:\Program Files\Acme\worker.exe",
+                TrustLevel::VerifiedPublisher,
+                true,
+                90.0,
+                40,
+                512,
+                &[(raw_ip, 3333)]
+            )
+            .is_some());
+        // Signed app in Program Files with normal non-Stratum micro-flow -> NOT flagged
+        assert!(c2
+            .check_process_cryptomining(
+                1027,
+                r"C:\Program Files\Acme\encoder.exe",
+                TrustLevel::VerifiedPublisher,
+                true,
+                90.0,
+                40,
+                512,
+                &[(raw_ip, 443)]
+            )
+            .is_none());
         // Short CPU spike (2s) must not trigger cryptomining alert
         assert!(c2
             .check_process_cryptomining(
                 1030,
                 r"C:\Temp\rustc_helper.exe",
                 TrustLevel::Unsigned,
+                true,
                 92.0,
                 2,
                 512,
                 &[(raw_ip, 443)]
             )
             .is_none());
+    }
+
+    #[test]
+    fn signed_rmm_and_tunnel_detector_respects_severity_and_cooldown() {
+        let mut det = SignedRmmTunnelDetector::default();
+        let ext = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let anydesk_sig = SignatureStatus::Signed {
+            publisher: "AnyDesk Software GmbH".into(),
+            is_microsoft: false,
+            thumbprint: None,
+        };
+        // Signed AnyDesk in Program Files targeting external IP -> Suspicious
+        let hit = det
+            .inspect(
+                1000,
+                r"C:\Program Files (x86)\AnyDesk\AnyDesk.exe",
+                "AnyDesk.exe",
+                &anydesk_sig,
+                &[(ext, 443)],
+            )
+            .expect("should flag AnyDesk");
+        assert_eq!(hit.0, TrustLevel::Suspicious);
+        assert!(hit.2.contains("AnyDesk Software GmbH"));
+        // Cooldown suppresses duplicate alert within 1h
+        assert!(det
+            .inspect(
+                1060,
+                r"C:\Program Files (x86)\AnyDesk\AnyDesk.exe",
+                "AnyDesk.exe",
+                &anydesk_sig,
+                &[(ext, 443)],
+            )
+            .is_none());
+        // Signed ngrok in Temp -> HighRisk even before external socket
+        let ngrok_sig = SignatureStatus::Signed {
+            publisher: "ngrok Inc.".into(),
+            is_microsoft: false,
+            thumbprint: None,
+        };
+        let tunnel_hit = det
+            .inspect(
+                1000,
+                r"C:\Users\bob\AppData\Local\Temp\ngrok.exe",
+                "ngrok.exe",
+                &ngrok_sig,
+                &[],
+            )
+            .expect("should flag ngrok in Temp");
+        assert_eq!(tunnel_hit.0, TrustLevel::HighRisk);
+        assert!(tunnel_hit.2.contains("reverse-tunnel"));
     }
 }

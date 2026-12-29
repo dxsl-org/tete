@@ -378,6 +378,14 @@ struct ScanJob {
     is_signed: bool,
 }
 
+fn is_risky_dropper_dir(path_lower: &str) -> bool {
+    path_lower.contains(r"\appdata\local\temp\")
+        || path_lower.contains(r"\windows\temp\")
+        || path_lower.contains(r"\downloads\")
+        || path_lower.contains(r"\users\public\")
+        || path_lower.contains(r"\$recycle.bin\")
+}
+
 const DEEP_SCAN_TTL: Duration = Duration::from_secs(300);
 
 /// Non-blocking background worker performing SHA-256 hashing (validated by `(size, mtime)`),
@@ -406,6 +414,7 @@ impl DeepProcessScanner {
                 let mut hash_cache: HashMap<String, (Option<(u64, u64)>, String)> = HashMap::new();
                 while let Ok(job) = rx.recv() {
                     let path_key = job.app_path.to_lowercase();
+                    let in_risky_dir = is_risky_dropper_dir(&path_key);
                     let cur_stamp = file_stamp(Path::new(&job.app_path));
                     let sha256 = if let Some((cached_stamp, cached_hash)) =
                         hash_cache.get(&path_key)
@@ -431,7 +440,7 @@ impl DeepProcessScanner {
 
                     let (dll_sideload, has_jit_module) =
                         scan_process_modules_info(job.pid, &job.app_path, job.is_signed);
-                    let unbacked_rwx = if job.is_signed && has_jit_module {
+                    let unbacked_rwx = if job.is_signed && has_jit_module && !in_risky_dir {
                         None
                     } else {
                         scan_process_unbacked_rwx(job.pid, &job.app_name, job.is_signed)
@@ -560,6 +569,14 @@ fn scan_process_modules_info(
                 0x03,
             );
         }
+        let main_lower = main_exe_path.to_lowercase();
+        let exe_dir_lower = Path::new(&main_lower)
+            .parent()
+            .map(|p| format!("{}\\", p.to_string_lossy().trim_end_matches('\\')));
+        let exe_outside_trusted_roots = !main_lower.starts_with(r"c:\windows\")
+            && !main_lower.starts_with(r"c:\program files\")
+            && !main_lower.starts_with(r"c:\program files (x86)\");
+
         let mut finding = None;
         let mut has_jit_module = false;
         if ok.as_bool() {
@@ -595,7 +612,11 @@ fn scan_process_modules_info(
                     || lower.contains(r"\temp\")
                     || lower.contains(r"\downloads\")
                     || lower.contains(r"\programdata\");
-                if finding.is_none() && in_writable {
+                let colocated_outside_roots = exe_outside_trusted_roots
+                    && exe_dir_lower
+                        .as_deref()
+                        .is_some_and(|d| lower.starts_with(d));
+                if finding.is_none() && (in_writable || colocated_outside_roots) {
                     let sig = verify_file_signature(Path::new(&mod_path));
                     if matches!(
                         sig,
@@ -605,8 +626,13 @@ fn scan_process_modules_info(
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or(&mod_path);
+                        let loc_desc = if colocated_outside_roots && !in_writable {
+                            "co-located outside Program Files/Windows"
+                        } else {
+                            "from writable path"
+                        };
                         finding = Some(format!(
-                            "Signed executable loaded unsigned/invalid DLL from writable path: {orig_name}"
+                            "Signed executable loaded unsigned/invalid DLL {loc_desc}: {orig_name}"
                         ));
                     }
                 }

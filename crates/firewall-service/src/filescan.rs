@@ -458,14 +458,42 @@ pub enum ScanDepth {
     Auto,
 }
 
+/// True when `path_lower` resides inside a non-writable Windows or Program Files directory.
+pub(crate) fn is_standard_program_dir(path_lower: &str) -> bool {
+    let in_writable_win_subdir = path_lower.contains(r"\windows\temp\")
+        || path_lower.contains(r"\windows\tasks\")
+        || path_lower.contains(r"\windows\tracing\")
+        || path_lower.contains(r"\windows\registration\crmlog\")
+        || path_lower.contains(r"\spool\drivers\color\")
+        || path_lower.contains(r"\syswow64\tasks\");
+    (path_lower.starts_with(r"c:\windows\") && !in_writable_win_subdir)
+        || path_lower.starts_with(r"c:\program files\")
+        || path_lower.starts_with(r"c:\program files (x86)\")
+}
+
 /// `None` for Microsoft-signed files (skipped); `Some(Err(()))` while the signature is pending.
-fn depth_for(sig: &SignatureStatus) -> Option<Result<ScanDepth, ()>> {
+/// Vendor-signed binaries running outside standard Windows/Program Files roots receive full
+/// YARA-lite scanning when `monitor_signed_apps` is enabled.
+fn depth_for(
+    sig: &SignatureStatus,
+    path: &str,
+    monitor_signed_apps: bool,
+) -> Option<Result<ScanDepth, ()>> {
     match sig {
         SignatureStatus::Pending => Some(Err(())),
         SignatureStatus::Signed {
             is_microsoft: true, ..
         } => None,
-        SignatureStatus::Signed { .. } => Some(Ok(ScanDepth::HashOnly)),
+        SignatureStatus::Signed {
+            is_microsoft: false,
+            ..
+        } => {
+            if monitor_signed_apps && !is_standard_program_dir(&path.to_lowercase()) {
+                Some(Ok(ScanDepth::Full))
+            } else {
+                Some(Ok(ScanDepth::HashOnly))
+            }
+        }
         SignatureStatus::Unsigned | SignatureStatus::Invalid { .. } => Some(Ok(ScanDepth::Full)),
     }
 }
@@ -628,6 +656,7 @@ struct Shared {
     queue: WorkQueue,
     feed_dir: Option<PathBuf>,
     self_paths: Vec<String>,
+    monitor_signed_apps: AtomicBool,
 }
 
 /// Closes the work queue (stopping the worker thread) when the last scanner handle drops.
@@ -678,6 +707,7 @@ impl FileScanner {
             queue: WorkQueue::default(),
             feed_dir,
             self_paths,
+            monitor_signed_apps: AtomicBool::new(true),
         });
         let worker = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
@@ -748,8 +778,16 @@ impl FileScanner {
         self.lookup_with(path, sig, true)
     }
 
+    /// Enable or disable full YARA-lite scanning for vendor-signed binaries outside trusted roots.
+    pub fn set_monitor_signed_apps(&self, enabled: bool) {
+        self.shared
+            .monitor_signed_apps
+            .store(enabled, Ordering::Relaxed);
+    }
+
     fn lookup_with(&self, path: &str, sig: &SignatureStatus, priority: bool) -> FileVerdict {
-        let depth = match depth_for(sig) {
+        let monitor_signed = self.shared.monitor_signed_apps.load(Ordering::Relaxed);
+        let depth = match depth_for(sig, path, monitor_signed) {
             None => return FileVerdict::Clean,
             Some(Err(())) => return FileVerdict::Pending,
             Some(Ok(d)) => d,
@@ -776,7 +814,8 @@ impl FileScanner {
 
     /// Blocking verdict (used by the autoruns sweep, already on a worker thread).
     pub fn scan_blocking(&self, path: &str, sig: &SignatureStatus) -> FileVerdict {
-        let depth = match depth_for(sig) {
+        let monitor_signed = self.shared.monitor_signed_apps.load(Ordering::Relaxed);
+        let depth = match depth_for(sig, path, monitor_signed) {
             None | Some(Err(())) => return FileVerdict::Clean,
             Some(Ok(d)) => d,
         };
@@ -935,7 +974,8 @@ fn append_lines(target: &Path, lines: &[String]) -> std::io::Result<()> {
 
 fn scan_new_image_now(shared: &Shared, path: &str, key: &str) {
     let sig = crate::trust::verify_file_signature(Path::new(path));
-    let Some(Ok(depth)) = depth_for(&sig) else {
+    let monitor_signed = shared.monitor_signed_apps.load(Ordering::Relaxed);
+    let Some(Ok(depth)) = depth_for(&sig, path, monitor_signed) else {
         return;
     };
     if let FileVerdict::Malicious(reasons) = scan_and_cache(shared, path, key, depth) {
@@ -1156,16 +1196,31 @@ mod tests {
         let verdict = scanner.scan_blocking(&sample_path, &unsigned());
         assert_eq!(verdict.reasons().len(), 2, "{verdict:?}");
 
-        // Vendor-signed: hash only; Microsoft-signed: skipped.
+        // Vendor-signed outside standard roots runs Full YARA when monitor_signed_apps is on,
+        // and HashOnly when turned off; standard Program Files roots stay HashOnly.
         let vendor = SignatureStatus::Signed {
             publisher: "Vendor".into(),
             is_microsoft: false,
             thumbprint: None,
         };
         assert_eq!(
+            depth_for(&vendor, r"C:\Program Files\Acme\app.exe", true),
+            Some(Ok(ScanDepth::HashOnly))
+        );
+        assert_eq!(
+            depth_for(&vendor, r"C:\Users\bob\Downloads\loader.exe", true),
+            Some(Ok(ScanDepth::Full))
+        );
+        assert_eq!(
+            scanner.scan_blocking(&sample_path, &vendor).reasons().len(),
+            2
+        );
+        scanner.set_monitor_signed_apps(false);
+        assert_eq!(
             scanner.scan_blocking(&sample_path, &vendor).reasons().len(),
             1
         );
+        scanner.set_monitor_signed_apps(true);
         let ms = SignatureStatus::Signed {
             publisher: "Microsoft Windows".into(),
             is_microsoft: true,

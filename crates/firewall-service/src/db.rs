@@ -21,6 +21,7 @@ pub struct ServiceSettings {
     pub block_doh_bypass: bool,
     pub auto_block_threats: bool,
     pub auto_block_heuristics: bool,
+    pub monitor_signed_apps: bool,
     pub managed_mode: bool,
     pub network_profile: NetworkProfile,
     pub learning_mode_until: Option<i64>,
@@ -36,6 +37,7 @@ impl Default for ServiceSettings {
             block_doh_bypass: false,
             auto_block_threats: true,
             auto_block_heuristics: false,
+            monitor_signed_apps: true,
             managed_mode: false,
             network_profile: NetworkProfile::HomePrivate,
             learning_mode_until: None,
@@ -729,6 +731,7 @@ impl FirewallDb {
                 "block_doh_bypass" => settings.block_doh_bypass = b,
                 "auto_block_threats" => settings.auto_block_threats = b,
                 "auto_block_heuristics" => settings.auto_block_heuristics = b,
+                "monitor_signed_apps" => settings.monitor_signed_apps = b,
                 "managed_mode" => settings.managed_mode = b,
                 "network_profile" => settings.network_profile = NetworkProfile::from_db_str(&v),
                 "learning_mode_until" => {
@@ -749,6 +752,7 @@ impl FirewallDb {
             ("block_doh_bypass", settings.block_doh_bypass),
             ("auto_block_threats", settings.auto_block_threats),
             ("auto_block_heuristics", settings.auto_block_heuristics),
+            ("monitor_signed_apps", settings.monitor_signed_apps),
             ("managed_mode", settings.managed_mode),
         ];
         let tx = self.conn.unchecked_transaction()?;
@@ -1566,13 +1570,17 @@ mod tests {
             .unwrap();
         assert_eq!(remaining_ancient, 0);
 
-        // 3. Settings auto_block_heuristics defaults to false and roundtrips
+        // 3. Settings auto_block_heuristics defaults to false and monitor_signed_apps defaults to true
         let mut settings = db.get_settings().unwrap();
         assert!(!settings.auto_block_heuristics);
         assert!(settings.auto_block_threats);
+        assert!(settings.monitor_signed_apps);
         settings.auto_block_heuristics = true;
+        settings.monitor_signed_apps = false;
         db.set_settings(settings).unwrap();
-        assert!(db.get_settings().unwrap().auto_block_heuristics);
+        let reloaded = db.get_settings().unwrap();
+        assert!(reloaded.auto_block_heuristics);
+        assert!(!reloaded.monitor_signed_apps);
 
         // 4. Persisted security_findings insert / load / prune / clear
         let f_recent = SecurityFinding {

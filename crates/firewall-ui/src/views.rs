@@ -4,6 +4,7 @@ use firewall_ipc::{
     HistoryWindow, NetworkProfile, ProcessRow, RuleAction, RuleDirection, SecurityFinding,
     TrustLevel,
 };
+use lipos::prelude::widget::Rect;
 use lipos::prelude::*;
 
 use crate::graph::{build_history_bar_chart, build_realtime_bandwidth_graph};
@@ -84,6 +85,86 @@ pub fn build_root_ui(state: &UiState) -> impl IntoNode {
             .child(footer),
     )
     .background(palette::BG_WINDOW)
+}
+
+/// Render a crisp 24×24 state-colored 4E shield-and-`T` brand mark inside the top bar.
+fn build_brand_shield_mark(state: &UiState) -> Drawing {
+    let wfp_active = state.is_wfp_active.clone();
+    let alert_mode = state.alert_mode.clone();
+    let lockdown_mode = state.lockdown_mode.clone();
+
+    Drawing::new(move |cx, bounds| {
+        let side = bounds.w.min(bounds.h);
+        if side < 8.0 {
+            return;
+        }
+        let ox = bounds.x + (bounds.w - side) * 0.5;
+        let oy = bounds.y + (bounds.h - side) * 0.5;
+        let center_x = ox + side * 0.5;
+        let max_half = side * 0.39;
+        let border_t = (side / 13.0).max(1.6);
+
+        let (border_col, core_col) = if *lockdown_mode.get() {
+            (palette::CORAL_BLOCK, palette::CORAL_BLOCK)
+        } else if !*wfp_active.get() || *alert_mode.get() {
+            (palette::AMBER_ALERT, palette::AMBER_ALERT)
+        } else {
+            (palette::CYAN_RX, palette::EMERALD_TX)
+        };
+        let obsidian = Color::rgb(11, 19, 36);
+
+        let rows = side.round().max(8.0) as usize;
+        let denom = (rows - 1) as f32;
+        let row_h = (side / rows as f32).max(1.0);
+        for row in 0..rows {
+            let fy = row as f32 / denom;
+            if !(0.12..=0.96).contains(&fy) {
+                continue;
+            }
+            let half_w = if fy < 0.55 {
+                max_half
+            } else {
+                max_half * (1.0 - (fy - 0.55) / 0.42).max(0.0)
+            };
+            if half_w <= 0.25 {
+                continue;
+            }
+            let ry = oy + fy * side;
+            cx.canvas.fill_rect(
+                Rect::new(center_x - half_w, ry, half_w * 2.0, row_h + 0.35),
+                border_col,
+            );
+            let inner_half = half_w - border_t;
+            if fy >= 0.19 && inner_half > 0.25 {
+                cx.canvas.fill_rect(
+                    Rect::new(center_x - inner_half, ry, inner_half * 2.0, row_h + 0.35),
+                    obsidian,
+                );
+            }
+        }
+
+        // 4E inner "T" monogram.
+        let bar_half = side * 0.22;
+        let bar_y = oy + side * 0.27;
+        let bar_h = (side * 0.12).max(2.0);
+        cx.canvas.fill_rect(
+            Rect::new(center_x - bar_half, bar_y, bar_half * 2.0, bar_h),
+            core_col,
+        );
+
+        let stem_half = (side * 0.075).max(1.2);
+        let stem_y = oy + side * 0.36;
+        let stem_h = (side * 0.36).max(3.0);
+        cx.canvas.fill_rect(
+            Rect::new(center_x - stem_half, stem_y, stem_half * 2.0, stem_h),
+            core_col,
+        );
+    })
+    .width(24.0)
+    .height(24.0)
+    .redraw(&state.is_wfp_active)
+    .redraw(&state.alert_mode)
+    .redraw(&state.lockdown_mode)
 }
 
 fn build_top_bar(state: &UiState) -> impl IntoNode {
@@ -232,6 +313,7 @@ fn build_top_bar(state: &UiState) -> impl IntoNode {
                     .hug()
                     .align_items(AlignItems::Center)
                     .gap(10.0)
+                    .child(build_brand_shield_mark(state))
                     .child(
                         Text::new(t(state, |s| s.brand_title))
                             .font_size(16.0)
@@ -308,26 +390,38 @@ fn build_setup_prompt(state: &UiState) -> impl IntoNode {
     When::new(
         state.show_setup_prompt.clone(),
         Decoration::new(
-            FlexBox::column()
+            FlexBox::row()
                 .width(Length::Fill)
-                .gap(8.0)
+                .align_items(AlignItems::Center)
+                .gap(16.0)
                 .child(
-                    Text::new(t(state, |s| s.setup_title))
-                        .font_size(15.0)
-                        .font_weight(FontWeight::SemiBold)
-                        .color(palette::TEXT_PRIMARY),
+                    Text::new(firewall_service::banner::LOGO_4E_PLAIN)
+                        .font_family(FontFamily::Named("mono".into()))
+                        .font_size(9.5)
+                        .color(palette::CYAN_RX),
                 )
                 .child(
-                    Text::new(t(state, |s| s.setup_body))
-                        .font_size(12.0)
-                        .color(palette::TEXT_SECONDARY),
-                )
-                .child(
-                    FlexBox::row()
-                        .hug()
-                        .gap(10.0)
-                        .child(install_btn)
-                        .child(temporary_btn),
+                    FlexBox::column()
+                        .width(Length::Fill)
+                        .gap(8.0)
+                        .child(
+                            Text::new(t(state, |s| s.setup_title))
+                                .font_size(15.0)
+                                .font_weight(FontWeight::SemiBold)
+                                .color(palette::TEXT_PRIMARY),
+                        )
+                        .child(
+                            Text::new(t(state, |s| s.setup_body))
+                                .font_size(12.0)
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                        .child(
+                            FlexBox::row()
+                                .hug()
+                                .gap(10.0)
+                                .child(install_btn)
+                                .child(temporary_btn),
+                        ),
                 ),
         )
         .padding(14.0)
@@ -1641,6 +1735,13 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
             move |_| s.send_protection_settings()
         });
 
+    let monitor_signed_sw = Switch::new(state.monitor_signed_apps.clone())
+        .label(t(state, |s| s.sw_monitor_signed_apps))
+        .on_toggled({
+            let s = state.clone();
+            move |_| s.send_protection_settings()
+        });
+
     let managed_sw = Switch::new(state.managed_mode.clone())
         .label(t(state, |s| s.sw_managed_mode))
         .on_toggled({
@@ -1703,6 +1804,13 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                         .gap(16.0)
                         .child(auto_block_sw)
                         .child(auto_block_heur_sw),
+                )
+                .child(
+                    FlexBox::row()
+                        .width(Length::Fill)
+                        .align_items(AlignItems::Center)
+                        .gap(16.0)
+                        .child(monitor_signed_sw),
                 )
                 .child(
                     FlexBox::row()

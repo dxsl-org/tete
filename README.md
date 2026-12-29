@@ -1,5 +1,16 @@
 # Tete Security
 
+```text
+   ▄▄███████▄▄
+ ▄█▀▀       ▀▀█▄   Tete Security
+ ██  ███████  ██   User-Mode WFP Firewall & Behavior Monitor
+ ██    ███    ██   100% Offline · Zero Kernel Driver · Rust
+  ▀█▄  ███  ▄█▀
+    ▀█▄ ▀ ▄█▀
+      ▀███▀
+        ▀
+```
+
 Visual firewall and behaviour monitor for Windows, written in Rust. It runs fully in user mode
 (no kernel driver) and fully offline.
 

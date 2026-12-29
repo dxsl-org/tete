@@ -244,6 +244,7 @@ pub struct Strings {
     pub sw_block_doh: &'static str,
     pub sw_auto_block: &'static str,
     pub sw_auto_block_heuristics: &'static str,
+    pub sw_monitor_signed_apps: &'static str,
     pub btn_allow_once: &'static str,
     pub btn_confirm: &'static str,
     pub btn_cancel: &'static str,
@@ -425,6 +426,7 @@ pub const EN: Strings = Strings {
     sw_block_doh: "Block DoH Bypass (Force System DNS)",
     sw_auto_block: "Auto-Block Confirmed Threats (Malware / Threat Intel / Tamper)",
     sw_auto_block_heuristics: "Auto-Block Heuristic Alerts (Advanced)",
+    sw_monitor_signed_apps: "Monitor Signed Apps (RMM, Vault & Side-Load Audit)",
     btn_allow_once: "Allow Once",
     btn_confirm: "Confirm",
     btn_cancel: "Cancel",
@@ -609,6 +611,7 @@ pub const VI: Strings = Strings {
     sw_block_doh: "Chặn lách DoH (Ép qua DNS hệ thống)",
     sw_auto_block: "Tự động chặn Đe dọa Xác thực (Mã độc / Threat Intel / Sửa file)",
     sw_auto_block_heuristics: "Tự động chặn Cảnh báo Hành vi (Nâng cao)",
+    sw_monitor_signed_apps: "Giám sát App đã ký số (RMM, Vault & Side-Load)",
     btn_allow_once: "Cho phép 1 phiên",
     btn_confirm: "Xác nhận",
     btn_cancel: "Hủy",
@@ -758,6 +761,7 @@ pub fn finding_badge_label(lang: Lang, kind: SecurityFindingKind) -> &'static st
         (Lang::Vi, SecurityFindingKind::SuspiciousPersistence) => "BÁM TRỤ",
         (Lang::Vi, SecurityFindingKind::KnownMalware) => "MÃ ĐỘC ĐÃ BIẾT",
         (Lang::Vi, SecurityFindingKind::CredentialAccess) => "ĐÁNH CẮP KHÓA",
+        (Lang::Vi, SecurityFindingKind::RemoteAccessTool) => "RMM / TUNNEL",
     }
 }
 

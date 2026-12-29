@@ -1,4 +1,5 @@
 pub mod autoruns;
+pub mod banner;
 pub mod behavior;
 pub mod db;
 pub mod engine;
