@@ -142,7 +142,29 @@ impl HostPlatform for LinuxHostPlatform {
         req: &ClientRequest,
         rules: &[FirewallRule],
     ) -> Result<(), String> {
-        if !managed_mode || role == ClientRole::Admin {
+        if role == ClientRole::Admin {
+            return Ok(());
+        }
+        if self.is_elevated()
+            && matches!(
+                req,
+                ClientRequest::TerminateProcess { .. }
+                    | ClientRequest::ApplyHardening { .. }
+                    | ClientRequest::OpenInstallWindow { .. }
+                    | ClientRequest::RollbackHardening
+                    | ClientRequest::ApplyAppLockerPolicy { .. }
+                    | ClientRequest::ApplyWdacPolicy { .. }
+                    | ClientRequest::ApplyLinuxExecGuard { .. }
+                    | ClientRequest::SetManagedMode { .. }
+                    | ClientRequest::SetSecurityProfile {
+                        profile: firewall_ipc::SecurityProfile::Enterprise,
+                    }
+                    | ClientRequest::ShutdownDaemon
+            )
+        {
+            return Err("Root privileges required for OS-level or daemon control actions.".into());
+        }
+        if !managed_mode {
             return Ok(());
         }
         match req {

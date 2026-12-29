@@ -25,12 +25,13 @@ const PUBLIC_DOH_IPS: &[&str] = &[
 ];
 
 fn ip_family_match(target: &str, outbound: bool) -> Option<String> {
-    let base = target.split('/').next().unwrap_or(target);
+    let canonical = firewall_ipc::canonicalize_ip_or_cidr(target)?;
+    let base = canonical.split('/').next().unwrap_or(&canonical);
     let addr: IpAddr = base.parse().ok()?;
     let dir = if outbound { "daddr" } else { "saddr" };
     match addr {
-        IpAddr::V4(_) => Some(format!("ip {dir} {target}")),
-        IpAddr::V6(_) => Some(format!("ip6 {dir} {target}")),
+        IpAddr::V4(_) => Some(format!("ip {dir} {canonical}")),
+        IpAddr::V6(_) => Some(format!("ip6 {dir} {canonical}")),
     }
 }
 
@@ -675,5 +676,43 @@ mod tests {
         assert!(script.contains("iifname \"lo\" accept"));
         assert!(script.contains("oifname \"lo\" accept"));
         assert!(script.contains("tete-lockdown"));
+    }
+
+    #[test]
+    fn rejects_nftables_script_injection_in_ip_targets() {
+        let injected = vec![
+            sample_rule(
+                1,
+                RuleTarget::Ip {
+                    ip: "1.2.3.4/24\n  }\n}\nflush ruleset".into(),
+                },
+                RuleAction::Block,
+                RuleDirection::Outbound,
+                None,
+                None,
+            ),
+            sample_rule(
+                2,
+                RuleTarget::Ip {
+                    ip: "1.2.3.4/32 drop\n    accept #".into(),
+                },
+                RuleAction::Block,
+                RuleDirection::Both,
+                None,
+                None,
+            ),
+        ];
+        let (script, count) = render_nft_ruleset(
+            &injected,
+            &HashSet::new(),
+            &HashSet::new(),
+            &WfpProtectionOptions::default(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(count, 0);
+        assert!(!script.contains("flush ruleset"));
+        assert!(!script.contains("1.2.3.4"));
     }
 }

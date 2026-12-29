@@ -8,7 +8,7 @@ use firewall_ipc::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::db::{FirewallDb, ServiceSettings};
-use crate::path_util::normalize_rule_path;
+use crate::path_util::{normalize_rule_path, path_match_key};
 use crate::platform::{FirewallBackend, HostPlatform};
 use crate::types::WfpProtectionOptions;
 
@@ -143,8 +143,7 @@ pub(super) fn build_app_rule_map(
     for rule in rules {
         if rule.enabled {
             if let RuleTarget::App { ref app_path } = rule.target {
-                map.entry(normalize_rule_path(app_path).to_lowercase())
-                    .or_insert(rule.action);
+                map.entry(path_match_key(app_path)).or_insert(rule.action);
             }
         }
     }
@@ -207,7 +206,8 @@ pub(super) fn try_auto_quarantine_app(
     if host.is_protected_binary(app_path) {
         return false;
     }
-    let lower = host.normalize_path(app_path).to_lowercase();
+    let key = path_match_key(&host.normalize_path(app_path));
+    let lower = key.to_lowercase();
     if lower.is_empty()
         || lower == "system"
         || lower == "system idle process"
@@ -222,7 +222,7 @@ pub(super) fn try_auto_quarantine_app(
         r.enabled
             && r.locked_by_admin
             && r.action == RuleAction::Allow
-            && matches!(&r.target, RuleTarget::App { app_path: rp } if host.normalize_path(rp).to_lowercase() == lower)
+            && matches!(&r.target, RuleTarget::App { app_path: rp } if path_match_key(&host.normalize_path(rp)) == key)
     }) {
         return false;
     }
@@ -236,7 +236,7 @@ pub(super) fn try_auto_quarantine_app(
     {
         return false;
     }
-    quarantine_apps.insert(lower);
+    quarantine_apps.insert(key);
     true
 }
 

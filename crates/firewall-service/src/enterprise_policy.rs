@@ -111,44 +111,260 @@ pub fn render_applocker_policy_xml(
     xml
 }
 
-/// Generate a safe Microsoft Code Integrity (`SiPolicy`) WDAC XML policy.
-/// Keeps `Enabled:Unsigned System Integrity Policy` and `Enabled:Advanced Boot Options Menu`
-/// enabled so the machine remains recoverable even if misconfigured.
+/// Built-in Microsoft `AllowMicrosoft.xml` baseline (Windows 10/11 official Code Integrity schema)
+/// so WDAC Base Policies always allow Microsoft/WHQL kernel drivers, Windows OS binaries, Store apps,
+/// and `%WINDIR%` / `%OSDRIVE%\Program Files*` even if the host lacks `ExamplePolicies\AllowMicrosoft.xml`.
+const ALLOW_MICROSOFT_BASELINE_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy" PolicyType="Base Policy">
+  <VersionEx>10.0.3.0</VersionEx>
+  <PolicyID>{959A0F15-8985-4551-A208-5FFE9EDB3A70}</PolicyID>
+  <BasePolicyID>{959A0F15-8985-4551-A208-5FFE9EDB3A70}</BasePolicyID>
+  <PlatformID>{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}</PlatformID>
+  <Rules>
+    <Rule>
+      <Option>Enabled:Unsigned System Integrity Policy</Option>
+    </Rule>
+    <Rule>
+      <Option>Enabled:Advanced Boot Options Menu</Option>
+    </Rule>
+    <Rule>
+      <Option>Enabled:UMCI</Option>
+    </Rule>
+    <Rule>
+      <Option>Enabled:Inherit Default Policy</Option>
+    </Rule>
+    <Rule>
+      <Option>Enabled:Dynamic Code Security</Option>
+    </Rule>
+    <Rule>
+      <Option>Enabled:Update Policy No Reboot</Option>
+    </Rule>
+    <Rule>
+      <Option>Enabled:Allow Supplemental Policies</Option>
+    </Rule>
+  </Rules>
+  <EKUs>
+    <EKU ID="ID_EKU_STORE" FriendlyName="Windows Store EKU" Value="010a2b0601040182374c0301" />
+  </EKUs>
+  <FileRules>
+    <FileAttrib ID="ID_FILEATTRIB_REFRESH_POLICY" FriendlyName="RefreshPolicy.exe FileAttribute" FileName="RefreshPolicy.exe" MinimumFileVersion="10.0.19042.0" />
+  </FileRules>
+  <Signers>
+    <Signer ID="ID_SIGNER_MICROSOFT_PRODUCT_1997" Name="MincryptKnownRootMicrosoftProductRoot1997">
+      <CertRoot Type="Wellknown" Value="04" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_PRODUCT_2001" Name="MincryptKnownRootMicrosoftProductRoot2001">
+      <CertRoot Type="Wellknown" Value="05" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_PRODUCT_2010" Name="MincryptKnownRootMicrosoftProductRoot2010">
+      <CertRoot Type="Wellknown" Value="06" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_STANDARD_2011" Name="MincryptKnownRootMicrosoftStandardRoot2011">
+      <CertRoot Type="Wellknown" Value="07" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_CODEVERIFICATION_2006" Name="MincryptKnownRootMicrosoftCodeVerificationRoot2006">
+      <CertRoot Type="Wellknown" Value="08" />
+    </Signer>
+    <Signer ID="ID_SIGNER_TEST2010" Name="MincryptKnownRootMicrosoftTestRoot2010">
+      <CertRoot Type="Wellknown" Value="0A" />
+    </Signer>
+    <Signer ID="ID_SIGNER_DRM" Name="MincryptKnownRootMicrosoftDMDRoot2005">
+      <CertRoot Type="Wellknown" Value="0C" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_FLIGHT_2014" Name="MincryptKnownRootMicrosoftFlightRoot2014">
+      <CertRoot Type="Wellknown" Value="0E" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_PRODUCT_1997_UMCI" Name="MincryptKnownRootMicrosoftProductRoot1997">
+      <CertRoot Type="Wellknown" Value="04" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_PRODUCT_2001_UMCI" Name="MincryptKnownRootMicrosoftProductRoot2001">
+      <CertRoot Type="Wellknown" Value="05" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_PRODUCT_2010_UMCI" Name="MincryptKnownRootMicrosoftProductRoot2010">
+      <CertRoot Type="Wellknown" Value="06" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_STANDARD_2011_UMCI" Name="MincryptKnownRootMicrosoftStandardRoot2011">
+      <CertRoot Type="Wellknown" Value="07" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_CODEVERIFICATION_2006_UMCI" Name="MincryptKnownRootMicrosoftCodeVerificationRoot2006">
+      <CertRoot Type="Wellknown" Value="08" />
+    </Signer>
+    <Signer ID="ID_SIGNER_TEST2010_UMCI" Name="MincryptKnownRootMicrosoftTestRoot2010">
+      <CertRoot Type="Wellknown" Value="0A" />
+    </Signer>
+    <Signer ID="ID_SIGNER_DRM_UMCI" Name="MincryptKnownRootMicrosoftDMDRoot2005">
+      <CertRoot Type="Wellknown" Value="0C" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_FLIGHT_2014_UMCI" Name="MincryptKnownRootMicrosoftFlightRoot2014">
+      <CertRoot Type="Wellknown" Value="0E" />
+    </Signer>
+    <Signer ID="ID_SIGNER_STORE" Name="Microsoft MarketPlace PCA 2011">
+      <CertRoot Type="TBS" Value="FC9EDE3DCCA09186B2D3BF9B738A2050CB1A554DA2DCADB55F3F72EE17721378" />
+      <CertEKU ID="ID_EKU_STORE" />
+    </Signer>
+    <Signer ID="ID_SIGNER_MICROSOFT_REFRESH_POLICY" Name="Microsoft Code Signing PCA 2011">
+      <CertRoot Type="TBS" Value="F6F717A43AD9ABDDC8CEFDDE1C505462535E7D1307E630F9544A2D14FE8BF26E" />
+      <CertPublisher Value="Microsoft Corporation" />
+      <FileAttribRef RuleID="ID_FILEATTRIB_REFRESH_POLICY" />
+    </Signer>
+  </Signers>
+  <SigningScenarios>
+    <SigningScenario Value="131" ID="ID_SIGNINGSCENARIO_KMCI" FriendlyName="Kernel Mode Signing Scenario">
+      <ProductSigners>
+        <AllowedSigners>
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_PRODUCT_1997" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_PRODUCT_2001" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_PRODUCT_2010" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_STANDARD_2011" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_CODEVERIFICATION_2006" />
+          <AllowedSigner SignerId="ID_SIGNER_DRM" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_FLIGHT_2014" />
+          <AllowedSigner SignerId="ID_SIGNER_TEST2010" />
+        </AllowedSigners>
+      </ProductSigners>
+    </SigningScenario>
+    <SigningScenario Value="12" ID="ID_SIGNINGSCENARIO_UMCI" FriendlyName="User Mode Signing Scenario">
+      <ProductSigners>
+        <AllowedSigners>
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_PRODUCT_1997_UMCI" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_PRODUCT_2001_UMCI" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_PRODUCT_2010_UMCI" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_STANDARD_2011_UMCI" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_CODEVERIFICATION_2006_UMCI" />
+          <AllowedSigner SignerId="ID_SIGNER_DRM_UMCI" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_FLIGHT_2014_UMCI" />
+          <AllowedSigner SignerId="ID_SIGNER_STORE" />
+          <AllowedSigner SignerId="ID_SIGNER_MICROSOFT_REFRESH_POLICY" />
+          <AllowedSigner SignerId="ID_SIGNER_TEST2010_UMCI" />
+        </AllowedSigners>
+      </ProductSigners>
+    </SigningScenario>
+  </SigningScenarios>
+  <UpdatePolicySigners />
+  <CiSigners>
+    <CiSigner SignerId="ID_SIGNER_STORE" />
+  </CiSigners>
+  <HvciOptions>0</HvciOptions>
+</SiPolicy>
+"#;
+
+fn replace_xml_tag_body(xml: &str, tag: &str, new_body: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    if let Some(start) = xml.find(&open) {
+        let body_start = start + open.len();
+        if let Some(rel_end) = xml[body_start..].find(&close) {
+            let mut out = String::with_capacity(xml.len() + new_body.len());
+            out.push_str(&xml[..body_start]);
+            out.push_str(new_body);
+            out.push_str(&xml[body_start + rel_end..]);
+            return out;
+        }
+    }
+    xml.to_string()
+}
+
+fn strip_audit_mode_rule(xml: &str) -> String {
+    let mut out = xml.to_string();
+    for pattern in [
+        "    <Rule>\r\n      <Option>Enabled:Audit Mode</Option>\r\n    </Rule>\r\n",
+        "    <Rule>\n      <Option>Enabled:Audit Mode</Option>\n    </Rule>\n",
+        "<Rule><Option>Enabled:Audit Mode</Option></Rule>",
+    ] {
+        out = out.replace(pattern, "");
+    }
+    out
+}
+
+/// Validate that a compiled WDAC XML policy has populated signers and allowed signers
+/// so an empty default-deny `Enabled:UMCI` policy can never brick user-mode execution or boot.
+pub fn validate_wdac_xml_has_signers(xml: &str) -> Result<(), String> {
+    if !xml.contains("<Signer ") || !xml.contains("<AllowedSigner ") {
+        return Err(
+            "Security refusal: WDAC policy has empty <Signers>/<AllowedSigners> and would block OS boot."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Generate a boot-safe Microsoft Code Integrity (`SiPolicy`) WDAC XML policy derived from
+/// Windows' official `AllowMicrosoft.xml` baseline (all Microsoft/WHQL kernel + user-mode signers)
+/// plus `%WINDIR%\*`, `%OSDRIVE%\Program Files\*`, and `%OSDRIVE%\Program Files (x86)\*` allow rules.
 pub fn render_wdac_policy_xml(mode: EnterprisePolicyMode) -> String {
-    let audit_opt = if mode == EnterprisePolicyMode::Audit {
-        "    <Rule>\n      <Option>Enabled:Audit Mode</Option>\n    </Rule>\n"
-    } else {
-        ""
-    };
-    format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-<SiPolicy xmlns=\"urn:schemas-microsoft-com:sipolicy\" PolicyType=\"Base Policy\">\n\
-  <VersionEx>1.0.0.0</VersionEx>\n\
-  <PolicyID>{TETE_WDAC_POLICY_GUID}</PolicyID>\n\
-  <BasePolicyID>{TETE_WDAC_POLICY_GUID}</BasePolicyID>\n\
-  <Rules>\n\
-    <Rule>\n      <Option>Enabled:Unsigned System Integrity Policy</Option>\n    </Rule>\n\
-    <Rule>\n      <Option>Enabled:Advanced Boot Options Menu</Option>\n    </Rule>\n\
-    <Rule>\n      <Option>Enabled:UMCI</Option>\n    </Rule>\n\
-    <Rule>\n      <Option>Enabled:Allow Supplemental Policies</Option>\n    </Rule>\n\
-{audit_opt}\
-  </Rules>\n\
-  <EKUs />\n\
-  <FileRules />\n\
-  <Signers />\n\
-  <SigningScenarios>\n\
-    <SigningScenario Value=\"131\" ID=\"ID_SIGNINGSCENARIO_DRIVERS_1\" FriendlyName=\"Kernel Drivers\" />\n\
-    <SigningScenario Value=\"12\" ID=\"ID_SIGNINGSCENARIO_WINDOWS\" FriendlyName=\"User Mode Code Integrity\" />\n\
-  </SigningScenarios>\n\
-  <UpdatePolicySigners />\n\
-  <CiSigners />\n\
-  <HvciOptions>0</HvciOptions>\n\
-</SiPolicy>\n"
-    )
+    let host_template =
+        Path::new(r"C:\Windows\schemas\CodeIntegrity\ExamplePolicies\AllowMicrosoft.xml");
+    let base = std::fs::read_to_string(host_template)
+        .ok()
+        .filter(|s| {
+            s.contains("<Signer ")
+                && s.contains("<AllowedSigner ")
+                && s.contains("</ProductSigners>")
+        })
+        .unwrap_or_else(|| ALLOW_MICROSOFT_BASELINE_XML.to_string());
+
+    let mut xml = replace_xml_tag_body(&base, "PolicyID", TETE_WDAC_POLICY_GUID);
+    xml = replace_xml_tag_body(&xml, "BasePolicyID", TETE_WDAC_POLICY_GUID);
+    xml = strip_audit_mode_rule(&xml);
+
+    // Ensure recovery, UMCI, and runtime filepath options are present.
+    let mut extra_rules = String::new();
+    for opt in [
+        "Enabled:Unsigned System Integrity Policy",
+        "Enabled:Advanced Boot Options Menu",
+        "Enabled:UMCI",
+        "Enabled:Update Policy No Reboot",
+        "Enabled:Allow Supplemental Policies",
+        "Disabled:Runtime FilePath Rule Protection",
+    ] {
+        if !xml.contains(opt) {
+            extra_rules.push_str(&format!(
+                "    <Rule>\n      <Option>{opt}</Option>\n    </Rule>\n"
+            ));
+        }
+    }
+    if mode == EnterprisePolicyMode::Audit {
+        extra_rules
+            .push_str("    <Rule>\n      <Option>Enabled:Audit Mode</Option>\n    </Rule>\n");
+    }
+    if !extra_rules.is_empty() {
+        xml = xml.replacen("</Rules>", &format!("{extra_rules}  </Rules>"), 1);
+    }
+
+    // Add Program Files & Windows path allow rules so Tete and installed apps run under UMCI Enforce.
+    let allow_file_rules = "    <Allow ID=\"ID_ALLOW_TETE_WINDIR\" FriendlyName=\"Allow Windows\" FilePath=\"%WINDIR%\\*\" />\n    <Allow ID=\"ID_ALLOW_TETE_PF64\" FriendlyName=\"Allow Program Files\" FilePath=\"%OSDRIVE%\\Program Files\\*\" />\n    <Allow ID=\"ID_ALLOW_TETE_PF86\" FriendlyName=\"Allow Program Files x86\" FilePath=\"%OSDRIVE%\\Program Files (x86)\\*\" />\n";
+    if xml.contains("</FileRules>") {
+        xml = xml.replacen(
+            "</FileRules>",
+            &format!("{allow_file_rules}  </FileRules>"),
+            1,
+        );
+    } else if xml.contains("<FileRules />") {
+        xml = xml.replacen(
+            "<FileRules />",
+            &format!("<FileRules>\n{allow_file_rules}  </FileRules>"),
+            1,
+        );
+    }
+
+    // Reference the Allow FileRules inside `<ProductSigners>` of User Mode SigningScenario (`Value="12"`).
+    let file_rules_ref = "\n        <FileRulesRef>\n          <FileRuleRef RuleID=\"ID_ALLOW_TETE_WINDIR\" />\n          <FileRuleRef RuleID=\"ID_ALLOW_TETE_PF64\" />\n          <FileRuleRef RuleID=\"ID_ALLOW_TETE_PF86\" />\n        </FileRulesRef>\n      </ProductSigners>";
+    if let Some(umci_pos) = xml.find("Value=\"12\"") {
+        if let Some(rel_close) = xml[umci_pos..].find("</ProductSigners>") {
+            let insert_at = umci_pos + rel_close;
+            let mut patched = String::with_capacity(xml.len() + file_rules_ref.len());
+            patched.push_str(&xml[..insert_at]);
+            patched.push_str(file_rules_ref);
+            patched.push_str(&xml[insert_at + "</ProductSigners>".len()..]);
+            xml = patched;
+        }
+    }
+    xml
 }
 
 fn run_ps(script: &str) -> Result<String, String> {
-    let out = Command::new("powershell.exe")
+    let ps_exe = crate::managed::system32_exe(r"WindowsPowerShell\v1.0\powershell.exe")?;
+    let out = Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -206,10 +422,12 @@ pub fn apply_applocker_policy(
     std::fs::write(&policy_file, &xml).map_err(|e| format!("write AppLocker XML: {e}"))?;
 
     if mode != EnterprisePolicyMode::Off {
-        let _ = Command::new("sc.exe")
-            .args(["config", "AppIDSvc", "start=", "auto"])
-            .output();
-        let _ = Command::new("sc.exe").args(["start", "AppIDSvc"]).output();
+        if let Ok(sc_exe) = crate::managed::system32_exe("sc.exe") {
+            let _ = Command::new(&sc_exe)
+                .args(["config", "AppIDSvc", "start=", "auto"])
+                .output();
+            let _ = Command::new(&sc_exe).args(["start", "AppIDSvc"]).output();
+        }
     }
 
     let cmd = format!(
@@ -250,9 +468,11 @@ pub fn apply_wdac_policy(
     let mut st = load_state(data_dir);
 
     if mode == EnterprisePolicyMode::Off {
-        let _ = Command::new("CiTool.exe")
-            .args(["--remove-policy", TETE_WDAC_POLICY_GUID, "-json"])
-            .output();
+        if let Ok(citool) = crate::managed::system32_exe("CiTool.exe") {
+            let _ = Command::new(citool)
+                .args(["--remove-policy", TETE_WDAC_POLICY_GUID, "-json"])
+                .output();
+        }
         let active = active_wdac_cip_path();
         if active.exists() {
             let _ = std::fs::remove_file(&active);
@@ -268,6 +488,7 @@ pub fn apply_wdac_policy(
     }
 
     let xml = render_wdac_policy_xml(mode);
+    validate_wdac_xml_has_signers(&xml)?;
     let xml_file = data_dir.join(WDAC_POLICY_XML_FILE);
     let cip_file = data_dir.join(WDAC_POLICY_CIP_FILE);
     std::fs::write(&xml_file, &xml).map_err(|e| format!("write WDAC XML: {e}"))?;
@@ -279,10 +500,15 @@ pub fn apply_wdac_policy(
     );
     run_ps(&convert_cmd)?;
 
-    let citool_ok = Command::new("CiTool.exe")
-        .args(["--update-policy", &cip_file.to_string_lossy(), "-json"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let citool_ok = crate::managed::system32_exe("CiTool.exe")
+        .ok()
+        .and_then(|citool| {
+            Command::new(citool)
+                .args(["--update-policy", &cip_file.to_string_lossy(), "-json"])
+                .output()
+                .ok()
+        })
+        .is_some_and(|o| o.status.success());
     if !citool_ok {
         let dest = active_wdac_cip_path();
         if let Some(parent) = dest.parent() {
@@ -349,10 +575,34 @@ mod tests {
         assert!(audit.contains("Enabled:Unsigned System Integrity Policy"));
         assert!(audit.contains("Enabled:Advanced Boot Options Menu"));
         assert!(audit.contains("Enabled:UMCI"));
+        assert!(audit.contains("Disabled:Runtime FilePath Rule Protection"));
+        assert!(audit.contains("ID_ALLOW_TETE_PF64"));
+        assert!(validate_wdac_xml_has_signers(&audit).is_ok());
 
         let enforce = render_wdac_policy_xml(EnterprisePolicyMode::Enforce);
         assert!(!enforce.contains("Enabled:Audit Mode"));
         assert!(enforce.contains("Enabled:Unsigned System Integrity Policy"));
         assert!(enforce.contains("Enabled:Advanced Boot Options Menu"));
+        assert!(validate_wdac_xml_has_signers(&enforce).is_ok());
+        assert!(validate_wdac_xml_has_signers("<SiPolicy><Signers /></SiPolicy>").is_err());
+
+        // Verify live `ConvertFrom-CIPolicy` compiles the generated Enforce XML cleanly.
+        let base = std::env::temp_dir().join(format!("tete_wdac_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        let xml_path = base.join("policy.xml");
+        let cip_path = base.join("policy.cip");
+        std::fs::write(&xml_path, &enforce).expect("write temp wdac xml");
+        let cmd = format!(
+            "ConvertFrom-CIPolicy -XmlFilePath '{}' -BinaryFilePath '{}'",
+            ps_quote(&xml_path),
+            ps_quote(&cip_path)
+        );
+        let res = run_ps(&cmd);
+        let cip_len = std::fs::metadata(&cip_path).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            res.is_ok() && cip_len > 0,
+            "ConvertFrom-CIPolicy must compile generated WDAC Enforce XML: {res:?} (len={cip_len})"
+        );
     }
 }

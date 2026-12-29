@@ -1,6 +1,6 @@
 pub mod ring;
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +49,71 @@ pub fn parse_ipv6_cidr(input: &str) -> Option<([u8; 16], u8)> {
 
 /// Returns `true` when `input` is a syntactically valid IPv4/IPv6 address or CIDR block.
 pub fn is_valid_ip_or_cidr(input: &str) -> bool {
-    parse_ipv4_cidr(input).is_some() || parse_ipv6_cidr(input).is_some()
+    canonicalize_ip_or_cidr(input).is_some()
+}
+
+/// Strictly validate and canonicalize an IPv4/IPv6 address or CIDR block, rejecting any
+/// whitespace, newlines, comments, or trailing tokens so the result is safe to embed in
+/// firewall rulesets (e.g. `nft -f -`).
+pub fn canonicalize_ip_or_cidr(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_whitespace() || matches!(b, b'#' | b';' | b'{' | b'}' | b'"' | b'\'')
+        })
+    {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        if prefix_part.is_empty() || !prefix_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if let Ok(v4) = ip_part.parse::<Ipv4Addr>() {
+            let p: u32 = prefix_part.parse().ok()?;
+            if p > 32 {
+                return None;
+            }
+            let mask = if p == 0 { 0u32 } else { !0u32 << (32 - p) };
+            let masked = Ipv4Addr::from(u32::from(v4) & mask);
+            return Some(format!("{masked}/{p}"));
+        }
+        if let Ok(v6) = ip_part.parse::<Ipv6Addr>() {
+            let p: u8 = prefix_part.parse().ok()?;
+            if p > 128 {
+                return None;
+            }
+            let mask = if p == 0 { 0u128 } else { !0u128 << (128 - p) };
+            let masked = Ipv6Addr::from(u128::from_be_bytes(v6.octets()) & mask);
+            return Some(format!("{masked}/{p}"));
+        }
+        return None;
+    }
+    trimmed.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+/// Returns `true` when `target` is contained within the IPv4/IPv6 address or CIDR `cidr_or_ip`.
+pub fn cidr_contains_ip(cidr_or_ip: &str, target: IpAddr) -> bool {
+    match target {
+        IpAddr::V4(v4) => {
+            if let Some((net, mask)) = parse_ipv4_cidr(cidr_or_ip) {
+                (u32::from(v4) & mask) == net
+            } else {
+                false
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some((net, prefix_len)) = parse_ipv6_cidr(cidr_or_ip) {
+                let mask = if prefix_len == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix_len)
+                };
+                (u128::from_be_bytes(v6.octets()) & mask) == u128::from_be_bytes(net)
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// Default local Windows Named Pipe exposed by `tete-service`.
@@ -1367,5 +1431,23 @@ mod tests {
         assert!(is_valid_ip_or_cidr("10.0.0.0/8"));
         assert!(is_valid_ip_or_cidr("2606:4700::1111"));
         assert!(!is_valid_ip_or_cidr("not-an-ip"));
+        assert_eq!(
+            canonicalize_ip_or_cidr("192.168.1.42/24").as_deref(),
+            Some("192.168.1.0/24")
+        );
+        assert!(canonicalize_ip_or_cidr("1.2.3.4/24\nflush ruleset").is_none());
+        assert!(canonicalize_ip_or_cidr("1.2.3.4/32 drop #").is_none());
+        assert!(cidr_contains_ip(
+            "192.168.1.0/24",
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))
+        ));
+        assert!(!cidr_contains_ip(
+            "192.168.1.0/24",
+            IpAddr::V4(Ipv4Addr::new(192, 168, 2, 1))
+        ));
+        assert!(cidr_contains_ip(
+            "2001:db8::/32",
+            "2001:db8::1".parse().unwrap()
+        ));
     }
 }

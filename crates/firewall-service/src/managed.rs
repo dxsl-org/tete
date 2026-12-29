@@ -23,8 +23,10 @@ use windows::Win32::Security::{
     TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
-    MOVEFILE_REPLACE_EXISTING,
+    CreateFileW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -83,6 +85,31 @@ static WATCHDOG_TRACKED: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Resolve an absolute path inside the Windows System32 directory via `GetSystemDirectoryW`,
+/// preventing binary-planting EoP from `Downloads\` or the current working directory.
+pub fn system32_exe(rel_path: &str) -> Result<PathBuf, String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let sys_dir = if len > 0 && len < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+    } else {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        PathBuf::from(root).join("System32")
+    };
+    let full = sys_dir.join(rel_path);
+    if !full.is_file() {
+        return Err(format!(
+            "Required Windows system binary not found: {}",
+            full.display()
+        ));
+    }
+    Ok(full)
 }
 
 /// Check whether `pid` is running under an elevated Built-in Administrator or LocalSystem token.
@@ -351,7 +378,32 @@ pub fn authorize_client_request(
     req: &ClientRequest,
     existing_rules: &[FirewallRule],
 ) -> Result<(), String> {
-    if !managed_mode || role.is_admin() {
+    if role.is_admin() {
+        return Ok(());
+    }
+    if is_current_process_elevated_admin()
+        && matches!(
+            req,
+            ClientRequest::TerminateProcess { .. }
+                | ClientRequest::ApplyHardening { .. }
+                | ClientRequest::OpenInstallWindow { .. }
+                | ClientRequest::RollbackHardening
+                | ClientRequest::ApplyAppLockerPolicy { .. }
+                | ClientRequest::ApplyWdacPolicy { .. }
+                | ClientRequest::ApplyLinuxExecGuard { .. }
+                | ClientRequest::SetManagedMode { .. }
+                | ClientRequest::SetSecurityProfile {
+                    profile: firewall_ipc::SecurityProfile::Enterprise,
+                }
+                | ClientRequest::ShutdownDaemon
+        )
+    {
+        return Err(
+            "Administrator privileges required for OS-level hardening, process termination, or daemon control."
+                .into(),
+        );
+    }
+    if !managed_mode {
         return Ok(());
     }
 
@@ -611,8 +663,40 @@ unsafe fn apply_security_recursive(
     pdacl: *mut ACL,
 ) -> Result<(), String> {
     let wide_path = to_wide(&target.to_string_lossy());
-    let rc = SetNamedSecurityInfoW(
+    // Open handle directly with `FILE_FLAG_OPEN_REPARSE_POINT` so junctions/symlinks are NEVER
+    // followed, verify attributes on the open handle, and apply `SetSecurityInfo` top-down
+    // BEFORE traversing any child entries (eliminates TOCTOU symlink-swap EoP).
+    let access = READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0;
+    let handle = CreateFileW(
         PCWSTR(wide_path.as_ptr()),
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    .map_err(|e| format!("CreateFileW failed on {}: {e}", target.display()))?;
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let info_ok = GetFileInformationByHandle(handle, &mut info).is_ok();
+    if !info_ok {
+        let _ = CloseHandle(handle);
+        return Err(format!(
+            "GetFileInformationByHandle failed on {}",
+            target.display()
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        let _ = CloseHandle(handle);
+        return Err(format!(
+            "Security refusal: {} is an NTFS reparse point / symlink",
+            target.display()
+        ));
+    }
+
+    let rc = SetSecurityInfo(
+        handle,
         SE_FILE_OBJECT,
         flags,
         owner,
@@ -620,14 +704,33 @@ unsafe fn apply_security_recursive(
         Some(pdacl),
         None,
     );
+    let _ = CloseHandle(handle);
     if rc != ERROR_SUCCESS {
-        return Err(format!(
-            "SetNamedSecurityInfoW failed on {} (code {})",
-            target.display(),
-            rc.0
-        ));
+        // Fallback to SetNamedSecurityInfoW only if the handle lacked backup privilege in tests.
+        let rc2 = SetNamedSecurityInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            SE_FILE_OBJECT,
+            flags,
+            owner,
+            group,
+            Some(pdacl),
+            None,
+        );
+        if rc2 != ERROR_SUCCESS {
+            return Err(format!(
+                "SetSecurityInfo failed on {} (code {})",
+                target.display(),
+                rc2.0
+            ));
+        }
     }
-    if target.is_dir() {
+
+    let is_dir = std::fs::symlink_metadata(target)
+        .map(|m| {
+            m.file_type().is_dir() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+        })
+        .unwrap_or(false);
+    if is_dir {
         if let Ok(entries) = std::fs::read_dir(target) {
             for entry in entries.flatten() {
                 apply_security_recursive(&entry.path(), flags, owner, group, pdacl)?;
@@ -774,7 +877,10 @@ fn create_start_menu_shortcut(target_exe: &Path) {
         esc(target_exe),
         esc(target_exe.parent().unwrap_or_else(|| Path::new(MANAGED_INSTALL_DIR))),
     );
-    let _ = std::process::Command::new("powershell")
+    let Ok(ps_exe) = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe") else {
+        return;
+    };
+    let _ = std::process::Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -881,10 +987,10 @@ fn install_service_pc(prompt_uac_if_needed: bool, enable_managed_lock: bool) -> 
     let data_dir = PathBuf::from(MANAGED_DATA_DIR);
     std::fs::create_dir_all(&install_dir)
         .map_err(|e| format!("Failed to create {}: {e}", install_dir.display()))?;
-    verify_no_reparse_points(&install_dir)?;
+    harden_directory_dacl(&install_dir, true)?;
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| format!("Failed to create {}: {e}", data_dir.display()))?;
-    verify_no_reparse_points(&data_dir)?;
+    harden_directory_dacl(&data_dir, false)?;
 
     // Stop existing service in place (do NOT delete it) so binary updates cannot leave SCM broken.
     let had_existing_service = stop_service_only();

@@ -994,13 +994,20 @@ impl FirewallDb {
     }
 }
 
-fn normalize_target(target: &RuleTarget) -> (&'static str, String) {
+fn normalize_target(target: &RuleTarget) -> rusqlite::Result<(&'static str, String)> {
     match target {
-        RuleTarget::App { app_path } => ("app", normalize_rule_path(app_path)),
+        RuleTarget::App { app_path } => Ok(("app", normalize_rule_path(app_path))),
         RuleTarget::Domain { domain } => {
-            ("domain", domain.trim().trim_end_matches('.').to_lowercase())
+            Ok(("domain", domain.trim().trim_end_matches('.').to_lowercase()))
         }
-        RuleTarget::Ip { ip } => ("ip", ip.trim().to_string()),
+        RuleTarget::Ip { ip } => {
+            let canonical = firewall_ipc::canonicalize_ip_or_cidr(ip).ok_or_else(|| {
+                rusqlite::Error::InvalidParameterName(format!(
+                    "Invalid IP address or CIDR target: {ip}"
+                ))
+            })?;
+            Ok(("ip", canonical))
+        }
     }
 }
 
@@ -1041,7 +1048,7 @@ fn add_rule_with_details_in_conn(
     let locked_i: i64 = if locked_by_admin { 1 } else { 0 };
     let port_i: Option<i64> = remote_port.map(i64::from);
     let proto_i: Option<i64> = protocol.map(i64::from);
-    let (kind, value) = normalize_target(target);
+    let (kind, value) = normalize_target(target)?;
 
     let existing: Option<(i64, i64)> = conn
         .query_row(

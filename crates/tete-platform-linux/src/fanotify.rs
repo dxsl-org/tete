@@ -18,6 +18,42 @@ pub enum ExecDecision {
     Deny,
 }
 
+/// Fast-path check for paths that are known untrusted/user-writable execution locations on Linux.
+/// Standard root-owned system directories (`/usr/bin`, `/bin`, `/usr/lib`, etc.) are allowed
+/// without ever spawning an external package-manager process inside `FAN_OPEN_EXEC_PERM`.
+pub fn is_untrusted_linux_exec_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if [
+        "/tmp/",
+        "/var/tmp/",
+        "/dev/shm/",
+        "/run/user/",
+        "/home/",
+        "/root/",
+    ]
+    .iter()
+    .any(|p| trimmed.starts_with(p))
+    {
+        return true;
+    }
+    let in_sys = [
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/bin/",
+        "/sbin/",
+        "/usr/lib/",
+        "/usr/lib64/",
+        "/usr/libexec/",
+        "/lib/",
+        "/lib64/",
+        "/snap/",
+        "/nix/store/",
+    ]
+    .iter()
+    .any(|p| trimmed.starts_with(p));
+    !in_sys
+}
+
 /// Evaluate whether a Linux binary execution should be allowed, audited, or denied
 /// under the active `EnterprisePolicyMode`.
 pub fn evaluate_linux_exec_permission(
@@ -31,19 +67,7 @@ pub fn evaluate_linux_exec_permission(
     if matches!(trust, SignatureStatus::Signed { .. }) {
         return ExecDecision::Allow;
     }
-    let lower = path.trim().to_lowercase();
-    let in_sys_bin = [
-        "/usr/bin/",
-        "/usr/sbin/",
-        "/bin/",
-        "/sbin/",
-        "/usr/lib/",
-        "/lib/",
-        "/lib64/",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p));
-    if in_sys_bin && !matches!(trust, SignatureStatus::Invalid { .. }) {
+    if !is_untrusted_linux_exec_path(path) && !matches!(trust, SignatureStatus::Invalid { .. }) {
         return ExecDecision::Allow;
     }
     match mode {
@@ -356,9 +380,7 @@ impl FanotifyExecGuard {
         use std::collections::HashSet;
         use std::ffi::CString;
         use std::os::unix::fs::MetadataExt;
-        use std::path::Path;
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-        use tete_core::platform::TrustVerifier;
 
         const FAN_CLASS_CONTENT: libc::c_uint = 0x0000_0004;
         const FAN_CLOEXEC: libc::c_uint = 0x0000_0001;
@@ -425,7 +447,6 @@ impl FanotifyExecGuard {
         let stop_bg = Arc::clone(&stop_flag);
         let run_bg = Arc::clone(&running);
         let self_pid = std::process::id();
-        let trust = crate::trust::LinuxTrustVerifier::new();
 
         let worker = std::thread::Builder::new()
             .name("tete-linux-fanotify-exec".into())
@@ -448,17 +469,37 @@ impl FanotifyExecGuard {
                         continue;
                     }
                     let cur_mode = u8_to_mode(mode_bg.load(Ordering::Relaxed));
+                    let stopping = stop_bg.load(Ordering::Relaxed);
                     for rec in parse_fanotify_metadata_records(&buf[..n as usize]) {
                         if rec.fd < 0 {
                             continue;
                         }
                         let mut allow = true;
-                        if rec.pid > 0 && rec.pid as u32 != self_pid {
-                            if let Ok(resolved) =
-                                std::fs::read_link(format!("/proc/self/fd/{}", rec.fd))
-                            {
+                        if !stopping && rec.pid > 0 && rec.pid as u32 != self_pid {
+                            let fd_path = format!("/proc/self/fd/{}", rec.fd);
+                            if let Ok(resolved) = std::fs::read_link(&fd_path) {
                                 let path_str = resolved.to_string_lossy();
-                                let sig = trust.verify_signature(Path::new(path_str.as_ref()));
+                                // CRITICAL: Never spawn external subprocesses (`dpkg-query`/`rpm`/
+                                // `pacman`) inside `FAN_OPEN_EXEC_PERM` — on single-partition `/`
+                                // mounts, child `execve()` deadlocks waiting on this very `fan_fd`!
+                                // Evaluate trust purely in-process via `stat()` metadata.
+                                let sig = match std::fs::metadata(&fd_path) {
+                                    Ok(meta) if (meta.mode() & 0o002) != 0 => {
+                                        SignatureStatus::Invalid { code: 0x0002 }
+                                    }
+                                    Ok(meta)
+                                        if meta.uid() == 0
+                                            && (meta.mode() & 0o022) == 0
+                                            && !is_untrusted_linux_exec_path(&path_str) =>
+                                    {
+                                        SignatureStatus::Signed {
+                                            publisher: "Root System Binary".into(),
+                                            is_microsoft: true,
+                                            thumbprint: None,
+                                        }
+                                    }
+                                    _ => SignatureStatus::Unsigned,
+                                };
                                 match evaluate_linux_exec_permission(&path_str, cur_mode, &sig) {
                                     ExecDecision::Allow => allow = true,
                                     ExecDecision::AuditAlert => {
@@ -488,6 +529,29 @@ impl FanotifyExecGuard {
                                 resp.len(),
                             );
                             libc::close(rec.fd);
+                        }
+                    }
+                }
+                // Drain any pending permission events with FAN_ALLOW before closing `fan_fd`
+                // so no process is left blocked during teardown.
+                loop {
+                    let n = unsafe {
+                        libc::read(fan_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    for rec in parse_fanotify_metadata_records(&buf[..n as usize]) {
+                        if rec.fd >= 0 {
+                            let resp = encode_fanotify_response(rec.fd, true);
+                            unsafe {
+                                let _ = libc::write(
+                                    fan_fd,
+                                    resp.as_ptr() as *const libc::c_void,
+                                    resp.len(),
+                                );
+                                libc::close(rec.fd);
+                            }
                         }
                     }
                 }
@@ -578,6 +642,14 @@ mod tests {
         buf.extend_from_slice(&encode_record(24, 2, 0x20, 11, 9999));
 
         let records = parse_fanotify_metadata_records(&buf);
+        assert_eq!(records.len(), 2);
+        assert!(!is_untrusted_linux_exec_path("/usr/bin/dpkg-query"));
+        assert!(!is_untrusted_linux_exec_path("/bin/sh"));
+        assert!(is_untrusted_linux_exec_path("/tmp/dropper"));
+        assert!(is_untrusted_linux_exec_path(
+            "/home/alice/Downloads/payload"
+        ));
+        assert!(is_untrusted_linux_exec_path("/dev/shm/x"));
         assert_eq!(
             records,
             vec![

@@ -1705,7 +1705,10 @@ fn collect_browser_extensions(out: &mut Vec<(AutorunCandidate, HashMap<String, S
 fn collect_wmi_subscriptions(out: &mut Vec<(AutorunCandidate, HashMap<String, String>)>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(output) = std::process::Command::new("powershell")
+    let Ok(ps_exe) = crate::managed::system32_exe(r"WindowsPowerShell\v1.0\powershell.exe") else {
+        return;
+    };
+    let Ok(output) = std::process::Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",

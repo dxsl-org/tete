@@ -91,7 +91,23 @@ fn main() {
             .map(|d| d.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
     };
-    init_file_and_stderr_logging(&log_base_dir.join("logs"), "tete-service", "info");
+    let mut safe_to_log_to_file = true;
+    if is_current_process_elevated_admin()
+        && log_base_dir
+            .to_string_lossy()
+            .eq_ignore_ascii_case(firewall_service::managed::MANAGED_DATA_DIR)
+        && (std::fs::create_dir_all(&log_base_dir).is_err()
+            || firewall_service::managed::harden_directory_dacl(&log_base_dir, false).is_err())
+    {
+        eprintln!(
+            "Security refusal: {} failed reparse-point / DACL hardening; disabling file logging.",
+            log_base_dir.display()
+        );
+        safe_to_log_to_file = false;
+    }
+    if safe_to_log_to_file {
+        init_file_and_stderr_logging(&log_base_dir.join("logs"), "tete-service", "info");
+    }
 
     match mode {
         "service" => {

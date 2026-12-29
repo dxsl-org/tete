@@ -1138,3 +1138,62 @@ async fn mock_hardening_apply_install_window_expiry_and_rollback() {
         EnterprisePolicyMode::Enforce
     );
 }
+
+#[tokio::test]
+async fn standard_user_denied_eop_commands_even_when_unmanaged() {
+    use firewall_ipc::{EnterprisePolicyMode, HardeningLevel, SecurityProfile};
+
+    let mut h = TestHarness::new("unmanaged_eop_guard", HashMap::new());
+    assert!(!h.engine.settings.managed_mode);
+
+    let forbidden = [
+        ClientRequest::TerminateProcess {
+            pid: 4242,
+            create_time: 0,
+        },
+        ClientRequest::ApplyHardening {
+            level: HardeningLevel::SafeDataLock,
+            disable_wsh: false,
+        },
+        ClientRequest::ApplyWdacPolicy {
+            mode: EnterprisePolicyMode::Audit,
+        },
+        ClientRequest::ApplyAppLockerPolicy {
+            mode: EnterprisePolicyMode::Audit,
+        },
+        ClientRequest::ApplyLinuxExecGuard {
+            mode: EnterprisePolicyMode::Enforce,
+        },
+        ClientRequest::SetSecurityProfile {
+            profile: SecurityProfile::Enterprise,
+        },
+        ClientRequest::ShutdownDaemon,
+    ];
+    for req in forbidden {
+        let reply = h.send_cmd(ClientRole::StandardUser, req.clone()).await;
+        assert!(
+            matches!(reply, Some(ServerEvent::OperationResult { ok: false, .. })),
+            "expected StandardUser to be denied {req:?} on elevated daemon even when !managed_mode, got {reply:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn linux_posix_quarantine_and_unquarantine_roundtrip() {
+    let mut h = TestHarness::new("posix_quarantine_roundtrip", HashMap::new());
+    h.engine.quarantine_apps.insert("/usr/bin/curl".into());
+
+    let reply = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::UnquarantineApp {
+                app_path: "/usr/bin/curl".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(reply, Some(ServerEvent::OperationResult { ok: true, .. })),
+        "expected POSIX unquarantine to succeed, got {reply:?}"
+    );
+    assert!(!h.engine.quarantine_apps.contains("/usr/bin/curl"));
+}

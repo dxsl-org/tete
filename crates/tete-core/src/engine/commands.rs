@@ -2,14 +2,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use firewall_ipc::{
-    AutorunEntry, ClientRequest, HistoryWindow, RuleAction, RuleDirection, RuleTarget, ServerEvent,
-    ServiceMode, StorageMode,
+    AutorunEntry, ClientRequest, ClientRole, HistoryWindow, RuleAction, RuleDirection, RuleTarget,
+    SecurityProfile, ServerEvent, ServiceMode, StorageMode,
 };
 use tokio::sync::{mpsc, watch};
 
 use crate::db::{now_unix, ServiceSettings};
 use crate::filescan::looks_like_yara;
-use crate::path_util::normalize_rule_path;
+use crate::path_util::{normalize_rule_path, path_match_key};
 use crate::types::{resolve_domain_ips, IncomingClientCommand};
 
 use super::domain_cache::enabled_domain_set;
@@ -19,6 +19,60 @@ use super::helpers::{
 };
 use super::import_feed_message;
 use super::state::EngineState;
+
+/// Mandatory baseline authorization enforced whenever the daemon runs with elevated
+/// OS privileges (`NT AUTHORITY\SYSTEM` / `Administrator` / `root`), **even when**
+/// `managed_mode == false`. Prevents unprivileged local clients from abusing the elevated
+/// service for process termination, OS hardening/boot policy tampering, or daemon shutdown.
+pub fn authorize_elevated_daemon_request(
+    is_service_elevated: bool,
+    storage_mode: StorageMode,
+    managed_mode: bool,
+    role: ClientRole,
+    req: &ClientRequest,
+) -> Result<(), String> {
+    if !is_service_elevated || role.is_admin() {
+        return Ok(());
+    }
+    // Tier 1: Always require Admin/root for OS-level EoP, kernel policies, or daemon shutdown.
+    if matches!(
+        req,
+        ClientRequest::TerminateProcess { .. }
+            | ClientRequest::ApplyHardening { .. }
+            | ClientRequest::OpenInstallWindow { .. }
+            | ClientRequest::RollbackHardening
+            | ClientRequest::ApplyAppLockerPolicy { .. }
+            | ClientRequest::ApplyWdacPolicy { .. }
+            | ClientRequest::ApplyLinuxExecGuard { .. }
+            | ClientRequest::SetManagedMode { .. }
+            | ClientRequest::SetSecurityProfile {
+                profile: SecurityProfile::Enterprise,
+            }
+            | ClientRequest::ShutdownDaemon
+    ) {
+        return Err(
+            "Administrator/root privileges required for OS-level hardening, process termination, or daemon control."
+                .into(),
+        );
+    }
+    // Tier 2: On installed 24/7 services (`ManagedProgramData`) or Managed Mode, prevent
+    // un-elevated sessions from blinding detections or purging firewall filters.
+    if (managed_mode || storage_mode == StorageMode::ManagedProgramData)
+        && matches!(
+            req,
+            ClientRequest::PurgeAllWfpFilters
+                | ClientRequest::AddExclusion { .. }
+                | ClientRequest::RemoveExclusion { .. }
+                | ClientRequest::ClearSecurityFindings
+        )
+    {
+        return Err(
+            "Administrator/root privileges required to purge firewall filters or alter exclusions on an installed service."
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 impl EngineState {
     pub(super) async fn handle_client_command(
@@ -57,6 +111,16 @@ impl EngineState {
             autoruns_waiters,
             ..
         } = self;
+        if let Err(denied_msg) = authorize_elevated_daemon_request(
+            host.is_elevated(),
+            config.storage_mode,
+            settings.managed_mode,
+            incoming.client_role,
+            &incoming.request,
+        ) {
+            send_reply(incoming.reply_tx, false, denied_msg);
+            return;
+        }
         if let Err(denied_msg) = host.authorize_request(
             settings.managed_mode,
             incoming.client_role,
@@ -121,10 +185,10 @@ impl EngineState {
                     direction,
                     is_admin_client,
                 );
-                let norm_lower = norm_path.to_lowercase();
-                quarantine_apps.remove(&norm_lower);
+                let norm_key = path_match_key(&norm_path);
+                quarantine_apps.remove(&norm_key);
                 if action == RuleAction::Block {
-                    session_allow_apps.remove(&norm_lower);
+                    session_allow_apps.remove(&norm_key);
                 }
                 let msg = match res {
                     Ok(_) => {
@@ -152,11 +216,11 @@ impl EngineState {
             }
             ClientRequest::RemoveAppRule { app_path } => {
                 let norm_path = normalize_rule_path(&app_path);
-                let norm_lower = norm_path.to_lowercase();
+                let norm_key = path_match_key(&norm_path);
                 let _ = db.remove_app_rule(&norm_path);
                 let _ = db.remove_app_rule(&app_path);
-                quarantine_apps.remove(&norm_lower);
-                session_allow_apps.remove(&norm_lower);
+                quarantine_apps.remove(&norm_key);
+                session_allow_apps.remove(&norm_key);
                 *rules = db.list_rules().unwrap_or_default();
                 let now = now_unix();
                 let opts = make_wfp_opts(*settings, auto_blocked_ips);
@@ -184,19 +248,27 @@ impl EngineState {
                 protocol,
                 expires_at,
             } => {
-                if settings.managed_mode && !is_admin_client {
-                    if let RuleTarget::Ip { ref ip } = target {
-                        let bare = ip.split('/').next().unwrap_or(ip).trim();
-                        if let Ok(parsed) = bare.parse::<IpAddr>() {
-                            if protected_ips.contains(&parsed) {
-                                send_reply(
-                                    incoming.reply_tx,
-                                    false,
-                                    "Managed Mode: Cannot block host gateway, local interface, or DNS server IP.".into(),
-                                );
-                                return;
-                            }
-                        }
+                if let RuleTarget::Ip { ref ip } = target {
+                    let Some(canonical_ip) = firewall_ipc::canonicalize_ip_or_cidr(ip) else {
+                        send_reply(
+                            incoming.reply_tx,
+                            false,
+                            format!("Invalid IP address or CIDR format: {ip}"),
+                        );
+                        return;
+                    };
+                    if settings.managed_mode
+                        && !is_admin_client
+                        && protected_ips
+                            .iter()
+                            .any(|&pip| firewall_ipc::cidr_contains_ip(&canonical_ip, pip))
+                    {
+                        send_reply(
+                            incoming.reply_tx,
+                            false,
+                            "Managed Mode: Cannot block host gateway, local interface, or DNS server IP.".into(),
+                        );
+                        return;
                     }
                 }
                 match db.add_rule_with_details(
@@ -308,7 +380,7 @@ impl EngineState {
                 if let Some(pos) = pending_alerts.iter().position(|a| a.alert_id == alert_id) {
                     let alert = pending_alerts.remove(pos);
                     let norm_path = normalize_rule_path(&alert.app_path);
-                    let norm_lower = norm_path.to_lowercase();
+                    let norm_key = path_match_key(&norm_path);
                     // In Managed Mode, StandardUser block resolutions are always persisted
                     // as one-way Block rules; for non-remembered Block, keep the app in
                     // `quarantine_apps` for the session instead of unblocking it!
@@ -318,9 +390,9 @@ impl EngineState {
                             && action == RuleAction::Block);
                     match action {
                         RuleAction::Allow => {
-                            quarantine_apps.remove(&norm_lower);
+                            quarantine_apps.remove(&norm_key);
                             if force_remember {
-                                session_allow_apps.remove(&norm_lower);
+                                session_allow_apps.remove(&norm_key);
                                 let _ = db.upsert_app_rule_with_lock(
                                     &norm_path,
                                     &alert.app_name,
@@ -331,7 +403,7 @@ impl EngineState {
                                 *rules = db.list_rules().unwrap_or_default();
                             } else {
                                 // Session-only Allow Once: real WFP permit filter without persisting a DB rule.
-                                session_allow_apps.insert(norm_lower);
+                                session_allow_apps.insert(norm_key);
                             }
                         }
                         RuleAction::Block => {
@@ -340,7 +412,7 @@ impl EngineState {
                                     r.enabled
                                         && r.locked_by_admin
                                         && r.action == RuleAction::Allow
-                                        && matches!(&r.target, RuleTarget::App { app_path: rp } if normalize_rule_path(rp).to_lowercase() == norm_lower)
+                                        && matches!(&r.target, RuleTarget::App { app_path: rp } if path_match_key(rp) == norm_key)
                                 });
                                 if host.is_protected_binary(&norm_path) || has_admin_allow {
                                     send_reply(
@@ -351,9 +423,9 @@ impl EngineState {
                                     return;
                                 }
                             }
-                            session_allow_apps.remove(&norm_lower);
+                            session_allow_apps.remove(&norm_key);
                             if force_remember {
-                                quarantine_apps.remove(&norm_lower);
+                                quarantine_apps.remove(&norm_key);
                                 let _ = db.upsert_app_rule_with_lock(
                                     &norm_path,
                                     &alert.app_name,
@@ -364,7 +436,7 @@ impl EngineState {
                                 *rules = db.list_rules().unwrap_or_default();
                             } else {
                                 // Session-only block: keep active in `quarantine_apps`!
-                                quarantine_apps.insert(norm_lower);
+                                quarantine_apps.insert(norm_key);
                             }
                         }
                     }
@@ -655,8 +727,8 @@ impl EngineState {
                 Err(_) => send_reply(incoming.reply_tx, false, format!("Invalid IP: {ip}")),
             },
             ClientRequest::UnquarantineApp { app_path } => {
-                let lower = normalize_rule_path(&app_path).to_lowercase();
-                let removed = quarantine_apps.remove(&lower);
+                let key = path_match_key(&app_path);
+                let removed = quarantine_apps.remove(&key);
                 if removed {
                     if let Some(ref mut engine) = wfp {
                         let _ = engine.sync_dynamic_blocks(quarantine_apps, auto_blocked_ips);
@@ -759,6 +831,11 @@ impl EngineState {
                     Ok(imported) => {
                         let mut added = 0usize;
                         for r in imported {
+                            if let RuleTarget::Ip { ref ip } = r.target {
+                                if firewall_ipc::canonicalize_ip_or_cidr(ip).is_none() {
+                                    continue;
+                                }
+                            }
                             if db
                                 .add_rule_with_details(
                                     &r.target,

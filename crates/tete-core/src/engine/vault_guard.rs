@@ -65,14 +65,18 @@ fn is_microsoft_signed(sig: &SignatureStatus) -> bool {
 }
 
 fn is_tete_self_dir(path_lower: &str) -> bool {
-    if path_lower.starts_with(r"c:\program files\tete\") {
+    let slash = path_lower.replace('\\', "/");
+    if path_lower.starts_with(r"c:\program files\tete\")
+        || slash.starts_with("/usr/bin/tete")
+        || slash.starts_with("/usr/local/bin/tete")
+    {
         return true;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let dir_lower = dir.to_string_lossy().to_lowercase();
-            let prefix = format!("{}\\", dir_lower.trim_end_matches('\\'));
-            return path_lower.starts_with(&prefix);
+            let dir_slash = dir.to_string_lossy().replace('\\', "/").to_lowercase();
+            let prefix = format!("{}/", dir_slash.trim_end_matches('/'));
+            return slash.starts_with(&prefix);
         }
     }
     false
@@ -102,7 +106,10 @@ pub fn is_authorized_vault_reader(
     ) {
         return is_in_trusted_system_dir(&path_lower) && is_microsoft_signed(sig);
     }
-    if matches!(app_name_lower, "tete.exe" | "tete-service.exe") {
+    if matches!(
+        app_name_lower,
+        "tete.exe" | "tete-service.exe" | "tete" | "tete-service-linux"
+    ) {
         return is_tete_self_dir(&path_lower);
     }
     if !is_in_standard_install_dir(&path_lower) {
