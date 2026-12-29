@@ -86,6 +86,7 @@ impl EngineState {
                     network_profile: settings.network_profile,
                     security_profile: settings.security_profile,
                     os_capabilities: host.os_capabilities(),
+                    hardening_status: Box::new(host.hardening_status(db_dir)),
                     learning_mode_until: settings.learning_mode_until,
                     managed_mode: settings.managed_mode,
                     client_role: incoming.client_role,
@@ -480,6 +481,45 @@ impl EngineState {
                     ),
                 );
             }
+            ClientRequest::RunHardeningPreflight => {
+                match host.run_hardening_preflight(db_dir) {
+                    Ok(status) => {
+                        let n = status.preflight_apps.len();
+                        let _ = event_tx.send(ServerEvent::HardeningStatusUpdated { status });
+                        send_reply(
+                        incoming.reply_tx,
+                        true,
+                        format!("Pre-flight scan found {n} executable(s) in user-writable app folders"),
+                    );
+                    }
+                    Err(e) => send_reply(incoming.reply_tx, false, e),
+                }
+            }
+            ClientRequest::ApplyHardening { level, disable_wsh } => {
+                match host.apply_hardening(db_dir, level, disable_wsh) {
+                    Ok((status, msg)) => {
+                        let _ = event_tx.send(ServerEvent::HardeningStatusUpdated { status });
+                        send_reply(incoming.reply_tx, true, msg);
+                    }
+                    Err(e) => send_reply(incoming.reply_tx, false, e),
+                }
+            }
+            ClientRequest::OpenInstallWindow { minutes } => {
+                match host.open_install_window(db_dir, minutes) {
+                    Ok((status, msg)) => {
+                        let _ = event_tx.send(ServerEvent::HardeningStatusUpdated { status });
+                        send_reply(incoming.reply_tx, true, msg);
+                    }
+                    Err(e) => send_reply(incoming.reply_tx, false, e),
+                }
+            }
+            ClientRequest::RollbackHardening => match host.rollback_hardening(db_dir) {
+                Ok((status, msg)) => {
+                    let _ = event_tx.send(ServerEvent::HardeningStatusUpdated { status });
+                    send_reply(incoming.reply_tx, true, msg);
+                }
+                Err(e) => send_reply(incoming.reply_tx, false, e),
+            },
             ClientRequest::SetManagedMode { enabled } => {
                 if enabled && config.storage_mode != StorageMode::ManagedProgramData {
                     send_reply(

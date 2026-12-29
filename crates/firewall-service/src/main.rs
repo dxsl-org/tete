@@ -145,6 +145,8 @@ fn main() {
                 std::process::exit(5);
             }
             firewall_service::etw::EtwNetworkCollector::stop_orphaned_session();
+            let (data_dir, _) = firewall_service::db::resolve_portable_data_dir("firewall.db");
+            let _ = firewall_service::hardening::rollback_hardening(&data_dir);
             match WfpEngine::purge_all_tagged_artifacts() {
                 Ok(n) => println!("Clean WFP teardown succeeded: removed {n} tagged filters, sublayer, and provider."),
                 Err(e) => {

@@ -4,10 +4,10 @@ use std::rc::Rc;
 use firewall_ipc::{
     format_rate, AlertPrompt, AppTrafficRow, AppUsageSummary, AutoBlockedIpEntry, AutorunEntry,
     BandwidthRing, BlockedTrafficEvent, ClientRequest, ClientRole, ConnectionSnapshot,
-    ExclusionKind, FirewallExclusion, FirewallRule, HistoryWindow, HourlyBucketPoint,
-    NetworkProfile, OsHardeningCapabilities, ProcessRow, RuleAction, RuleDirection, RuleTarget,
-    SecurityFinding, SecurityProfile, ServerEvent, ServiceMode, StorageMode, SystemResources,
-    TrustLevel,
+    ExclusionKind, FirewallExclusion, FirewallRule, HardeningLevel, HardeningStatus, HistoryWindow,
+    HourlyBucketPoint, NetworkProfile, OsHardeningCapabilities, ProcessRow, RuleAction,
+    RuleDirection, RuleTarget, SecurityFinding, SecurityProfile, ServerEvent, ServiceMode,
+    StorageMode, SystemResources, TrustLevel,
 };
 use lipos::prelude::*;
 use lipos::signal::SubscriptionHandle;
@@ -201,6 +201,8 @@ pub struct UiState {
     pub public_strict_enabled: Signal<bool>,
     pub security_profile: Signal<SecurityProfile>,
     pub os_capabilities: Signal<OsHardeningCapabilities>,
+    pub hardening_status: Signal<HardeningStatus>,
+    pub hardening_disable_wsh: Signal<bool>,
     pub show_custom_shields: Signal<bool>,
     pub learning_mode_until: Signal<Option<i64>>,
     pub learning_mode_active: Computed<bool>,
@@ -414,6 +416,8 @@ impl UiState {
             public_strict_enabled: Signal::new(false),
             security_profile: Signal::new(SecurityProfile::Home),
             os_capabilities: Signal::new(OsHardeningCapabilities::default()),
+            hardening_status: Signal::new(HardeningStatus::default()),
+            hardening_disable_wsh: Signal::new(false),
             show_custom_shields: Signal::new(false),
             learning_mode_until,
             learning_mode_active,
@@ -695,6 +699,7 @@ impl UiState {
                 network_profile,
                 security_profile,
                 os_capabilities,
+                hardening_status,
                 learning_mode_until,
                 managed_mode,
                 client_role,
@@ -728,6 +733,10 @@ impl UiState {
                     .set(network_profile == NetworkProfile::PublicStrict);
                 self.security_profile.set(security_profile);
                 self.os_capabilities.set(os_capabilities);
+                let hardening_status = *hardening_status;
+                self.hardening_disable_wsh
+                    .set(hardening_status.wsh_disabled);
+                self.hardening_status.set(hardening_status);
                 if security_profile == SecurityProfile::Custom {
                     self.show_custom_shields.set(true);
                 }
@@ -856,6 +865,10 @@ impl UiState {
                 let restricted = managed_mode && !self.client_role.get().is_admin();
                 self.is_managed_restricted.set(restricted);
                 self.emit(UiAction::ManagedLockChanged(restricted));
+            }
+            ServerEvent::HardeningStatusUpdated { status } => {
+                self.hardening_disable_wsh.set(status.wsh_disabled);
+                self.hardening_status.set(status);
             }
             ServerEvent::ExclusionsUpdated { exclusions } => {
                 self.exclusions_model
@@ -1142,6 +1155,28 @@ impl UiState {
         self.emit(UiAction::SendRequest(ClientRequest::SetSecurityProfile {
             profile,
         }));
+    }
+
+    pub fn run_hardening_preflight(&self) {
+        self.emit(UiAction::SendRequest(ClientRequest::RunHardeningPreflight));
+    }
+
+    pub fn apply_hardening(&self, level: HardeningLevel) {
+        let disable_wsh = *self.hardening_disable_wsh.get();
+        self.emit(UiAction::SendRequest(ClientRequest::ApplyHardening {
+            level,
+            disable_wsh,
+        }));
+    }
+
+    pub fn open_install_window(&self, minutes: u32) {
+        self.emit(UiAction::SendRequest(ClientRequest::OpenInstallWindow {
+            minutes,
+        }));
+    }
+
+    pub fn rollback_hardening(&self) {
+        self.emit(UiAction::SendRequest(ClientRequest::RollbackHardening));
     }
 
     pub fn send_protection_settings(&self) {

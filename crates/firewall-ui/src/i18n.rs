@@ -292,6 +292,13 @@ pub struct Strings {
     pub profile_home_applocker_note: &'static str,
     pub btn_show_custom_shields: &'static str,
     pub btn_hide_custom_shields: &'static str,
+    pub hardening_header: &'static str,
+    pub sw_disable_wsh: &'static str,
+    pub btn_hardening_preflight: &'static str,
+    pub btn_hardening_safe: &'static str,
+    pub btn_hardening_strict: &'static str,
+    pub btn_install_window: &'static str,
+    pub btn_hardening_rollback: &'static str,
     pub toast_launching_elevated: &'static str,
     pub toast_admin_required: &'static str,
     pub toast_launching_admin_console: &'static str,
@@ -488,6 +495,13 @@ pub const EN: Strings = Strings {
     profile_home_applocker_note: "Windows Home detected: AppLocker requires Pro/Enterprise. WFP Zero-Leak, Managed Mode, W^X Data Lock, and WDAC remain available.",
     btn_show_custom_shields: "Customize shields",
     btn_hide_custom_shields: "Hide shields",
+    hardening_header: "OS Hardening (NTFS W^X Data Lock)",
+    sw_disable_wsh: "Disable WSH scripts (.vbs/.js/.wsf)",
+    btn_hardening_preflight: "Pre-flight Scan",
+    btn_hardening_safe: "Safe Data Lock",
+    btn_hardening_strict: "Strict Lock (+Temp)",
+    btn_install_window: "Install Window (15m)",
+    btn_hardening_rollback: "Rollback",
     toast_launching_elevated: "Launching elevated WFP Firewall Service...",
     toast_admin_required:
         "Managed Mode: Administrator privilege required — click 'Unlock Admin (UAC)'",
@@ -685,6 +699,13 @@ pub const VI: Strings = Strings {
     profile_home_applocker_note: "Phát hiện Windows Home: AppLocker cần bản Pro/Enterprise. WFP Zero-Leak, Managed Mode, W^X Data Lock và WDAC vẫn dùng được.",
     btn_show_custom_shields: "Tùy biến chi tiết",
     btn_hide_custom_shields: "Thu gọn chi tiết",
+    hardening_header: "Khóa thực thi OS (NTFS W^X Data Lock)",
+    sw_disable_wsh: "Tắt WSH script (.vbs/.js/.wsf)",
+    btn_hardening_preflight: "Quét trước",
+    btn_hardening_safe: "Khóa an toàn",
+    btn_hardening_strict: "Khóa cực hạn (+Temp)",
+    btn_install_window: "Mở cài đặt (15p)",
+    btn_hardening_rollback: "Khôi phục gốc",
     toast_launching_elevated: "Đang khởi chạy dịch vụ tường lửa WFP với quyền Quản trị...",
     toast_admin_required:
         "Chế độ Quản lý: Cần quyền Quản trị (Admin) — bấm 'Mở khóa Quản trị (Admin)'",
@@ -1313,4 +1334,37 @@ pub fn profile_desc(lang: Lang, profile: SecurityProfile) -> &'static str {
         SecurityProfile::Enterprise => s.profile_desc_enterprise,
         SecurityProfile::Custom => s.profile_desc_custom,
     }
+}
+
+pub fn format_hardening_status(lang: Lang, st: &firewall_ipc::HardeningStatus) -> String {
+    use firewall_ipc::HardeningLevel;
+    let level_label = match (lang, st.level) {
+        (Lang::Vi, HardeningLevel::Off) => "Chưa bật (Mặc định Windows)",
+        (Lang::Vi, HardeningLevel::SafeDataLock) => {
+            "Khóa an toàn (Downloads/Desktop/Documents/Public)"
+        }
+        (Lang::Vi, HardeningLevel::StrictWorkstation) => "Khóa cực hạn (+ Temp)",
+        (Lang::En, HardeningLevel::Off) => "Off (Windows defaults)",
+        (Lang::En, HardeningLevel::SafeDataLock) => {
+            "Safe Data Lock (Downloads/Desktop/Documents/Public)"
+        }
+        (Lang::En, HardeningLevel::StrictWorkstation) => "Strict Workstation (+ Temp)",
+    };
+    let mut parts = vec![level_label.to_string()];
+    if !st.locked_dirs.is_empty() {
+        parts.push(match lang {
+            Lang::Vi => format!("{} thư mục", st.locked_dirs.len()),
+            Lang::En => format!("{} folder(s)", st.locked_dirs.len()),
+        });
+    }
+    if st.install_window_until.is_some() {
+        parts.push(match lang {
+            Lang::Vi => "Đang mở cửa sổ cài đặt".into(),
+            Lang::En => "Install Window open".into(),
+        });
+    }
+    if st.wsh_disabled {
+        parts.push("WSH OFF".into());
+    }
+    parts.join(" · ")
 }

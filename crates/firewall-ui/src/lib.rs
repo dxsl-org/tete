@@ -51,6 +51,7 @@ mod tests {
             network_profile: firewall_ipc::NetworkProfile::HomePrivate,
             security_profile: firewall_ipc::SecurityProfile::Home,
             os_capabilities: firewall_ipc::OsHardeningCapabilities::default(),
+            hardening_status: Box::new(firewall_ipc::HardeningStatus::default()),
             learning_mode_until: None,
             managed_mode: false,
             client_role: ClientRole::Admin,
@@ -444,6 +445,7 @@ mod tests {
             network_profile: firewall_ipc::NetworkProfile::HomePrivate,
             security_profile: firewall_ipc::SecurityProfile::Enterprise,
             os_capabilities: firewall_ipc::OsHardeningCapabilities::default(),
+            hardening_status: Box::new(firewall_ipc::HardeningStatus::default()),
             learning_mode_until: None,
             managed_mode: true,
             client_role: ClientRole::StandardUser,
@@ -730,6 +732,7 @@ mod tests {
             network_profile: firewall_ipc::NetworkProfile::HomePrivate,
             security_profile: firewall_ipc::SecurityProfile::Enterprise,
             os_capabilities: firewall_ipc::OsHardeningCapabilities::default(),
+            hardening_status: Box::new(firewall_ipc::HardeningStatus::default()),
             learning_mode_until: None,
             managed_mode: true,
             client_role: ClientRole::Admin,
@@ -914,6 +917,7 @@ mod tests {
                 supports_wdac: true,
                 supports_fanotify_exec: false,
             },
+            hardening_status: Box::new(firewall_ipc::HardeningStatus::default()),
             learning_mode_until: None,
             managed_mode: false,
             client_role: ClientRole::Admin,
@@ -944,6 +948,21 @@ mod tests {
         state.select_security_profile(SecurityProfile::Custom);
         assert_eq!(*state.security_profile.get(), SecurityProfile::Custom);
         assert!(*state.show_custom_shields.get());
+        assert!(!harness.frame().is_empty());
+
+        // Applying HardeningStatusUpdated updates live hardening summary and renders cleanly.
+        state.apply_server_event(ServerEvent::HardeningStatusUpdated {
+            status: firewall_ipc::HardeningStatus {
+                level: firewall_ipc::HardeningLevel::SafeDataLock,
+                locked_dirs: vec![r"C:\Users\Public".into()],
+                dll_hardening_active: true,
+                wsh_disabled: true,
+                has_backup: true,
+                install_window_until: None,
+                preflight_apps: vec!["Code.exe".into()],
+            },
+        });
+        assert!(state.hardening_status.get().has_backup);
         assert!(!harness.frame().is_empty());
 
         let sent = dispatched.borrow();

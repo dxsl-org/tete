@@ -205,6 +205,7 @@ struct MockHostState {
     arp_gateways: HashMap<u32, Ipv4Addr>,
     arp_entries: Vec<ArpEntry>,
     protected_ips: HashSet<IpAddr>,
+    hardening: firewall_ipc::HardeningStatus,
 }
 
 struct MockHost {
@@ -258,6 +259,57 @@ impl HostPlatform for MockHost {
     }
     fn normalize_path(&self, raw: &str) -> String {
         normalize_rule_path(raw)
+    }
+    fn hardening_status(&self, _data_dir: &Path) -> firewall_ipc::HardeningStatus {
+        self.state.lock().unwrap().hardening.clone()
+    }
+    fn apply_hardening(
+        &self,
+        _data_dir: &Path,
+        level: firewall_ipc::HardeningLevel,
+        disable_wsh: bool,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        let mut st = self.state.lock().unwrap();
+        st.hardening = firewall_ipc::HardeningStatus {
+            level,
+            locked_dirs: vec![r"C:\Users\Public".into()],
+            dll_hardening_active: level != firewall_ipc::HardeningLevel::Off,
+            wsh_disabled: disable_wsh,
+            has_backup: level != firewall_ipc::HardeningLevel::Off,
+            install_window_until: None,
+            preflight_apps: vec![],
+        };
+        Ok((st.hardening.clone(), "mock hardening applied".into()))
+    }
+    fn open_install_window(
+        &self,
+        _data_dir: &Path,
+        minutes: u32,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        let mut st = self.state.lock().unwrap();
+        st.hardening.install_window_until = Some(now_unix() - 10 - i64::from(minutes));
+        Ok((st.hardening.clone(), "mock window opened".into()))
+    }
+    fn rollback_hardening(
+        &self,
+        _data_dir: &Path,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        let mut st = self.state.lock().unwrap();
+        st.hardening = firewall_ipc::HardeningStatus::default();
+        Ok((st.hardening.clone(), "mock rolled back".into()))
+    }
+    fn check_install_window_expiry(
+        &self,
+        _data_dir: &Path,
+        now: i64,
+    ) -> Option<firewall_ipc::HardeningStatus> {
+        let mut st = self.state.lock().unwrap();
+        let until = st.hardening.install_window_until?;
+        if now >= until {
+            st.hardening.install_window_until = None;
+            return Some(st.hardening.clone());
+        }
+        None
     }
 }
 
@@ -962,4 +1014,56 @@ async fn mock_security_profile_presets_and_custom_auto_switch() {
     assert_eq!(h.engine.settings.security_profile, SecurityProfile::Custom);
     let persisted = h.engine.db.get_settings().unwrap();
     assert_eq!(persisted.security_profile, SecurityProfile::Custom);
+}
+
+#[tokio::test]
+async fn mock_hardening_apply_install_window_expiry_and_rollback() {
+    use firewall_ipc::HardeningLevel;
+
+    let mut h = TestHarness::new("hardening_lifecycle", HashMap::new());
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::ApplyHardening {
+                level: HardeningLevel::StrictWorkstation,
+                disable_wsh: true,
+            },
+        )
+        .await;
+    assert_eq!(
+        h.host.lock().unwrap().hardening.level,
+        HardeningLevel::StrictWorkstation
+    );
+    assert!(h.host.lock().unwrap().hardening.wsh_disabled);
+
+    // Open an already-expired window in mock so housekeeping tick immediately re-locks it.
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::OpenInstallWindow { minutes: 15 },
+        )
+        .await;
+    assert!(h
+        .host
+        .lock()
+        .unwrap()
+        .hardening
+        .install_window_until
+        .is_some());
+
+    h.engine.handle_housekeeping_tick();
+    assert!(h
+        .host
+        .lock()
+        .unwrap()
+        .hardening
+        .install_window_until
+        .is_none());
+
+    // Rollback clears state cleanly.
+    let _ = h
+        .send_cmd(ClientRole::Admin, ClientRequest::RollbackHardening)
+        .await;
+    assert_eq!(h.host.lock().unwrap().hardening.level, HardeningLevel::Off);
+    assert!(!h.host.lock().unwrap().hardening.has_backup);
 }

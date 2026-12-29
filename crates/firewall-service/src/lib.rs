@@ -4,6 +4,7 @@ pub mod engine;
 pub mod etw;
 pub mod feeds;
 pub mod forensics;
+pub mod hardening;
 pub mod intrusion;
 pub mod ipc_server;
 pub mod managed;

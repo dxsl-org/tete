@@ -322,9 +322,13 @@ impl EngineState {
             domain_ip_cache,
             rule_hit_counts,
             service_mode,
+            db_dir,
             ..
         } = self;
         let now = now_unix();
+        if let Some(status) = host.check_install_window_expiry(db_dir, now) {
+            let _ = event_tx.send(ServerEvent::HardeningStatusUpdated { status });
+        }
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())

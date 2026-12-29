@@ -221,6 +221,7 @@ pub fn spawn_backend_bridge(
                                         network_profile: settings.network_profile,
                                         security_profile: settings.security_profile,
                                         os_capabilities: firewall_service::platform_windows::detect_windows_capabilities(),
+                                        hardening_status: Box::new(firewall_service::hardening::current_status(std::path::Path::new(&fb.storage_dir))),
                                         learning_mode_until: settings.learning_mode_until,
                                         managed_mode: settings.managed_mode,
                                         client_role: if is_current_process_elevated_admin() {
@@ -753,6 +754,29 @@ async fn handle_local_fallback_request(
             on_event(ServerEvent::OperationResult {
                 ok: true,
                 message: "Cleared security findings log".into(),
+            });
+            return;
+        }
+        ClientRequest::RunHardeningPreflight => {
+            if let Ok(status) =
+                firewall_service::hardening::run_preflight(std::path::Path::new(&fb.storage_dir))
+            {
+                let n = status.preflight_apps.len();
+                on_event(ServerEvent::HardeningStatusUpdated { status });
+                on_event(ServerEvent::OperationResult {
+                    ok: true,
+                    message: format!("Pre-flight scan found {n} executable(s) in user app folders"),
+                });
+            }
+            return;
+        }
+        ClientRequest::ApplyHardening { .. }
+        | ClientRequest::OpenInstallWindow { .. }
+        | ClientRequest::RollbackHardening => {
+            on_event(ServerEvent::OperationResult {
+                ok: false,
+                message: "Elevate WFP Service (Admin) to apply or roll back OS W^X hardening."
+                    .into(),
             });
             return;
         }

@@ -92,6 +92,43 @@ pub trait HostPlatform: Send + Sync {
     fn os_capabilities(&self) -> firewall_ipc::OsHardeningCapabilities {
         firewall_ipc::OsHardeningCapabilities::default()
     }
+    fn hardening_status(&self, _data_dir: &Path) -> firewall_ipc::HardeningStatus {
+        firewall_ipc::HardeningStatus::default()
+    }
+    fn run_hardening_preflight(
+        &self,
+        _data_dir: &Path,
+    ) -> Result<firewall_ipc::HardeningStatus, String> {
+        Err("OS hardening pre-flight is not supported on this platform".into())
+    }
+    fn apply_hardening(
+        &self,
+        _data_dir: &Path,
+        _level: firewall_ipc::HardeningLevel,
+        _disable_wsh: bool,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        Err("OS hardening is not supported on this platform".into())
+    }
+    fn open_install_window(
+        &self,
+        _data_dir: &Path,
+        _minutes: u32,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        Err("Admin install window is not supported on this platform".into())
+    }
+    fn rollback_hardening(
+        &self,
+        _data_dir: &Path,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        Err("OS hardening rollback is not supported on this platform".into())
+    }
+    fn check_install_window_expiry(
+        &self,
+        _data_dir: &Path,
+        _now_unix: i64,
+    ) -> Option<firewall_ipc::HardeningStatus> {
+        None
+    }
     fn update_malware_feed(
         &self,
         _scanner: &FileScanner,

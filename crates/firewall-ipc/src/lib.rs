@@ -246,6 +246,46 @@ pub struct OsHardeningCapabilities {
     pub supports_fanotify_exec: bool,
 }
 
+/// Level of kernel-enforced OS execution hardening (NTFS W^X Data Lock + DLL/WSH lock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HardeningLevel {
+    #[default]
+    Off,
+    SafeDataLock,
+    StrictWorkstation,
+}
+
+impl HardeningLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HardeningLevel::Off => "off",
+            HardeningLevel::SafeDataLock => "safe_data_lock",
+            HardeningLevel::StrictWorkstation => "strict_workstation",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "safe_data_lock" => HardeningLevel::SafeDataLock,
+            "strict_workstation" => HardeningLevel::StrictWorkstation,
+            _ => HardeningLevel::Off,
+        }
+    }
+}
+
+/// Live state of OS W^X hardening, backup snapshot, pre-flight app inventory, and install window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HardeningStatus {
+    pub level: HardeningLevel,
+    pub locked_dirs: Vec<String>,
+    pub dll_hardening_active: bool,
+    pub wsh_disabled: bool,
+    pub has_backup: bool,
+    pub install_window_until: Option<i64>,
+    pub preflight_apps: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExclusionKind {
     AppPath,
@@ -643,6 +683,15 @@ pub enum ClientRequest {
     SetSecurityProfile {
         profile: SecurityProfile,
     },
+    ApplyHardening {
+        level: HardeningLevel,
+        disable_wsh: bool,
+    },
+    RunHardeningPreflight,
+    OpenInstallWindow {
+        minutes: u32,
+    },
+    RollbackHardening,
     SetManagedMode {
         enabled: bool,
     },
@@ -859,6 +908,8 @@ pub enum ServerEvent {
         #[serde(default)]
         os_capabilities: OsHardeningCapabilities,
         #[serde(default)]
+        hardening_status: Box<HardeningStatus>,
+        #[serde(default)]
         learning_mode_until: Option<i64>,
         #[serde(default)]
         managed_mode: bool,
@@ -923,6 +974,9 @@ pub enum ServerEvent {
         learning_mode_until: Option<i64>,
         #[serde(default)]
         managed_mode: bool,
+    },
+    HardeningStatusUpdated {
+        status: HardeningStatus,
     },
     ExclusionsUpdated {
         exclusions: Vec<FirewallExclusion>,
@@ -1085,6 +1139,13 @@ mod tests {
             ClientRequest::SetSecurityProfile {
                 profile: SecurityProfile::Enterprise,
             },
+            ClientRequest::ApplyHardening {
+                level: HardeningLevel::SafeDataLock,
+                disable_wsh: true,
+            },
+            ClientRequest::RunHardeningPreflight,
+            ClientRequest::OpenInstallWindow { minutes: 15 },
+            ClientRequest::RollbackHardening,
             ClientRequest::ScanAutoruns,
             ClientRequest::UpdateMalwareFeed {
                 auth_key: Some("k".repeat(32)),

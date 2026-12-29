@@ -235,6 +235,49 @@ impl HostPlatform for WindowsHostPlatform {
         detect_windows_capabilities()
     }
 
+    fn hardening_status(&self, data_dir: &Path) -> firewall_ipc::HardeningStatus {
+        crate::hardening::current_status(data_dir)
+    }
+
+    fn run_hardening_preflight(
+        &self,
+        data_dir: &Path,
+    ) -> Result<firewall_ipc::HardeningStatus, String> {
+        crate::hardening::run_preflight(data_dir)
+    }
+
+    fn apply_hardening(
+        &self,
+        data_dir: &Path,
+        level: firewall_ipc::HardeningLevel,
+        disable_wsh: bool,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        crate::hardening::apply_hardening(data_dir, level, disable_wsh)
+    }
+
+    fn open_install_window(
+        &self,
+        data_dir: &Path,
+        minutes: u32,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        crate::hardening::open_install_window(data_dir, minutes)
+    }
+
+    fn rollback_hardening(
+        &self,
+        data_dir: &Path,
+    ) -> Result<(firewall_ipc::HardeningStatus, String), String> {
+        crate::hardening::rollback_hardening(data_dir)
+    }
+
+    fn check_install_window_expiry(
+        &self,
+        data_dir: &Path,
+        now_unix: i64,
+    ) -> Option<firewall_ipc::HardeningStatus> {
+        crate::hardening::check_install_window_expiry(data_dir, now_unix)
+    }
+
     fn update_malware_feed(
         &self,
         scanner: &FileScanner,

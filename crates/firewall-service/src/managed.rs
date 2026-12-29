@@ -487,6 +487,10 @@ pub fn authorize_client_request(
         | ClientRequest::SetLockdown { .. }
         | ClientRequest::SetProtectionSettings { .. }
         | ClientRequest::SetSecurityProfile { .. }
+        | ClientRequest::ApplyHardening { .. }
+        | ClientRequest::RunHardeningPreflight
+        | ClientRequest::OpenInstallWindow { .. }
+        | ClientRequest::RollbackHardening
         | ClientRequest::SetManagedMode { .. }
         | ClientRequest::SetLearningMode { .. }
         | ClientRequest::SetNetworkProfile { .. }
@@ -966,6 +970,7 @@ pub fn uninstall_managed_pc(prompt_uac_if_needed: bool) -> Result<(), String> {
     stop_and_delete_service_only();
     terminate_running_ui_processes();
     crate::etw::EtwNetworkCollector::stop_orphaned_session();
+    let _ = crate::hardening::rollback_hardening(Path::new(MANAGED_DATA_DIR));
     let _ = WfpEngine::purge_all_tagged_artifacts();
     remove_hklm_uninstall_entry();
     let _ = std::fs::remove_file(start_menu_shortcut_path());

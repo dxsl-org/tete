@@ -1965,6 +1965,140 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
         .border_color(palette::BORDER_SUBTLE),
     );
 
+    let hardening_summary = state
+        .hardening_status
+        .zip(&state.lang)
+        .map(|(st, l)| crate::i18n::format_hardening_status(*l, st));
+
+    let preflight_line = state.hardening_status.map(|st| {
+        if st.preflight_apps.is_empty() {
+            String::new()
+        } else {
+            let preview: Vec<&str> = st
+                .preflight_apps
+                .iter()
+                .take(6)
+                .map(String::as_str)
+                .collect();
+            let extra = st.preflight_apps.len().saturating_sub(preview.len());
+            if extra > 0 {
+                format!("AppData EXEs: {} (+{extra} more)", preview.join(", "))
+            } else {
+                format!("AppData EXEs: {}", preview.join(", "))
+            }
+        }
+    });
+    let has_preflight = state
+        .hardening_status
+        .map(|st| !st.preflight_apps.is_empty());
+    let has_hardening_backup = state.hardening_status.map(|st| st.has_backup);
+    let show_hardening_card = state
+        .is_managed_restricted
+        .zip(&state.security_profile)
+        .zip(&state.show_custom_shields)
+        .map(|((restricted, profile), shown)| {
+            !*restricted && (*profile != firewall_ipc::SecurityProfile::Dev || *shown)
+        });
+
+    let hardening_card = When::new(
+        show_hardening_card,
+        Decoration::new(
+            FlexBox::column()
+                .width(Length::Fill)
+                .gap(6.0)
+                .child(
+                    FlexBox::row()
+                        .width(Length::Fill)
+                        .align_items(AlignItems::Center)
+                        .justify(Justify::SpaceBetween)
+                        .gap(8.0)
+                        .child(
+                            Text::new(t(state, |s| s.hardening_header))
+                                .font_size(12.0)
+                                .font_weight(FontWeight::SemiBold)
+                                .color(palette::EMERALD_TX),
+                        )
+                        .child(
+                            Switch::new(state.hardening_disable_wsh.clone())
+                                .label(t(state, |s| s.sw_disable_wsh)),
+                        ),
+                )
+                .child(
+                    Text::new(hardening_summary)
+                        .font_size(11.0)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(When::new(
+                    has_preflight,
+                    Text::new(preflight_line)
+                        .font_size(11.0)
+                        .color(palette::AMBER_ALERT)
+                        .overflow(TextOverflow::Elide),
+                ))
+                .child(
+                    FlexBox::row()
+                        .width(Length::Fill)
+                        .align_items(AlignItems::Center)
+                        .gap(8.0)
+                        .child(
+                            Button::new(t(state, |s| s.btn_hardening_preflight))
+                                .font_size(11.0)
+                                .on_clicked({
+                                    let s = state.clone();
+                                    move || s.run_hardening_preflight()
+                                }),
+                        )
+                        .child(
+                            Button::new(t(state, |s| s.btn_hardening_safe))
+                                .font_size(11.0)
+                                .on_clicked({
+                                    let s = state.clone();
+                                    move || {
+                                        s.apply_hardening(
+                                            firewall_ipc::HardeningLevel::SafeDataLock,
+                                        )
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new(t(state, |s| s.btn_hardening_strict))
+                                .font_size(11.0)
+                                .on_clicked({
+                                    let s = state.clone();
+                                    move || {
+                                        s.apply_hardening(
+                                            firewall_ipc::HardeningLevel::StrictWorkstation,
+                                        )
+                                    }
+                                }),
+                        )
+                        .child(When::new(
+                            has_hardening_backup.clone(),
+                            Button::new(t(state, |s| s.btn_install_window))
+                                .font_size(11.0)
+                                .on_clicked({
+                                    let s = state.clone();
+                                    move || s.open_install_window(15)
+                                }),
+                        ))
+                        .child(When::new(
+                            has_hardening_backup,
+                            Button::new(t(state, |s| s.btn_hardening_rollback))
+                                .font_size(11.0)
+                                .on_clicked({
+                                    let s = state.clone();
+                                    move || s.rollback_hardening()
+                                }),
+                        )),
+                ),
+        )
+        .padding(10.0)
+        .background(palette::BG_SURFACE)
+        .border_radius(8.0)
+        .border_width(1.0)
+        .border_color(palette::BORDER_SUBTLE),
+    );
+
     let ti_input = TextEdit::new(&state.new_threat_indicator)
         .placeholder(t(state, |s| s.ti_input_placeholder));
 
@@ -2355,6 +2489,7 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
         .padding(10.0)
         .gap(10.0)
         .child(shields_card)
+        .child(hardening_card)
         .child(threat_intel_card)
         .child(log_header)
         .child(detail_card)
