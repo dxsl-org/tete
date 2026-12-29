@@ -1,0 +1,21 @@
+[package]
+name = "tete-platform-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tete-service-linux"
+path = "src/main.rs"
+
+[dependencies]
+firewall-ipc.workspace = true
+tete-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

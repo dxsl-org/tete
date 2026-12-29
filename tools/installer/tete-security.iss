@@ -5,7 +5,7 @@
 ;   iscc tools\installer\tete-security.iss
 
 #define AppName "Tete Security"
-#define AppVersion "0.1.2"
+#define AppVersion "0.1.3"
 #define AppPublisher "dxsl-org"
 #define AppURL "https://github.com/dxsl-org/tete"
 

@@ -12,14 +12,21 @@ use crate::types::SensitiveFileEvent;
 use super::helpers::try_auto_quarantine_app;
 
 fn is_in_trusted_system_dir(path_lower: &str) -> bool {
+    let slash = path_lower.replace('\\', "/");
     path_lower.starts_with(r"c:\windows\system32\")
         || path_lower.starts_with(r"c:\windows\syswow64\")
         || path_lower.starts_with(r"c:\windows\explorer.exe")
         || path_lower.starts_with(r"c:\programdata\microsoft\windows defender\")
         || path_lower.starts_with(r"c:\program files\windows defender\")
+        || slash.starts_with("/usr/bin/")
+        || slash.starts_with("/usr/sbin/")
+        || slash.starts_with("/bin/")
+        || slash.starts_with("/sbin/")
+        || slash.starts_with("/usr/lib/")
 }
 
 fn is_in_standard_install_dir(path_lower: &str) -> bool {
+    let slash = path_lower.replace('\\', "/");
     is_standard_program_dir(path_lower)
         || path_lower.contains(r"\appdata\local\programs\")
         || path_lower.contains(r"\appdata\local\google\chrome\")
@@ -31,6 +38,12 @@ fn is_in_standard_install_dir(path_lower: &str) -> bool {
         || path_lower.contains(r"\appdata\roaming\telegram desktop\")
         || path_lower.contains(r"\appdata\local\exodus\")
         || path_lower.contains(r"\appdata\local\atomic\")
+        || slash.starts_with("/usr/bin/")
+        || slash.starts_with("/usr/sbin/")
+        || slash.starts_with("/bin/")
+        || slash.starts_with("/sbin/")
+        || slash.starts_with("/usr/lib/")
+        || slash.starts_with("/opt/")
 }
 
 fn signer_matches(sig: &SignatureStatus, expected_substr: &str) -> bool {
@@ -116,6 +129,11 @@ pub fn is_authorized_vault_reader(
                 || (file_lower.contains(r"\vivaldi\")
                     && app_name_lower == "vivaldi.exe"
                     && signer_matches(sig, "vivaldi"))
+                || (is_any_signed
+                    && matches!(
+                        app_name_lower,
+                        "chrome" | "google-chrome" | "chromium" | "firefox" | "brave"
+                    ))
         }
         "Crypto Wallet" => match app_name_lower {
             "exodus.exe" => signer_matches(sig, "exodus"),
@@ -133,6 +151,7 @@ pub fn is_authorized_vault_reader(
                 || (file_lower.contains(r"\telegram desktop\")
                     && app_name_lower == "telegram.exe"
                     && signer_matches(sig, "telegram"))
+                || (is_any_signed && matches!(app_name_lower, "discord" | "telegram-desktop"))
         }
         "SSH/Cloud Credentials" => {
             is_any_signed
@@ -153,6 +172,15 @@ pub fn is_authorized_vault_reader(
                         | "pageant.exe"
                         | "winscp.exe"
                         | "openssh.exe"
+                        | "ssh"
+                        | "ssh-agent"
+                        | "ssh-keygen"
+                        | "git"
+                        | "docker"
+                        | "kubectl"
+                        | "aws"
+                        | "gh"
+                        | "code"
                 )
         }
         _ => false,
@@ -184,11 +212,12 @@ pub(super) fn process_vault_guard(
     for sev in sensitive_file_events {
         let (app_path, app_name) = match telemetry.process_image_path(sev.pid) {
             Some(p) => {
-                let name = std::path::Path::new(&p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&p)
-                    .to_string();
+                let name = crate::path_util::file_name_any_sep(&p);
+                let name = if name.is_empty() {
+                    p.clone()
+                } else {
+                    name.to_string()
+                };
                 (p, name)
             }
             None => telemetry.resolve_process(sev.pid),

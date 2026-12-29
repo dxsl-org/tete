@@ -49,3 +49,25 @@ pub fn normalize_rule_path(raw: &str) -> String {
         parts.join(r"\")
     }
 }
+
+/// Return the final path component splitting on either `/` or `\`, ignoring trailing separators.
+/// Works consistently for both Windows and POSIX paths regardless of the host OS.
+pub fn file_name_any_sep(path: &str) -> &str {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(idx) => &trimmed[idx + 1..],
+        None => trimmed,
+    }
+}
+
+/// Return the parent directory prefix splitting on either `/` or `\`, ignoring trailing separators.
+/// Returns `None` when no path separator is present.
+pub fn parent_dir_any_sep(path: &str) -> Option<&str> {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    let idx = trimmed.rfind(['/', '\\'])?;
+    if idx == 0 {
+        Some(&trimmed[..1])
+    } else {
+        Some(&trimmed[..idx])
+    }
+}

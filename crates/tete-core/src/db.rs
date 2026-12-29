@@ -1153,8 +1153,9 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// True when `dir` is located inside a protected Windows system installation root
-/// (`Program Files`, `Program Files (x86)`, or `Windows`) where portable `./data` must not be written.
+/// True when `dir` is located inside a protected system installation root
+/// (Windows: `Program Files`, `Program Files (x86)`, `Windows`; Linux/Unix: `/usr`, `/bin`,
+/// `/sbin`, `/opt/tete`, `/lib`, `/etc`) where portable `./data` must not be written.
 pub fn is_system_install_dir(dir: &Path) -> bool {
     let strip_prefix = |p: &Path| {
         let s = p
@@ -1186,10 +1187,18 @@ pub fn is_system_install_dir(dir: &Path) -> bool {
             }
         }
     }
+    let unix_roots = ["/usr", "/bin", "/sbin", "/opt/tete", "/lib", "/etc"];
     candidates.iter().any(|norm| {
-        roots
+        if roots
             .iter()
             .any(|root| norm == root || norm.starts_with(&format!("{root}\\")))
+        {
+            return true;
+        }
+        let slash = norm.replace('\\', "/");
+        unix_roots
+            .iter()
+            .any(|root| slash == *root || slash.starts_with(&format!("{root}/")))
     })
 }
 
@@ -1258,7 +1267,8 @@ pub fn resolve_portable_data_dir_with_env(
     target_filename: &str,
 ) -> (PathBuf, StorageMode) {
     let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
-    if !is_system_install_dir(exe_dir) {
+    let in_sys_dir = is_system_install_dir(exe_dir) || is_system_install_dir(exe_path);
+    if !in_sys_dir {
         let portable_dir = exe_dir.join("data");
         if probe_dir_and_file_writable(&portable_dir, target_filename) {
             return (portable_dir, StorageMode::PortableExeDir);
@@ -1267,13 +1277,24 @@ pub fn resolve_portable_data_dir_with_env(
 
     let fallback_base = local_appdata
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                    return Some(PathBuf::from(xdg));
+                }
+                if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                    return Some(PathBuf::from(home).join(".local").join("share"));
+                }
+            }
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        })
         .unwrap_or_else(std::env::temp_dir);
     let fallback_dir = fallback_base.join("Tete");
     let _ = std::fs::create_dir_all(&fallback_dir);
 
-    // Seed bundled read-only file into writable %LOCALAPPDATA%\Tete on first run.
-    if !is_system_install_dir(exe_dir) {
+    // Seed bundled read-only file into writable %LOCALAPPDATA%\Tete (or XDG data dir) on first run.
+    if !in_sys_dir {
         let bundled = exe_dir.join("data").join(target_filename);
         let dest = fallback_dir.join(target_filename);
         if bundled.is_file() && !dest.exists() && std::fs::copy(&bundled, &dest).is_ok() {

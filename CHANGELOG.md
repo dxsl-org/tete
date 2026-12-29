@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to **Tete Security** are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.3] - 2026-12-29
+
+### Added
+- **4E ASCII Brand Mark & Multi-Size Shield Icon** across CLI (`tete-service --help` / `--daemon` with auto-color), top-bar shield, System Tray `HICON`, `.ico` resource, `README.md`, and `docs/ARCHITECTURE.md`.
+- **Signed-App Sensitive Activity Monitoring** (`monitor_signed_apps`, default `true`, audit-only for signed binaries):
+  - Hardened **Credential Vault Guard** checking binary path, Authenticode signature, and publisher, plus Discord `leveldb`, Telegram `tdata`, and developer credentials (`.git-credentials`, `.npmrc`, `.pypirc`, `.azure`, `gcloud`).
+  - **`SignedRmmTunnelDetector`** (`SecurityFindingKind::RemoteAccessTool`) for externally active or Temp/AppData-resident RMM/tunnel tools (`AnyDesk`, `ScreenConnect`, `RustDesk`, `TeamViewer`, `MeshAgent`, `cloudflared`, `ngrok`, `frpc`).
+  - Expanded DLL side-loading detection, signed-in-Temp risk scoring, selective YARA-lite scanning on non-trusted-root signed binaries, and corroborated Direct-IP C2 / Stratum-port miner audits.
+- **Cross-Platform Core Modularization (4-Crate Workspace):**
+  - Extracted zero-Win32 **`crates/tete-core`** containing `behavior`, `db`, `engine/`, `filescan`, `intrusion`, `logging`, `threat_intel`, `trust_types`, `types`, `banner`, and `yara/`.
+  - Introduced 5 Platform Traits (`FirewallBackend`, `TelemetrySource`, `TrustVerifier`, `PersistenceScanner`, `HostPlatform`) plus Windows adapters and 12 admin-free `MockPlatform` integration tests.
+  - Isolated Win32 desktop integration (`Shell_NotifyIconW`, `ShellExecuteW`, Named Pipe client, single-instance mutex, OS locale, Explorer reveal) inside `crates/firewall-ui/src/platform/` with non-Windows stubs.
+- **Initial Linux Backend Crate (`crates/tete-platform-linux`, Milestone 1):**
+  - Pure cross-platform `/proc/net/*` & `/proc/<pid>/stat` parsers, atomic `nftables` (`table inet tete`) ruleset builder, Linux package-ownership trust verifier (`dpkg`/`rpm`/`pacman`), persistence scanners (`systemd`, XDG autostart, `cron`, `/etc/ld.so.preload`), Linux sensitive vault path classifier, Unix Domain Socket IPC server (`SO_PEERCRED`), and `tete-service-linux` daemon binary.
+
+### Fixed
+- Resolved `clippy::needless_bool` warning in `crates/firewall-service/src/managed.rs`.
+- Fixed cross-platform path separator handling in `tete-core` (`yara`, `vault_guard`, `db`) so all `firewall-ipc` and `tete-core` tests pass natively on Linux.
+
+## [0.1.2] - 2026-12-27
+
+### Added
+- Daily-driver hardening, personal 24/7 vs managed deployment (`--install-personal` / `--install-managed`), rolling diagnostic logs, composite/timed firewall rules, `PublicStrict` network profile, exclusions table, persisted findings, 24h Learning Mode, and opt-in manual update check.
+- Credential Vault Guard (Kernel-File ETW), expanded persistence checks (COM hijacks, PowerShell profiles, browser extensions, WMI subscriptions, demand-start drivers with offline LOLDrivers hashes), and offline cached CRL/Disallowed CTL revocation checks.
+- Inno Setup (`tools/installer/tete-security.iss`) and winget (`tools/winget/dxsl-org.TeteSecurity.yaml`) packaging templates.
+- Switched Lipos dependencies to crates.io `v0.5.1`.
+
+## [0.1.1] - 2026-12-26
+
+### Changed
+- Renamed display name to **Tete Security** and hardened Windows service DACLs, WFP dynamic/persistent sessions, and release exploit mitigations (`CFG`, `/CETCOMPAT`, `/HIGHENTROPYVA`).

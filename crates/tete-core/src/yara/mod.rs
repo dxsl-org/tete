@@ -973,14 +973,21 @@ impl Ev<'_> {
         let Some(p) = self.path else {
             return V::U;
         };
+        let raw = p.to_string_lossy();
         let s = match x {
-            Ext::Filename => p.file_name().map(|n| n.to_string_lossy().into_owned()),
-            Ext::Filepath => p.parent().map(|d| d.to_string_lossy().into_owned()),
-            Ext::Extension => Some(
-                p.extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_default(),
-            ),
+            Ext::Filename => {
+                let name = crate::path_util::file_name_any_sep(&raw);
+                (!name.is_empty()).then(|| name.to_string())
+            }
+            Ext::Filepath => crate::path_util::parent_dir_any_sep(&raw).map(str::to_string),
+            Ext::Extension => {
+                let fname = crate::path_util::file_name_any_sep(&raw);
+                let ext = match fname.rfind('.') {
+                    Some(idx) if idx > 0 => format!(".{}", &fname[idx + 1..]),
+                    _ => String::new(),
+                };
+                Some(ext)
+            }
         };
         s.map_or(V::U, |s| V::S(s.into_bytes()))
     }
