@@ -10,7 +10,7 @@ use crate::db::{now_unix, KnownAppState};
 use crate::filescan::is_standard_program_dir;
 use crate::forensics::{check_binary_mutation, detect_suspicious_lineage, MutationCheck};
 use crate::managed::normalize_rule_path;
-use crate::trust::SignatureStatus;
+use crate::trust_types::SignatureStatus;
 
 use super::helpers::{
     broadcast_active_blocks, build_app_rule_map, is_excluded, make_wfp_opts, record_finding,
@@ -22,9 +22,10 @@ use super::vault_guard::process_vault_guard;
 impl EngineState {
     pub(super) fn handle_telemetry_tick(&mut self) {
         let EngineState {
-            etw,
+            telemetry,
+            host,
+            trust,
             file_scanner,
-            monitor,
             emitted_finding_keys,
             next_finding_id,
             rules,
@@ -65,62 +66,53 @@ impl EngineState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let etw_deltas = etw.as_ref().map(|e| e.drain_deltas());
-        let dns_events = etw
-            .as_ref()
-            .map(|e| e.drain_dns_events())
-            .unwrap_or_default();
+        let dns_events = telemetry.drain_dns_events();
         let mut new_findings: Vec<SecurityFinding> = Vec::new();
         // Process-start events: scan new images ahead of the 2 s inventory AND
         // check lineage using captured ETW parent_pid/image_path (catches <250ms LOLBins).
-        if let Some(ref e) = etw {
-            for started in e.drain_started_processes() {
-                let resolved = started
-                    .image_path
-                    .or_else(|| crate::sysres::process_image_path(started.pid));
-                if let Some(path) = resolved {
-                    file_scanner.scan_new_image(&path);
-                    if started.parent_pid > 4 {
-                        let (_, parent_name) = monitor.resolve_process(started.parent_pid);
-                        let app_name = std::path::Path::new(&path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&path)
-                            .to_string();
-                        if let Some(detail) =
-                            detect_suspicious_lineage(&app_name, &path, Some(&parent_name), false)
-                        {
-                            let key = (
-                                path.to_lowercase(),
-                                SecurityFindingKind::SuspiciousLineage,
-                                started.pid.to_string(),
-                            );
-                            if emitted_finding_keys.insert(key) {
-                                new_findings.push(SecurityFinding {
-                                    id: *next_finding_id,
-                                    timestamp_unix: now,
-                                    kind: SecurityFindingKind::SuspiciousLineage,
-                                    severity: TrustLevel::HighRisk,
-                                    app_path: path,
-                                    app_name,
-                                    pid: started.pid,
-                                    target: format!("Parent: {parent_name}"),
-                                    detail,
-                                    auto_blocked: false,
-                                });
-                                *next_finding_id += 1;
-                            }
+        for started in telemetry.drain_started_processes() {
+            let resolved = started
+                .image_path
+                .or_else(|| telemetry.process_image_path(started.pid));
+            if let Some(path) = resolved {
+                file_scanner.scan_new_image(&path);
+                if started.parent_pid > 4 {
+                    let (_, parent_name) = telemetry.resolve_process(started.parent_pid);
+                    let app_name = std::path::Path::new(&path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&path)
+                        .to_string();
+                    if let Some(detail) =
+                        detect_suspicious_lineage(&app_name, &path, Some(&parent_name), false)
+                    {
+                        let key = (
+                            path.to_lowercase(),
+                            SecurityFindingKind::SuspiciousLineage,
+                            started.pid.to_string(),
+                        );
+                        if emitted_finding_keys.insert(key) {
+                            new_findings.push(SecurityFinding {
+                                id: *next_finding_id,
+                                timestamp_unix: now,
+                                kind: SecurityFindingKind::SuspiciousLineage,
+                                severity: TrustLevel::HighRisk,
+                                app_path: path,
+                                app_name,
+                                pid: started.pid,
+                                target: format!("Parent: {parent_name}"),
+                                detail,
+                                auto_blocked: false,
+                            });
+                            *next_finding_id += 1;
                         }
                     }
                 }
             }
         }
-        let sensitive_file_events = etw
-            .as_ref()
-            .map(|e| e.drain_sensitive_files())
-            .unwrap_or_default();
+        let sensitive_file_events = telemetry.drain_sensitive_files();
         let app_rule_map = build_app_rule_map(rules);
-        let mut sample = monitor.sample(etw_deltas.as_ref(), &app_rule_map, now);
+        let mut sample = telemetry.sample_network(&app_rule_map, now);
 
         for (path, name, rx_d, tx_d, conns) in &sample.app_byte_deltas {
             usage_acc.record(now, path, name, *rx_d, *tx_d, *conns);
@@ -133,7 +125,7 @@ impl EngineState {
 
         // ── WFP Block Drop Log + Zero-Leak Whitelist first-packet prompts ──
         if let Some(ref engine) = wfp {
-            for drop_ev in engine.drain_zero_leak_drops() {
+            for drop_ev in engine.drain_drop_events() {
                 if let Some(rid) = drop_ev.rule_id {
                     *rule_hit_counts.entry(rid).or_insert(0) += 1;
                 }
@@ -252,7 +244,9 @@ impl EngineState {
         let corroborated_apps = process_vault_guard(
             now,
             sensitive_file_events,
-            monitor,
+            telemetry.as_mut(),
+            trust.as_ref(),
+            host.as_ref(),
             &sig_by_path,
             &trust_by_path,
             vault_sig_cache,
@@ -289,7 +283,7 @@ impl EngineState {
                     }
                 }
             }
-            let (app_path, app_name) = monitor.resolve_process(dns_ev.pid);
+            let (app_path, app_name) = telemetry.resolve_process(dns_ev.pid);
             let norm_dns_path = normalize_rule_path(&app_path).to_lowercase();
             // If signature is not yet verified in `sample.app_forensics`, default `is_signed = true`
             // so behavioral DNS heuristics never prematurely quarantine an unverified signed app.
@@ -307,6 +301,7 @@ impl EngineState {
                     let auto_blocked = settings.auto_block_threats
                         && wfp.is_some()
                         && try_auto_quarantine_app(
+                            host.as_ref(),
                             &app_path,
                             dns_trust,
                             dns_signed,
@@ -355,6 +350,7 @@ impl EngineState {
                 let auto_blocked = settings.auto_block_heuristics
                     && wfp.is_some()
                     && try_auto_quarantine_app(
+                        host.as_ref(),
                         &app_path,
                         dns_trust,
                         dns_signed,
@@ -387,6 +383,7 @@ impl EngineState {
                     && settings.auto_block_heuristics
                     && wfp.is_some()
                     && try_auto_quarantine_app(
+                        host.as_ref(),
                         &app_path,
                         dns_trust,
                         dns_signed,
@@ -419,7 +416,7 @@ impl EngineState {
         }
 
         // ── Package 4: L2 ARP Spoofing / MITM, Inbound Scans/Brute-Force & Wildcard Bind-Shell Listeners ──
-        for (target, detail) in arp_detector.poll_host_arp(now) {
+        for (target, detail) in arp_detector.poll_with(now, || host.collect_arp_and_gateways()) {
             new_findings.push(SecurityFinding {
                 id: *next_finding_id,
                 timestamp_unix: now,
@@ -436,7 +433,7 @@ impl EngineState {
         }
 
         for alert in inbound_detector.inspect_sockets(now, &sample.raw_sockets) {
-            let (victim_path, victim_name) = monitor.resolve_process(alert.victim_pid);
+            let (victim_path, victim_name) = telemetry.resolve_process(alert.victim_pid);
             // On inbound attacks, auto-block the ATTACKER IP only (never quarantine the local victim process,
             // and never auto-block unconfirmed SYN-only spoofable floods or protected infrastructure IPs!).
             let auto_blocked = !alert.syn_only
@@ -473,6 +470,7 @@ impl EngineState {
             let auto_blocked = settings.auto_block_heuristics
                 && wfp.is_some()
                 && try_auto_quarantine_app(
+                    host.as_ref(),
                     &l_alert.app_path,
                     l_trust,
                     l_signed,
@@ -578,6 +576,7 @@ impl EngineState {
                                     let auto_blocked = settings.auto_block_threats
                                         && wfp.is_some()
                                         && try_auto_quarantine_app(
+                                            host.as_ref(),
                                             &meta.app_path,
                                             TrustLevel::HighRisk,
                                             false,
@@ -670,6 +669,7 @@ impl EngineState {
                                     | SecurityFindingKind::SuspiciousCommandLine
                             )
                             && try_auto_quarantine_app(
+                                host.as_ref(),
                                 &meta.app_path,
                                 meta.trust_level,
                                 meta.signature_is_signed,
@@ -741,6 +741,7 @@ impl EngineState {
                         let auto_blocked = settings.auto_block_heuristics
                             && wfp.is_some()
                             && try_auto_quarantine_app(
+                                host.as_ref(),
                                 &meta.app_path,
                                 meta.trust_level,
                                 meta.signature_is_signed,
@@ -798,6 +799,7 @@ impl EngineState {
                 let auto_blocked = settings.auto_block_heuristics
                     && wfp.is_some()
                     && try_auto_quarantine_app(
+                        host.as_ref(),
                         &meta.app_path,
                         meta.trust_level,
                         meta.signature_is_signed,
@@ -825,9 +827,9 @@ impl EngineState {
             }
 
             // 5. Package 4: Reverse-DNS Homograph/Miner, Direct-to-IP C2, Botnet Fan-Out & CPU-Miner Correlation
-            for host in &meta.resolved_hostnames {
+            for hostname in &meta.resolved_hostnames {
                 if let Some((sev, detail)) =
-                    homograph_analyzer.inspect_domain(now, meta.primary_pid, host)
+                    homograph_analyzer.inspect_domain(now, meta.primary_pid, hostname)
                 {
                     new_findings.push(SecurityFinding {
                         id: *next_finding_id,
@@ -837,18 +839,19 @@ impl EngineState {
                         app_path: meta.app_path.clone(),
                         app_name: meta.app_name.clone(),
                         pid: meta.primary_pid,
-                        target: host.clone(),
+                        target: hostname.clone(),
                         detail,
                         auto_blocked: false,
                     });
                     *next_finding_id += 1;
                 }
                 if let Some(detail) =
-                    evasion_miner_analyzer.check_mining_domain(now, &meta.app_path, host)
+                    evasion_miner_analyzer.check_mining_domain(now, &meta.app_path, hostname)
                 {
                     let auto_blocked = settings.auto_block_heuristics
                         && wfp.is_some()
                         && try_auto_quarantine_app(
+                            host.as_ref(),
                             &meta.app_path,
                             meta.trust_level,
                             meta.signature_is_signed,
@@ -868,7 +871,7 @@ impl EngineState {
                         app_path: meta.app_path.clone(),
                         app_name: meta.app_name.clone(),
                         pid: meta.primary_pid,
-                        target: host.clone(),
+                        target: hostname.clone(),
                         detail,
                         auto_blocked,
                     });
@@ -911,7 +914,7 @@ impl EngineState {
                     .get(&norm_meta_path)
                     .is_some_and(|s| !s.is_empty());
 
-            if etw.is_some() {
+            if telemetry.has_realtime_events() {
                 if let Some((target, detail)) = evasion_miner_analyzer.check_direct_ip_c2(
                     now,
                     &meta.app_path,
@@ -948,6 +951,7 @@ impl EngineState {
                 let auto_blocked = settings.auto_block_heuristics
                     && wfp.is_some()
                     && try_auto_quarantine_app(
+                        host.as_ref(),
                         &meta.app_path,
                         meta.trust_level,
                         meta.signature_is_signed,
@@ -987,6 +991,7 @@ impl EngineState {
                 let auto_blocked = settings.auto_block_heuristics
                     && wfp.is_some()
                     && try_auto_quarantine_app(
+                        host.as_ref(),
                         &meta.app_path,
                         meta.trust_level,
                         meta.signature_is_signed,

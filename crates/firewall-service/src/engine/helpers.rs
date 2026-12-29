@@ -8,8 +8,9 @@ use firewall_ipc::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::db::{FirewallDb, ServiceSettings};
-use crate::managed::{is_protected_critical_binary, normalize_rule_path};
-use crate::wfp::{WfpEngine, WfpProtectionOptions};
+use crate::managed::normalize_rule_path;
+use crate::platform::{FirewallBackend, HostPlatform};
+use crate::wfp::WfpProtectionOptions;
 
 pub(super) fn make_wfp_opts(
     settings: ServiceSettings,
@@ -150,7 +151,7 @@ pub(super) fn build_app_rule_map(
 }
 
 pub(super) fn sync_wfp_status(
-    wfp: &mut Option<WfpEngine>,
+    wfp: &mut Option<Box<dyn FirewallBackend>>,
     rules: &[firewall_ipc::FirewallRule],
     quarantine_apps: &HashSet<String>,
     session_allow_apps: &HashSet<String>,
@@ -192,7 +193,9 @@ pub(super) fn try_auto_block_ip(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_auto_quarantine_app(
+    host: &dyn HostPlatform,
     app_path: &str,
     trust: TrustLevel,
     signature_is_signed: bool,
@@ -200,10 +203,10 @@ pub(super) fn try_auto_quarantine_app(
     rules: &[firewall_ipc::FirewallRule],
     quarantine_apps: &mut HashSet<String>,
 ) -> bool {
-    if is_protected_critical_binary(app_path) {
+    if host.is_protected_binary(app_path) {
         return false;
     }
-    let lower = normalize_rule_path(app_path).to_lowercase();
+    let lower = host.normalize_path(app_path).to_lowercase();
     if lower.is_empty()
         || lower == "system"
         || lower == "system idle process"
@@ -218,7 +221,7 @@ pub(super) fn try_auto_quarantine_app(
         r.enabled
             && r.locked_by_admin
             && r.action == RuleAction::Allow
-            && matches!(&r.target, RuleTarget::App { app_path: rp } if normalize_rule_path(rp).to_lowercase() == lower)
+            && matches!(&r.target, RuleTarget::App { app_path: rp } if host.normalize_path(rp).to_lowercase() == lower)
     }) {
         return false;
     }

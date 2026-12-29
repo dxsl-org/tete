@@ -13,6 +13,8 @@ pub mod logging;
 pub mod managed;
 pub mod monitor;
 pub mod net_platform;
+pub mod platform;
+pub mod platform_windows;
 pub mod service_scm;
 pub mod sysres;
 pub mod threat_intel;

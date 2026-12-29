@@ -2,15 +2,14 @@ use std::collections::{HashMap, HashSet};
 
 use firewall_ipc::{FirewallRule, SecurityFinding, SecurityFindingKind, TrustLevel};
 
+use crate::db::ServiceSettings;
 use crate::etw::SensitiveFileEvent;
 use crate::filescan::is_standard_program_dir;
 use crate::managed::normalize_rule_path;
-use crate::monitor::NetworkMonitor;
-use crate::trust::{verify_file_signature, SignatureStatus};
-use crate::wfp::WfpEngine;
+use crate::platform::{FirewallBackend, HostPlatform, TelemetrySource, TrustVerifier};
+use crate::trust_types::SignatureStatus;
 
 use super::helpers::try_auto_quarantine_app;
-use crate::db::ServiceSettings;
 
 fn is_in_trusted_system_dir(path_lower: &str) -> bool {
     path_lower.starts_with(r"c:\windows\system32\")
@@ -164,13 +163,15 @@ pub(crate) fn is_authorized_vault_reader(
 pub(super) fn process_vault_guard(
     now: i64,
     sensitive_file_events: Vec<SensitiveFileEvent>,
-    monitor: &mut NetworkMonitor,
+    telemetry: &mut dyn TelemetrySource,
+    trust: &dyn TrustVerifier,
+    host: &dyn HostPlatform,
     sig_by_path: &HashMap<String, SignatureStatus>,
     trust_by_path: &HashMap<String, (TrustLevel, bool)>,
     vault_sig_cache: &mut HashMap<String, (SignatureStatus, i64)>,
     settings: ServiceSettings,
     rules: &[FirewallRule],
-    wfp: &Option<WfpEngine>,
+    wfp: &Option<Box<dyn FirewallBackend>>,
     quarantine_apps: &mut HashSet<String>,
     emitted_finding_keys: &mut HashSet<(String, SecurityFindingKind, String)>,
     new_findings: &mut Vec<SecurityFinding>,
@@ -181,7 +182,7 @@ pub(super) fn process_vault_guard(
     // ── Phase 2: Hardened Infostealer Credential / Browser Vault Guard ──
     let mut corroborated_apps: HashSet<String> = HashSet::new();
     for sev in sensitive_file_events {
-        let (app_path, app_name) = match crate::sysres::process_image_path(sev.pid) {
+        let (app_path, app_name) = match telemetry.process_image_path(sev.pid) {
             Some(p) => {
                 let name = std::path::Path::new(&p)
                     .file_name()
@@ -190,23 +191,23 @@ pub(super) fn process_vault_guard(
                     .to_string();
                 (p, name)
             }
-            None => monitor.resolve_process(sev.pid),
+            None => telemetry.resolve_process(sev.pid),
         };
         let app_lower = app_name.to_lowercase();
         let file_lower = sev.file_path.to_lowercase();
-        let norm_path = normalize_rule_path(&app_path).to_lowercase();
+        let norm_path = host.normalize_path(&app_path).to_lowercase();
         let sig = if let Some(s) = sig_by_path.get(&norm_path) {
             s.clone()
         } else if let Some((cached_sig, ts)) = vault_sig_cache.get(&norm_path) {
             if now.saturating_sub(*ts) < 300 {
                 cached_sig.clone()
             } else {
-                let fresh = verify_file_signature(std::path::Path::new(&app_path));
+                let fresh = trust.verify_signature(std::path::Path::new(&app_path));
                 vault_sig_cache.insert(norm_path.clone(), (fresh.clone(), now));
                 fresh
             }
         } else {
-            let fresh = verify_file_signature(std::path::Path::new(&app_path));
+            let fresh = trust.verify_signature(std::path::Path::new(&app_path));
             if vault_sig_cache.len() > 512 {
                 vault_sig_cache.retain(|_, (_, ts)| now.saturating_sub(*ts) < 300);
             }
@@ -244,6 +245,7 @@ pub(super) fn process_vault_guard(
             && !cred_signed
             && wfp.is_some()
             && try_auto_quarantine_app(
+                host,
                 &app_path,
                 cred_trust,
                 cred_signed,

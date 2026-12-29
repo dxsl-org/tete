@@ -6,6 +6,8 @@ mod state;
 mod vault_guard;
 
 #[cfg(test)]
+mod mock_tests;
+#[cfg(test)]
 mod tests;
 
 use std::net::IpAddr;

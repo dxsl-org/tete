@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use firewall_ipc::{
     AutorunEntry, ClientRequest, HistoryWindow, RuleAction, RuleDirection, RuleTarget, ServerEvent,
@@ -6,14 +7,11 @@ use firewall_ipc::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::autoruns::scan_autoruns_with;
 use crate::db::{now_unix, ServiceSettings};
 use crate::filescan::looks_like_yara;
 use crate::ipc_server::IncomingClientCommand;
-use crate::managed::{authorize_client_request, is_protected_critical_binary, normalize_rule_path};
+use crate::managed::normalize_rule_path;
 use crate::monitor::resolve_domain_ips;
-use crate::sysres::terminate_process;
-use crate::wfp::WfpEngine;
 
 use super::domain_cache::enabled_domain_set;
 use super::helpers::{
@@ -39,8 +37,10 @@ impl EngineState {
             exclusions,
             threat_intel,
             file_scanner,
+            host,
+            persistence,
             wfp,
-            etw,
+            telemetry,
             service_mode,
             domain_ip_cache,
             quarantine_apps,
@@ -58,7 +58,7 @@ impl EngineState {
             autoruns_waiters,
             ..
         } = self;
-        if let Err(denied_msg) = authorize_client_request(
+        if let Err(denied_msg) = host.authorize_request(
             settings.managed_mode,
             incoming.client_role,
             &incoming.request,
@@ -339,7 +339,7 @@ impl EngineState {
                                         && r.action == RuleAction::Allow
                                         && matches!(&r.target, RuleTarget::App { app_path: rp } if normalize_rule_path(rp).to_lowercase() == norm_lower)
                                 });
-                                if is_protected_critical_binary(&norm_path) || has_admin_allow {
+                                if host.is_protected_binary(&norm_path) || has_admin_allow {
                                     send_reply(
                                         incoming.reply_tx,
                                         false,
@@ -475,13 +475,13 @@ impl EngineState {
                 if wfp.is_some() && was_managed != enabled {
                     drop(wfp.take());
                     if was_managed && !enabled {
-                        let _ = WfpEngine::purge_all_tagged_artifacts();
+                        let _ = host.purge_all_firewall_artifacts();
                     }
-                    *wfp = WfpEngine::open(settings.managed_mode).ok();
-                    *service_mode = match (&wfp, &etw) {
-                        (Some(_), Some(_)) => ServiceMode::ElevatedWfpEtw,
-                        (Some(_), None) => ServiceMode::ElevatedWfpIpHelper,
-                        (None, _) => ServiceMode::UnprivilegedFallback,
+                    *wfp = host.open_firewall(settings.managed_mode).ok();
+                    *service_mode = match (wfp.is_some(), telemetry.has_realtime_events()) {
+                        (true, true) => ServiceMode::ElevatedWfpEtw,
+                        (true, false) => ServiceMode::ElevatedWfpIpHelper,
+                        (false, _) => ServiceMode::UnprivilegedFallback,
                     };
                 }
                 let opts = make_wfp_opts(*settings, auto_blocked_ips);
@@ -753,8 +753,9 @@ impl EngineState {
                     *autoruns_inflight = true;
                     let tx = autoruns_tx.clone();
                     let scanner = file_scanner.clone();
+                    let persistence = Arc::clone(persistence);
                     tokio::task::spawn_blocking(move || {
-                        let _ = tx.send(scan_autoruns_with(&scanner));
+                        let _ = tx.send(persistence.scan_autoruns(&scanner));
                     });
                 }
             }
@@ -844,9 +845,11 @@ impl EngineState {
                 });
             }
             ClientRequest::TerminateProcess { pid, create_time } => {
-                let res = tokio::task::spawn_blocking(move || terminate_process(pid, create_time))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Terminate worker failed: {e}")));
+                let host = Arc::clone(host);
+                let res =
+                    tokio::task::spawn_blocking(move || host.terminate_process(pid, create_time))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Terminate worker failed: {e}")));
                 match res {
                     Ok(msg) => send_reply(incoming.reply_tx, true, msg),
                     Err(msg) => send_reply(incoming.reply_tx, false, msg),

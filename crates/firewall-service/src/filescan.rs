@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
+use crate::platform::TrustVerifier;
 use crate::trust_types::SignatureStatus;
 use crate::yara::{BorrowedFileSource, RuleHit, RuleSet};
 
@@ -680,6 +681,7 @@ struct Shared {
     feed_dir: Option<PathBuf>,
     self_paths: Vec<String>,
     monitor_signed_apps: AtomicBool,
+    verifier: Arc<dyn TrustVerifier>,
 }
 
 /// Closes the work queue (stopping the worker thread) when the last scanner handle drops.
@@ -713,6 +715,18 @@ impl FileScanner {
     }
 
     pub fn with_database(db: IocDatabase, feed_dir: Option<PathBuf>) -> Self {
+        Self::with_database_and_verifier(
+            db,
+            feed_dir,
+            Arc::new(crate::platform_windows::WindowsTrustVerifier),
+        )
+    }
+
+    pub fn with_database_and_verifier(
+        db: IocDatabase,
+        feed_dir: Option<PathBuf>,
+        verifier: Arc<dyn TrustVerifier>,
+    ) -> Self {
         let mut self_paths = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             self_paths.push(exe.to_string_lossy().to_lowercase());
@@ -731,6 +745,7 @@ impl FileScanner {
             feed_dir,
             self_paths,
             monitor_signed_apps: AtomicBool::new(true),
+            verifier,
         });
         let worker = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
@@ -996,7 +1011,7 @@ fn append_lines(target: &Path, lines: &[String]) -> std::io::Result<()> {
 }
 
 fn scan_new_image_now(shared: &Shared, path: &str, key: &str) {
-    let sig = crate::trust::verify_file_signature(Path::new(path));
+    let sig = shared.verifier.verify_signature(Path::new(path));
     let monitor_signed = shared.monitor_signed_apps.load(Ordering::Relaxed);
     let Some(Ok(depth)) = depth_for(&sig, path, monitor_signed) else {
         return;

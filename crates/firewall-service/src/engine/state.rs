@@ -11,26 +11,26 @@ use firewall_ipc::{
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::autoruns::{is_alert_worthy, scan_autoruns_with};
+use crate::autoruns::is_alert_worthy;
 use crate::behavior::{BeaconAnalyzer, DnsBehaviorAnalyzer, TrafficAnomalyAnalyzer};
 use crate::db::{now_unix, FirewallDb, ServiceSettings, UsageAccumulator};
-use crate::etw::EtwNetworkCollector;
 use crate::filescan::{is_ioc_reason, FileScanner};
 use crate::intrusion::{
-    collect_protected_infrastructure_ips, ArpSpoofDetector, C2EvasionAndMinerAnalyzer,
-    HomographAnalyzer, InboundAttackDetector, ListenerExposureAnalyzer, SignedRmmTunnelDetector,
+    ArpSpoofDetector, C2EvasionAndMinerAnalyzer, HomographAnalyzer, InboundAttackDetector,
+    ListenerExposureAnalyzer, SignedRmmTunnelDetector,
 };
 use crate::ipc_server::{run_pipe_server, IncomingClientCommand};
-#[cfg(not(test))]
-use crate::managed::is_current_process_elevated_admin;
-use crate::managed::{ensure_user_session_ui_running, normalize_rule_path};
-use crate::monitor::NetworkMonitor;
-#[cfg(not(test))]
-use crate::service_scm::harden_current_process_dacl;
+use crate::managed::normalize_rule_path;
+use crate::platform::{
+    FirewallBackend, HostPlatform, PersistenceScanner, PlatformBundle, TelemetrySource,
+    TrustVerifier,
+};
+use crate::platform_windows::{
+    WindowsHostPlatform, WindowsPersistenceScanner, WindowsTelemetry, WindowsTrustVerifier,
+};
 use crate::sysres::ProcessSample;
 use crate::threat_intel::ThreatIntelStore;
-use crate::trust::SignatureStatus;
-use crate::wfp::WfpEngine;
+use crate::trust_types::SignatureStatus;
 
 use super::domain_cache::{enabled_domain_set, resolve_domains_concurrently, DomainIpCache};
 use super::helpers::{
@@ -48,8 +48,11 @@ pub(super) struct EngineState {
     pub(super) exclusions: Vec<FirewallExclusion>,
     pub(super) threat_intel: ThreatIntelStore,
     pub(super) file_scanner: FileScanner,
-    pub(super) wfp: Option<WfpEngine>,
-    pub(super) etw: Option<EtwNetworkCollector>,
+    pub(super) host: Arc<dyn HostPlatform>,
+    pub(super) trust: Arc<dyn TrustVerifier>,
+    pub(super) persistence: Arc<dyn PersistenceScanner>,
+    pub(super) wfp: Option<Box<dyn FirewallBackend>>,
+    pub(super) telemetry: Box<dyn TelemetrySource>,
     pub(super) service_mode: ServiceMode,
     pub(super) domain_ip_cache: DomainIpCache,
     pub(super) quarantine_apps: HashSet<String>,
@@ -65,7 +68,6 @@ pub(super) struct EngineState {
     pub(super) next_alert_id: u64,
     pub(super) last_passive_wfp_sync: std::time::Instant,
     pub(super) event_tx: broadcast::Sender<ServerEvent>,
-    pub(super) monitor: NetworkMonitor,
     pub(super) usage_acc: UsageAccumulator,
     pub(super) dns_analyzer: DnsBehaviorAnalyzer,
     pub(super) beacon_analyzer: BeaconAnalyzer,
@@ -97,10 +99,46 @@ impl EngineState {
         config: ServiceConfig,
         shutdown_rx: &watch::Receiver<bool>,
     ) -> Result<EngineChannels, String> {
-        #[cfg(not(test))]
-        if is_current_process_elevated_admin() {
-            harden_current_process_dacl();
-        }
+        let host: Arc<dyn HostPlatform> = Arc::new(WindowsHostPlatform);
+        host.harden_process();
+        let db = FirewallDb::open(&config.db_path)
+            .map_err(|e| format!("Failed to open SQLite DB at {:?}: {e}", config.db_path))?;
+        let settings: ServiceSettings = db.get_settings().unwrap_or_default();
+        let wfp = match host.open_firewall(settings.managed_mode) {
+            Ok(engine) => {
+                tracing::info!(
+                    persistent = settings.managed_mode,
+                    "WFP Session + NetEvent subscriber opened cleanly"
+                );
+                Some(engine)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "WFP unavailable (running in unprivileged monitor mode)");
+                None
+            }
+        };
+        let bundle = PlatformBundle {
+            host,
+            telemetry: Box::new(WindowsTelemetry::new(wfp.is_some())),
+            trust: Arc::new(WindowsTrustVerifier),
+            persistence: Arc::new(WindowsPersistenceScanner),
+        };
+        drop(db);
+        Self::init_with_platform(config, bundle, wfp, shutdown_rx).await
+    }
+
+    pub(super) async fn init_with_platform(
+        config: ServiceConfig,
+        bundle: PlatformBundle,
+        mut wfp: Option<Box<dyn FirewallBackend>>,
+        shutdown_rx: &watch::Receiver<bool>,
+    ) -> Result<EngineChannels, String> {
+        let PlatformBundle {
+            host,
+            telemetry,
+            trust,
+            persistence,
+        } = bundle;
 
         let db = FirewallDb::open(&config.db_path)
             .map_err(|e| format!("Failed to open SQLite DB at {:?}: {e}", config.db_path))?;
@@ -121,42 +159,17 @@ impl EngineState {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
         let threat_intel = ThreatIntelStore::load_default(&db_dir);
-        let file_scanner = FileScanner::load(&db_dir);
+        let file_scanner = FileScanner::with_database_and_verifier(
+            crate::filescan::IocDatabase::load(&db_dir),
+            Some(db_dir.clone()),
+            Arc::clone(&trust),
+        );
         file_scanner.set_monitor_signed_apps(settings.monitor_signed_apps);
 
-        let mut wfp = match WfpEngine::open(settings.managed_mode) {
-            Ok(engine) => {
-                tracing::info!(
-                    persistent = settings.managed_mode,
-                    "WFP Session + NetEvent subscriber opened cleanly"
-                );
-                Some(engine)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "WFP unavailable (running in unprivileged monitor mode)");
-                None
-            }
-        };
-
-        let etw = if wfp.is_some() {
-            match EtwNetworkCollector::start() {
-                Ok(c) => {
-                    tracing::info!("Kernel Network + DNS-Client ETW collector started");
-                    Some(c)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "ETW collector unavailable; using IP Helper fallback");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let service_mode = match (&wfp, &etw) {
-            (Some(_), Some(_)) => ServiceMode::ElevatedWfpEtw,
-            (Some(_), None) => ServiceMode::ElevatedWfpIpHelper,
-            (None, _) => ServiceMode::UnprivilegedFallback,
+        let service_mode = match (wfp.is_some(), telemetry.has_realtime_events()) {
+            (true, true) => ServiceMode::ElevatedWfpEtw,
+            (true, false) => ServiceMode::ElevatedWfpIpHelper,
+            (false, _) => ServiceMode::UnprivilegedFallback,
         };
 
         let mut domain_ip_cache = DomainIpCache::default();
@@ -171,7 +184,7 @@ impl EngineState {
         let auto_blocked_ips: HashMap<IpAddr, i64> = HashMap::new();
         let rule_hit_counts: HashMap<i64, u64> = HashMap::new();
         let recent_drops: VecDeque<BlockedTrafficEvent> = VecDeque::with_capacity(200);
-        let protected_ips: HashSet<IpAddr> = collect_protected_infrastructure_ips();
+        let protected_ips: HashSet<IpAddr> = host.collect_protected_ips();
         let pending_alerts: Vec<AlertPrompt> = Vec::new();
         let persisted_findings = db.load_recent_findings(500).unwrap_or_default();
         let next_finding_id: u64 = persisted_findings
@@ -230,8 +243,11 @@ impl EngineState {
             exclusions,
             threat_intel,
             file_scanner,
+            host,
+            trust,
+            persistence,
             wfp,
-            etw,
+            telemetry,
             service_mode,
             domain_ip_cache,
             quarantine_apps,
@@ -247,7 +263,6 @@ impl EngineState {
             next_alert_id,
             last_passive_wfp_sync,
             event_tx,
-            monitor: NetworkMonitor::new(),
             usage_acc: UsageAccumulator::default(),
             dns_analyzer: DnsBehaviorAnalyzer::default(),
             beacon_analyzer: BeaconAnalyzer::default(),
@@ -339,7 +354,8 @@ impl EngineState {
 
     pub(super) fn handle_housekeeping_tick(&mut self) {
         let EngineState {
-            monitor,
+            telemetry,
+            host,
             dns_analyzer,
             beacon_analyzer,
             traffic_analyzer,
@@ -364,7 +380,6 @@ impl EngineState {
             rules,
             domain_ip_cache,
             rule_hit_counts,
-            etw,
             service_mode,
             ..
         } = self;
@@ -373,7 +388,7 @@ impl EngineState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        monitor.prune();
+        telemetry.prune();
         dns_analyzer.prune(now);
         beacon_analyzer.prune(now_secs);
         traffic_analyzer.prune(now);
@@ -391,7 +406,7 @@ impl EngineState {
             }
             broadcast_active_blocks(event_tx, quarantine_apps, auto_blocked_ips, now);
         }
-        *protected_ips = collect_protected_infrastructure_ips();
+        *protected_ips = host.collect_protected_ips();
 
         if emitted_finding_keys.len() > 8192 {
             emitted_finding_keys.clear();
@@ -447,16 +462,15 @@ impl EngineState {
                 });
             }
         }
-        // ETW Watchdog: auto-restart trace session if externally stopped or errored out.
-        if wfp.is_some() && etw.as_ref().is_some_and(|e| !e.is_running()) {
-            tracing::warn!("ETW collector stopped unexpectedly; attempting auto-restart");
-            match EtwNetworkCollector::start() {
-                Ok(restarted) => {
-                    *etw = Some(restarted);
+        // Real-time telemetry watchdog: auto-restart trace session if externally stopped or errored out.
+        if wfp.is_some() && telemetry.has_realtime_events() && !telemetry.is_realtime_healthy() {
+            tracing::warn!("Realtime telemetry stopped unexpectedly; attempting auto-restart");
+            match telemetry.restart_realtime() {
+                Ok(()) => {
                     *service_mode = ServiceMode::ElevatedWfpEtw;
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, "ETW auto-restart failed");
+                    tracing::error!(error = %e, "Realtime telemetry auto-restart failed");
                 }
             }
         }
@@ -468,8 +482,9 @@ impl EngineState {
             && !self.watchdog_inflight.swap(true, Ordering::AcqRel)
         {
             let flag = Arc::clone(&self.watchdog_inflight);
+            let host = Arc::clone(&self.host);
             tokio::task::spawn_blocking(move || {
-                ensure_user_session_ui_running(None);
+                host.ensure_ui_watchdog();
                 flag.store(false, Ordering::Release);
             });
         }
@@ -482,6 +497,7 @@ impl EngineState {
             emitted_finding_keys,
             settings,
             wfp,
+            host,
             rules,
             quarantine_apps,
             auto_blocked_ips,
@@ -510,6 +526,7 @@ impl EngineState {
             let auto_blocked = settings.auto_block_threats
                 && wfp.is_some()
                 && try_auto_quarantine_app(
+                    host.as_ref(),
                     &path,
                     TrustLevel::HighRisk,
                     false,
@@ -559,6 +576,7 @@ impl EngineState {
                 && settings.auto_block_threats
                 && wfp.is_some()
                 && try_auto_quarantine_app(
+                    host.as_ref(),
                     &alert.app_path,
                     TrustLevel::HighRisk,
                     false,
@@ -604,8 +622,9 @@ impl EngineState {
             self.autoruns_inflight = true;
             let tx = autoruns_tx.clone();
             let scanner = self.file_scanner.clone();
+            let persistence = Arc::clone(&self.persistence);
             tokio::task::spawn_blocking(move || {
-                let _ = tx.send(scan_autoruns_with(&scanner));
+                let _ = tx.send(persistence.scan_autoruns(&scanner));
             });
         }
     }
@@ -673,7 +692,105 @@ impl EngineState {
         if !self.usage_acc.is_empty() {
             let _ = self.db.flush_usage_batch(&self.usage_acc.drain());
         }
-        drop(self.etw.take());
+        self.telemetry.stop_realtime();
         drop(self.wfp.take());
+    }
+}
+
+#[cfg(test)]
+impl EngineState {
+    pub(super) fn new_for_test(
+        db_path: PathBuf,
+        bundle: PlatformBundle,
+        wfp: Option<Box<dyn FirewallBackend>>,
+    ) -> (Self, broadcast::Receiver<ServerEvent>) {
+        let PlatformBundle {
+            host,
+            telemetry,
+            trust,
+            persistence,
+        } = bundle;
+        let db = FirewallDb::open(&db_path).expect("open test db");
+        let mut settings: ServiceSettings = db.get_settings().unwrap_or_default();
+        if settings.lockdown {
+            settings.lockdown = false;
+            let _ = db.set_settings(settings);
+        }
+        let rules = db.list_rules().unwrap_or_default();
+        let exclusions = db.list_exclusions().unwrap_or_default();
+        let db_dir = db_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let threat_intel = ThreatIntelStore::load_default(&db_dir);
+        let file_scanner = FileScanner::with_database_and_verifier(
+            crate::filescan::IocDatabase::builtin(),
+            None,
+            Arc::clone(&trust),
+        );
+        file_scanner.set_monitor_signed_apps(settings.monitor_signed_apps);
+        let service_mode = match (wfp.is_some(), telemetry.has_realtime_events()) {
+            (true, true) => ServiceMode::ElevatedWfpEtw,
+            (true, false) => ServiceMode::ElevatedWfpIpHelper,
+            (false, _) => ServiceMode::UnprivilegedFallback,
+        };
+        let (event_tx, event_rx) = broadcast::channel::<ServerEvent>(128);
+        let initial_now = now_unix();
+        let protected_ips = host.collect_protected_ips();
+        let state = Self {
+            config: ServiceConfig {
+                pipe_name: String::new(),
+                db_path,
+                enable_ui_watchdog: false,
+                storage_mode: firewall_ipc::StorageMode::PortableExeDir,
+                on_ready: None,
+            },
+            db,
+            db_dir,
+            settings,
+            rules,
+            exclusions,
+            threat_intel,
+            file_scanner,
+            host,
+            trust,
+            persistence,
+            wfp,
+            telemetry,
+            service_mode,
+            domain_ip_cache: DomainIpCache::default(),
+            quarantine_apps: HashSet::new(),
+            session_allow_apps: HashSet::new(),
+            auto_blocked_ips: HashMap::new(),
+            rule_hit_counts: HashMap::new(),
+            recent_drops: VecDeque::new(),
+            protected_ips,
+            pending_alerts: Vec::new(),
+            next_finding_id: 1,
+            findings: VecDeque::new(),
+            emitted_finding_keys: HashSet::new(),
+            next_alert_id: 1,
+            last_passive_wfp_sync: std::time::Instant::now() - Duration::from_secs(10),
+            event_tx,
+            usage_acc: UsageAccumulator::default(),
+            dns_analyzer: DnsBehaviorAnalyzer::default(),
+            beacon_analyzer: BeaconAnalyzer::default(),
+            traffic_analyzer: TrafficAnomalyAnalyzer::default(),
+            arp_detector: ArpSpoofDetector::default(),
+            inbound_detector: InboundAttackDetector::default(),
+            listener_analyzer: ListenerExposureAnalyzer::default(),
+            homograph_analyzer: HomographAnalyzer::default(),
+            evasion_miner_analyzer: C2EvasionAndMinerAnalyzer::default(),
+            rmm_detector: SignedRmmTunnelDetector::default(),
+            vault_sig_cache: HashMap::new(),
+            signed_risk_signals: HashMap::new(),
+            autoruns_inflight: false,
+            autoruns_waiters: Vec::new(),
+            dns_refresh_inflight: false,
+            watchdog_inflight: Arc::new(AtomicBool::new(false)),
+            last_db_prune: initial_now,
+            launch_ioc_paths: HashSet::new(),
+        };
+        (state, event_rx)
     }
 }

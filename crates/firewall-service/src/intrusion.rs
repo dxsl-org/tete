@@ -70,11 +70,19 @@ pub struct ArpSpoofDetector {
 impl ArpSpoofDetector {
     /// Poll the host ARP & routing tables at most once every 2 seconds.
     pub fn poll_host_arp(&mut self, now_unix: i64) -> Vec<(String, String)> {
+        self.poll_with(now_unix, collect_system_arp_and_gateways)
+    }
+
+    /// Poll an injected ARP & gateway collector at most once every 2 seconds.
+    pub fn poll_with<F>(&mut self, now_unix: i64, collect: F) -> Vec<(String, String)>
+    where
+        F: FnOnce() -> (HashMap<u32, Ipv4Addr>, Vec<ArpEntry>),
+    {
         if now_unix.saturating_sub(self.last_poll_unix) < 2 {
             return Vec::new();
         }
         self.last_poll_unix = now_unix;
-        let (gateways, entries) = collect_system_arp_and_gateways();
+        let (gateways, entries) = collect();
         self.inspect_snapshot(now_unix, &gateways, &entries)
     }
 
