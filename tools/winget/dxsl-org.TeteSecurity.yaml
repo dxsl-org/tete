@@ -1,0 +1,45 @@
+# Winget singleton manifest template for Tete Security
+# Note: Before submitting to microsoft/winget-pkgs:
+#   1. Publish a signed GitHub Release (via SignPath) on dxsl-org/tete.
+#   2. Replace <FILL_FROM_RELEASE_SHA256SUMS> with the uppercase SHA-256 of
+#      Tete-v0.1.2-windows-x64.zip from its .sha256 release asset.
+#   3. Validate with: winget validate --manifest tools/winget/dxsl-org.TeteSecurity.yaml
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+
+PackageIdentifier: dxsl-org.TeteSecurity
+PackageVersion: 0.1.2
+PackageLocale: en-US
+Publisher: dxsl-org
+PublisherUrl: https://github.com/dxsl-org/tete
+PublisherSupportUrl: https://github.com/dxsl-org/tete/issues
+PackageName: Tete Security
+PackageUrl: https://github.com/dxsl-org/tete
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/dxsl-org/tete/blob/main/LICENSE-MIT
+ShortDescription: User-mode Windows Filtering Platform (WFP) firewall and behavior monitor.
+Description: >-
+  Tete Security is a native Rust, 100% user-mode firewall and behavior monitor
+  for Windows. It combines Windows Filtering Platform (WFP) rules, Kernel
+  Network/DNS/Process/File ETW telemetry, offline Authenticode & file IOC
+  scanning, and SQLite WAL traffic history without any kernel driver or
+  background telemetry.
+Tags:
+  - firewall
+  - security
+  - wfp
+  - network-monitor
+  - privacy
+  - rust
+ReleaseNotesUrl: https://github.com/dxsl-org/tete/releases/tag/v0.1.2
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: Tete/tete.exe
+        PortableCommandAlias: tete
+    InstallerUrl: https://github.com/dxsl-org/tete/releases/download/v0.1.2/Tete-v0.1.2-windows-x64.zip
+    InstallerSha256: <FILL_FROM_RELEASE_SHA256SUMS>
+    UpgradeBehavior: install
+ManifestType: singleton
+ManifestVersion: 1.6.0

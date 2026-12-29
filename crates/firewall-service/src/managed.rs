@@ -24,6 +24,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -49,7 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::db::FirewallDb;
 use crate::service_scm::{
-    in_program_files, install_windows_service_with_path, stop_and_delete_service_only,
+    in_program_files, install_windows_service_with_path, start_existing_service,
+    stop_and_delete_service_only, stop_service_only,
 };
 use crate::wfp::{parse_ipv4_cidr, parse_ipv6_cidr, WfpEngine};
 
@@ -58,9 +60,6 @@ pub const MANAGED_DATA_DIR: &str = r"C:\ProgramData\Tete";
 pub const SERVICE_EXE_NAME: &str = "tete-service.exe";
 pub const UI_EXE_NAME: &str = "tete.exe";
 pub const UNINSTALL_REG_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Tete";
-
-/// Maximum size for `ImportThreatFeed` payloads (512 KiB).
-const MAX_IMPORT_FEED_BYTES: usize = 512 * 1024;
 
 const PROTECTED_SYSTEM_EXES: &[&str] = &[
     "svchost.exe",
@@ -411,7 +410,9 @@ pub fn authorize_client_request(
         ClientRequest::Subscribe
         | ClientRequest::QueryHistory { .. }
         | ClientRequest::UpdateRulePack
-        | ClientRequest::ScanAutoruns => Ok(()),
+        | ClientRequest::ScanAutoruns
+        | ClientRequest::ExportRules
+        | ClientRequest::CheckForUpdates => Ok(()),
 
         ClientRequest::UpdateMalwareFeed { auth_key } => {
             if auth_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
@@ -423,18 +424,10 @@ pub fn authorize_client_request(
             Ok(())
         }
 
-        ClientRequest::ImportThreatFeed { indicators_text } => {
-            if indicators_text.len() > MAX_IMPORT_FEED_BYTES {
-                return Err("Managed Mode: Threat feed import exceeds 512 KiB size limit.".into());
-            }
-            if crate::filescan::looks_like_yara(indicators_text) {
-                return Err(
-                    "Managed Mode: Administrator privilege required to import custom YARA rules."
-                        .into(),
-                );
-            }
-            Ok(())
-        }
+        ClientRequest::ImportThreatFeed { .. } => Err(
+            "Managed Mode: Administrator privilege required to import threat intelligence indicators."
+                .into(),
+        ),
 
         ClientRequest::SetAppRule {
             app_path,
@@ -545,7 +538,15 @@ pub fn authorize_client_request(
         | ClientRequest::SetLockdown { .. }
         | ClientRequest::SetProtectionSettings { .. }
         | ClientRequest::SetManagedMode { .. }
+        | ClientRequest::SetLearningMode { .. }
+        | ClientRequest::SetNetworkProfile { .. }
+        | ClientRequest::AddExclusion { .. }
+        | ClientRequest::RemoveExclusion { .. }
+        | ClientRequest::ImportRules { .. }
         | ClientRequest::ClearSecurityFindings
+        | ClientRequest::UnblockAutoIp { .. }
+        | ClientRequest::UnquarantineApp { .. }
+        | ClientRequest::ClearBlockedTraffic
         | ClientRequest::PurgeAllWfpFilters
         | ClientRequest::TerminateProcess { .. }
         | ClientRequest::ShutdownDaemon => Err(
@@ -682,6 +683,14 @@ unsafe fn apply_security_recursive(
 /// Write machine-wide `HKLM\...\Uninstall\Tete` so Windows Settings -> Apps requires
 /// Administrator UAC elevation to uninstall.
 pub fn register_hklm_uninstall_entry(service_exe: &Path, ui_exe: &Path) -> Result<(), String> {
+    register_hklm_uninstall_entry_with_name(service_exe, ui_exe, "Tete Security (Managed)")
+}
+
+pub fn register_hklm_uninstall_entry_with_name(
+    service_exe: &Path,
+    ui_exe: &Path,
+    display_name: &str,
+) -> Result<(), String> {
     let subkey_w = to_wide(UNINSTALL_REG_SUBKEY);
     let mut hkey = HKEY::default();
     unsafe {
@@ -708,7 +717,7 @@ pub fn register_hklm_uninstall_entry(service_exe: &Path, ui_exe: &Path) -> Resul
         let ui_icon = ui_exe.to_string_lossy().to_string();
 
         let sz_values = [
-            ("DisplayName", "Tete Security (Managed)"),
+            ("DisplayName", display_name),
             ("Publisher", "Tete Security"),
             ("DisplayVersion", env!("CARGO_PKG_VERSION")),
             ("InstallLocation", install_loc.as_str()),
@@ -772,48 +781,181 @@ pub fn trigger_self_uac_elevation(arg: &str) -> Result<(), String> {
     }
 }
 
+/// Install or upgrade Tete Security as a 24/7 personal Windows service WITHOUT locking the owner
+/// out into Managed User Block-Only Mode (`managed_mode` is preserved on upgrades, default `false`).
+pub fn install_personal_pc(prompt_uac_if_needed: bool) -> Result<(), String> {
+    install_service_pc(prompt_uac_if_needed, false)
+}
+
 /// Full Admin Managed Deployment:
-/// 1. Copies binaries into `C:\Program Files\Tete\` (Users = Read/Exec only).
-/// 2. Hardens `C:\ProgramData\Tete\` (`SYSTEM` + `Administrators` only).
-/// 3. Enables `managed_mode = true` & locks existing rules as Admin in SQLite.
-/// 4. Installs & hardens `TeteService` in Windows SCM (`--service`) + starts it.
-/// 5. Registers UAC-gated `HKLM\...\Uninstall\Tete`.
+/// 1. Verifies reparse-free `C:\Program Files\Tete\` & `C:\ProgramData\Tete\`.
+/// 2. Stops existing service in-place and atomically swaps binaries via `.new` staging.
+/// 3. Migrates Portable / `%LOCALAPPDATA%` DB & feeds on first install.
+/// 4. Enables `managed_mode = true` & locks existing rules as Admin in SQLite.
+/// 5. Updates/installs & hardens `TeteService` in Windows SCM (`--service`) + starts it.
+/// 6. Registers UAC-gated `HKLM\...\Uninstall\Tete` + Start Menu shortcut.
 pub fn install_managed_pc(prompt_uac_if_needed: bool) -> Result<(), String> {
+    install_service_pc(prompt_uac_if_needed, true)
+}
+
+fn start_menu_shortcut_path() -> PathBuf {
+    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+    PathBuf::from(base)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Tete Security.lnk")
+}
+
+fn create_start_menu_shortcut(target_exe: &Path) {
+    let lnk = start_menu_shortcut_path();
+    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.Description = 'Tete Security'; $s.Save()",
+        esc(&lnk),
+        esc(target_exe),
+        esc(target_exe.parent().unwrap_or_else(|| Path::new(MANAGED_INSTALL_DIR))),
+    );
+    let _ = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+fn copy_dir_recursive_best_effort(src: &Path, dst: &Path) {
+    if !src.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dst);
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive_best_effort(&path, &target);
+        } else if path.is_file() && !target.exists() {
+            let _ = std::fs::copy(&path, &target);
+        }
+    }
+}
+
+fn migrate_portable_data_if_needed(source_exe_dir: &Path, target_db_path: &Path) {
+    if target_db_path.exists() {
+        return;
+    }
+    let Some(target_data_dir) = target_db_path.parent() else {
+        return;
+    };
+    let mut candidate_dirs = vec![source_exe_dir.join("data")];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.is_empty() {
+            candidate_dirs.push(PathBuf::from(local).join("Tete"));
+        }
+    }
+    for src_dir in candidate_dirs {
+        let src_db = src_dir.join("firewall.db");
+        if !src_db.is_file() {
+            continue;
+        }
+        let _ = std::fs::create_dir_all(target_data_dir);
+        for suffix in ["", "-wal", "-shm"] {
+            let src_file = src_dir.join(format!("firewall.db{suffix}"));
+            let dst_file = target_data_dir.join(format!("firewall.db{suffix}"));
+            if src_file.is_file() && !dst_file.exists() {
+                let _ = std::fs::copy(&src_file, &dst_file);
+            }
+        }
+        let src_feeds = src_dir.join("threat_feeds");
+        let dst_feeds = target_data_dir.join("threat_feeds");
+        copy_dir_recursive_best_effort(&src_feeds, &dst_feeds);
+        break;
+    }
+}
+
+fn atomic_replace_binary(src: &Path, dst: &Path) -> Result<(), String> {
+    if paths_same_ignore_case(src, dst) {
+        return Ok(());
+    }
+    let staged = dst.with_extension("exe.new");
+    let _ = std::fs::remove_file(&staged);
+    std::fs::copy(src, &staged)
+        .map_err(|e| format!("Failed to stage binary to {}: {e}", staged.display()))?;
+    let staged_w = to_wide(&staged.to_string_lossy());
+    let dst_w = to_wide(&dst.to_string_lossy());
+    let ok = unsafe {
+        MoveFileExW(
+            PCWSTR(staged_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    if let Err(e) = ok {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("Failed to replace {}: {e}", dst.display()));
+    }
+    Ok(())
+}
+
+fn install_service_pc(prompt_uac_if_needed: bool, enable_managed_lock: bool) -> Result<(), String> {
     if !is_current_process_elevated_admin() {
         if prompt_uac_if_needed {
-            return trigger_self_uac_elevation("--install-managed");
+            let flag = if enable_managed_lock {
+                "--install-managed"
+            } else {
+                "--install-personal"
+            };
+            return trigger_self_uac_elevation(flag);
         }
-        return Err("Administrator privileges required for --install-managed.".into());
+        return Err("Administrator privileges required to install Tete Security.".into());
     }
-
-    // Stop any existing service so binaries in Program Files can be updated cleanly.
-    stop_and_delete_service_only();
-    terminate_running_ui_processes();
-    std::thread::sleep(std::time::Duration::from_millis(400));
 
     let install_dir = PathBuf::from(MANAGED_INSTALL_DIR);
+    let data_dir = PathBuf::from(MANAGED_DATA_DIR);
     std::fs::create_dir_all(&install_dir)
         .map_err(|e| format!("Failed to create {}: {e}", install_dir.display()))?;
+    verify_no_reparse_points(&install_dir)?;
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", data_dir.display()))?;
+    verify_no_reparse_points(&data_dir)?;
+
+    // Stop existing service in place (do NOT delete it) so binary updates cannot leave SCM broken.
+    let had_existing_service = stop_service_only();
+    terminate_running_ui_processes();
+    std::thread::sleep(std::time::Duration::from_millis(500));
 
     let current_svc = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let target_svc = install_dir.join(SERVICE_EXE_NAME);
-    if !paths_same_ignore_case(&current_svc, &target_svc) {
-        std::fs::copy(&current_svc, &target_svc).map_err(|e| {
-            format!(
-                "Failed to copy service binary to {}: {e}",
-                target_svc.display()
-            )
-        })?;
-    }
-
-    let source_ui = current_svc
+    let source_dir = current_svc
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(UI_EXE_NAME);
+        .to_path_buf();
+    let target_svc = install_dir.join(SERVICE_EXE_NAME);
+    if let Err(e) = atomic_replace_binary(&current_svc, &target_svc) {
+        if had_existing_service {
+            start_existing_service();
+        }
+        return Err(e);
+    }
+
+    let source_ui = source_dir.join(UI_EXE_NAME);
     let target_ui = install_dir.join(UI_EXE_NAME);
-    if source_ui.exists() && !paths_same_ignore_case(&source_ui, &target_ui) {
-        std::fs::copy(&source_ui, &target_ui)
-            .map_err(|e| format!("Failed to copy UI binary to {}: {e}", target_ui.display()))?;
+    if source_ui.exists() {
+        if let Err(e) = atomic_replace_binary(&source_ui, &target_ui) {
+            if had_existing_service {
+                start_existing_service();
+            }
+            return Err(e);
+        }
     }
 
     // YARA rule packs are no longer shipped beside the exe (DRL-licensed, downloaded into the
@@ -824,28 +966,38 @@ pub fn install_managed_pc(prompt_uac_if_needed: bool) -> Result<(), String> {
     }
 
     harden_directory_dacl(&install_dir, true)?;
-
-    let data_dir = PathBuf::from(MANAGED_DATA_DIR);
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", data_dir.display()))?;
     harden_directory_dacl(&data_dir, false)?;
 
     let db_path = FirewallDb::managed_db_path();
+    migrate_portable_data_if_needed(&source_dir, &db_path);
     let db = FirewallDb::open(&db_path).map_err(|e| {
         format!(
-            "Failed to initialize managed DB at {}: {e}",
+            "Failed to initialize service DB at {}: {e}",
             db_path.display()
         )
     })?;
     let mut settings = db.get_settings().unwrap_or_default();
-    settings.managed_mode = true;
-    settings.auto_block_threats = true;
+    settings.lockdown = false;
+    if enable_managed_lock {
+        settings.managed_mode = true;
+        settings.auto_block_threats = true;
+    }
     db.set_settings(settings)
-        .map_err(|e| format!("Failed to save managed settings: {e}"))?;
-    let _ = db.lock_all_existing_rules_as_admin();
+        .map_err(|e| format!("Failed to save service settings: {e}"))?;
+    if enable_managed_lock {
+        let _ = db.lock_all_existing_rules_as_admin();
+    }
+    let display_name = if settings.managed_mode {
+        "Tete Security (Managed)"
+    } else {
+        "Tete Security"
+    };
     drop(db);
 
-    register_hklm_uninstall_entry(&target_svc, &target_ui)?;
+    register_hklm_uninstall_entry_with_name(&target_svc, &target_ui, display_name)?;
+    if target_ui.exists() {
+        create_start_menu_shortcut(&target_ui);
+    }
     install_windows_service_with_path(&target_svc)?;
     Ok(())
 }
@@ -866,6 +1018,7 @@ pub fn uninstall_managed_pc(prompt_uac_if_needed: bool) -> Result<(), String> {
     crate::etw::EtwNetworkCollector::stop_orphaned_session();
     let _ = WfpEngine::purge_all_tagged_artifacts();
     remove_hklm_uninstall_entry();
+    let _ = std::fs::remove_file(start_menu_shortcut_path());
 
     let install_dir = PathBuf::from(MANAGED_INSTALL_DIR);
     for fname in [
@@ -885,7 +1038,16 @@ pub fn uninstall_managed_pc(prompt_uac_if_needed: bool) -> Result<(), String> {
             }
         }
     }
-    let _ = std::fs::remove_dir(&install_dir);
+    if install_dir.exists() && std::fs::remove_dir(&install_dir).is_err() {
+        let wide = to_wide(&install_dir.to_string_lossy());
+        unsafe {
+            let _ = MoveFileExW(
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -991,13 +1153,29 @@ pub fn ensure_user_session_ui_running(ui_exe_override: Option<&Path>) {
             find_process_in_session_by_path(&expected_ui_norm, session_id)
         {
             if let Ok(h) = OpenProcess(PROCESS_ALL_ACCESS, false, existing_pid) {
-                harden_process_handle_against_user_kill(h);
+                let mut buf = vec![0u16; 1024];
+                let mut len = buf.len() as u32;
+                let matches_expected = QueryFullProcessImageNameW(
+                    h,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+                    && len > 0
+                    && normalize_rule_path(&String::from_utf16_lossy(&buf[..len as usize]))
+                        .eq_ignore_ascii_case(&expected_ui_norm);
+                if matches_expected {
+                    harden_process_handle_against_user_kill(h);
+                }
                 let _ = CloseHandle(h);
+                if matches_expected {
+                    if let Ok(mut guard) = WATCHDOG_TRACKED.lock() {
+                        *guard = Some((session_id, existing_pid, ct));
+                    }
+                    return;
+                }
             }
-            if let Ok(mut guard) = WATCHDOG_TRACKED.lock() {
-                *guard = Some((session_id, existing_pid, ct));
-            }
-            return;
         }
 
         // Obtain the interactive user's token and user environment block, spawn suspended,
@@ -1279,6 +1457,10 @@ mod tests {
                 created_at: 100,
                 note: None,
                 locked_by_admin: true,
+                hit_count: 0,
+                remote_port: None,
+                protocol: None,
+                expires_at: None,
             },
             FirewallRule {
                 id: 2,
@@ -1291,6 +1473,10 @@ mod tests {
                 created_at: 100,
                 note: None,
                 locked_by_admin: true,
+                hit_count: 0,
+                remote_port: None,
+                protocol: None,
+                expires_at: None,
             },
         ];
 
@@ -1324,6 +1510,9 @@ mod tests {
                 action: RuleAction::Block,
                 direction: RuleDirection::Both,
                 note: None,
+                remote_port: None,
+                protocol: None,
+                expires_at: None,
             },
             &admin_rules
         )
@@ -1458,6 +1647,9 @@ mod tests {
                 action: RuleAction::Block,
                 direction: RuleDirection::Inbound,
                 note: None,
+                remote_port: None,
+                protocol: None,
+                expires_at: None,
             },
             &admin_rules
         )
@@ -1473,6 +1665,9 @@ mod tests {
                 action: RuleAction::Block,
                 direction: RuleDirection::Both,
                 note: None,
+                remote_port: None,
+                protocol: None,
+                expires_at: None,
             },
             &admin_rules
         )
@@ -1485,6 +1680,9 @@ mod tests {
                 action: RuleAction::Block,
                 direction: RuleDirection::Both,
                 note: None,
+                remote_port: None,
+                protocol: None,
+                expires_at: None,
             },
             &admin_rules
         )
@@ -1508,6 +1706,15 @@ mod tests {
             ClientRole::StandardUser,
             &ClientRequest::UpdateMalwareFeed {
                 auth_key: Some("AAAAAAAAAAAAAAAA".into()),
+            },
+            &admin_rules
+        )
+        .is_err());
+        assert!(authorize_client_request(
+            true,
+            ClientRole::StandardUser,
+            &ClientRequest::ImportThreatFeed {
+                indicators_text: "203.0.113.99".into(),
             },
             &admin_rules
         )

@@ -26,6 +26,7 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
 const WM_TRAY_BALLOON: u32 = WM_APP + 102;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 103;
 const WM_TRAY_REFRESH_TIP: u32 = WM_APP + 104;
+const WM_TRAY_REFRESH_STATUS: u32 = WM_APP + 105;
 const TRAY_UID: u32 = 0x4C49_504F;
 const MAX_BALLOON_QUEUE: usize = 16;
 
@@ -207,6 +208,14 @@ impl TrayHandle {
         }
     }
 
+    /// Refresh both the System Tray shield icon color and tooltip after protection state changes.
+    pub fn refresh_status(&self) {
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            let _ = PostMessageW(Some(hwnd), WM_TRAY_REFRESH_STATUS, WPARAM(0), LPARAM(0));
+        }
+    }
+
     /// Show a native Windows System Tray balloon/toast notification (100% offline, zero COM/AUMID setup).
     pub fn show_balloon(&self, title: &str, body: &str, warning: bool) {
         let q = BALLOON_QUEUE.get_or_init(|| std::sync::Mutex::new(VecDeque::new()));
@@ -313,8 +322,29 @@ unsafe extern "system" fn tray_wnd_proc(
                 uFlags: NIF_TIP,
                 ..Default::default()
             };
-            write_wide_buf(&mut nid.szTip, tr(current_tray_lang()).tray_tip);
+            write_wide_buf(&mut nid.szTip, &format_status_tooltip());
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            LRESULT(0)
+        }
+        WM_TRAY_REFRESH_STATUS => {
+            let wfp_on = TRAY_WFP_ACTIVE.load(Ordering::Relaxed);
+            let alert_on = TRAY_ALERT_MODE.load(Ordering::Relaxed);
+            let lockdown_on = TRAY_LOCKDOWN.load(Ordering::Relaxed);
+            let new_icon = create_shield_icon_for_state(wfp_on, alert_on, lockdown_on);
+            let old_raw = TRAY_ICON_RAW.swap(new_icon.0 as isize, Ordering::Relaxed);
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_ICON | NIF_TIP,
+                hIcon: new_icon,
+                ..Default::default()
+            };
+            write_wide_buf(&mut nid.szTip, &format_status_tooltip());
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            if old_raw != 0 {
+                let _ = DestroyIcon(HICON(old_raw as *mut _));
+            }
             LRESULT(0)
         }
         WM_TRAY_SHUTDOWN => {
@@ -441,8 +471,45 @@ fn write_wide_buf(dst: &mut [u16], text: &str) {
     }
 }
 
-/// Procedurally rasterize a crisp 32x32 cyber-shield `HICON` in pure Rust (zero external `.ico` file).
+fn format_status_tooltip() -> String {
+    let lang = current_tray_lang();
+    let wfp_on = TRAY_WFP_ACTIVE.load(Ordering::Relaxed);
+    let alert_on = TRAY_ALERT_MODE.load(Ordering::Relaxed);
+    let lockdown_on = TRAY_LOCKDOWN.load(Ordering::Relaxed);
+    let base = tr(lang).tray_tip;
+    if lockdown_on {
+        format!("{base} — LOCKDOWN")
+    } else if !wfp_on {
+        format!("{base} — Monitor Mode")
+    } else if alert_on {
+        format!("{base} — Alert Mode")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Procedurally rasterize a crisp 32x32 cyber-shield `HICON` colored by live protection state.
 unsafe fn create_shield_icon() -> HICON {
+    create_shield_icon_for_state(
+        TRAY_WFP_ACTIVE.load(Ordering::Relaxed),
+        TRAY_ALERT_MODE.load(Ordering::Relaxed),
+        TRAY_LOCKDOWN.load(Ordering::Relaxed),
+    )
+}
+
+unsafe fn create_shield_icon_for_state(
+    wfp_active: bool,
+    alert_mode: bool,
+    lockdown: bool,
+) -> HICON {
+    // BGRA colors: Red for Lockdown, Amber for Unprivileged/Alert, Cyan+Emerald for Protected.
+    let (border_bgra, core_bgra): ([u8; 4], [u8; 4]) = if lockdown {
+        ([113, 113, 248, 255], [113, 113, 248, 255]) // Coral Red (#F87171)
+    } else if !wfp_active || alert_mode {
+        ([11, 158, 245, 255], [11, 158, 245, 255]) // Amber (#F59E0B)
+    } else {
+        ([238, 211, 34, 255], [153, 211, 52, 255]) // Cyan (#22D3EE) + Emerald (#34D399)
+    };
     let w = 32usize;
     let h = 32usize;
     let mut bgra = vec![0u8; w * h * 4];
@@ -462,19 +529,12 @@ unsafe fn create_shield_icon() -> HICON {
             if dx <= max_half_w && (0.12..=0.96).contains(&fy) {
                 let border = (max_half_w - dx) < 2.0 || fy < 0.19;
                 if border {
-                    // Neon Cyan border (#22D3EE)
-                    bgra[idx] = 238;
-                    bgra[idx + 1] = 211;
-                    bgra[idx + 2] = 34;
-                    bgra[idx + 3] = 255;
+                    bgra[idx..idx + 4].copy_from_slice(&border_bgra);
                 } else {
-                    // Deep Obsidian fill (#0B1324) with emerald center bar
+                    // Deep Obsidian fill (#0B1324) with status-colored center bar
                     let inner_core = dx < 3.5 && fy > 0.34 && fy < 0.72;
                     if inner_core {
-                        bgra[idx] = 153;
-                        bgra[idx + 1] = 211;
-                        bgra[idx + 2] = 52;
-                        bgra[idx + 3] = 255;
+                        bgra[idx..idx + 4].copy_from_slice(&core_bgra);
                     } else {
                         bgra[idx] = 36;
                         bgra[idx + 1] = 19;

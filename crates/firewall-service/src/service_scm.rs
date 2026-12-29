@@ -17,14 +17,15 @@ use windows::Win32::Security::{
     PSECURITY_DESCRIPTOR,
 };
 use windows::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
-    SetServiceObjectSecurity, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
-    SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
-    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
-    SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    RegisterServiceCtrlHandlerExW, SetServiceObjectSecurity, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART,
+    SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_NO_CHANGE, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
     SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
     SERVICE_WIN32_OWN_PROCESS,
 };
@@ -105,7 +106,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 
     let mut final_exit_code: u32 = 0;
     if let Ok(rt) = rt {
-        report_status(SERVICE_RUNNING.0, 0);
         let managed_db = FirewallDb::managed_db_path();
         let in_system_dir = std::env::current_exe()
             .ok()
@@ -127,6 +127,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
             db_path,
             enable_ui_watchdog: true,
             storage_mode,
+            on_ready: Some(Box::new(|| report_status(SERVICE_RUNNING.0, 0))),
         };
         if let Err(e) = rt.block_on(run_engine(cfg, rx, tx)) {
             tracing::error!(error = %e, "TeteService engine exited with fatal error");
@@ -304,23 +305,58 @@ pub fn install_windows_service_with_path(exe_path: &Path) -> Result<(), String> 
         let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
             .map_err(|e| format!("OpenSCManagerW failed (run as Administrator): {e}"))?;
 
-        let svc = CreateServiceW(
-            scm,
-            PCWSTR(name_w.as_ptr()),
-            PCWSTR(display_w.as_ptr()),
-            SERVICE_ALL_ACCESS,
-            SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_AUTO_START,
-            SERVICE_ERROR_NORMAL,
-            PCWSTR(bin_w.as_ptr()),
-            PCWSTR::null(),
-            None,
-            PCWSTR(deps_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-        );
+        let svc_res = match OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
+            Ok(existing) => {
+                // In-place update avoids DeleteService / ERROR_SERVICE_MARKED_FOR_DELETE races on upgrades.
+                let cfg_res = ChangeServiceConfigW(
+                    existing,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(bin_w.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR(deps_w.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR(display_w.as_ptr()),
+                );
+                if let Err(e) = cfg_res {
+                    let _ = ChangeServiceConfigW(
+                        existing,
+                        windows::Win32::System::Services::ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        PCWSTR(bin_w.as_ptr()),
+                        PCWSTR::null(),
+                        None,
+                        PCWSTR(deps_w.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        PCWSTR(display_w.as_ptr()),
+                    );
+                    tracing::warn!(error = %e, "ChangeServiceConfigW initial call fell back to SERVICE_NO_CHANGE");
+                }
+                Ok(existing)
+            }
+            Err(_) => CreateServiceW(
+                scm,
+                PCWSTR(name_w.as_ptr()),
+                PCWSTR(display_w.as_ptr()),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(bin_w.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR(deps_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            ),
+        };
 
-        match svc {
+        match svc_res {
             Ok(service) => {
                 // Configure SCM automatic recovery: restart within 1000ms on unexpected termination.
                 let mut actions = [
@@ -397,9 +433,51 @@ pub fn install_windows_service_with_path(exe_path: &Path) -> Result<(), String> 
     }
 }
 
-/// Stop and remove `TeteService` from Windows SCM without purging WFP (used during upgrades).
-/// Polls `QueryServiceStatus` until `SERVICE_STOPPED` (up to ~7.5s) so binary replacement and
-/// service re-creation never race against `ERROR_SHARING_VIOLATION` / `ERROR_SERVICE_MARKED_FOR_DELETE`.
+/// Stop `TeteService` in place without deleting it from SCM (safe for upgrades).
+/// Returns `true` if the service exists in SCM.
+pub fn stop_service_only() -> bool {
+    let name_w = to_wide(SERVICE_NAME);
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) else {
+            return false;
+        };
+        let Ok(service) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) else {
+            let _ = CloseServiceHandle(scm);
+            return false;
+        };
+        let mut status = SERVICE_STATUS::default();
+        let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+        for _ in 0..30 {
+            if QueryServiceStatus(service, &mut status).is_ok()
+                && status.dwCurrentState == SERVICE_STOPPED
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let _ = CloseServiceHandle(service);
+        let _ = CloseServiceHandle(scm);
+        true
+    }
+}
+
+/// Start `TeteService` if already registered (rollback helper when an upgrade copy fails).
+pub fn start_existing_service() {
+    let name_w = to_wide(SERVICE_NAME);
+    unsafe {
+        if let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) {
+            if let Ok(service) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
+                let _ = StartServiceW(service, None);
+                let _ = CloseServiceHandle(service);
+            }
+            let _ = CloseServiceHandle(scm);
+        }
+    }
+}
+
+/// Stop and remove `TeteService` from Windows SCM without purging WFP (used during uninstall).
+/// Polls `QueryServiceStatus` until `SERVICE_STOPPED` (up to ~7.5s) so binary removal never
+/// races against `ERROR_SHARING_VIOLATION` / `ERROR_SERVICE_MARKED_FOR_DELETE`.
 pub fn stop_and_delete_service_only() {
     let name_w = to_wide(SERVICE_NAME);
     unsafe {

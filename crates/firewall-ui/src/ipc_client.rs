@@ -126,8 +126,18 @@ pub fn launch_admin_ui_console(lang: Lang) -> Result<(), String> {
     }
 }
 
+/// Trigger elevated 24/7 personal service deployment (`tete-service.exe --install-personal`)
+/// without locking the owner into Managed User Block-Only Mode.
+pub fn launch_personal_installer() -> Result<(), String> {
+    launch_service_installer_flag("--install-personal")
+}
+
 /// Trigger elevated Admin Managed PC deployment (`tete-service.exe --install-managed`).
 pub fn launch_managed_installer() -> Result<(), String> {
+    launch_service_installer_flag("--install-managed")
+}
+
+fn launch_service_installer_flag(flag: &str) -> Result<(), String> {
     let ui_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let svc_exe = ui_exe
         .parent()
@@ -140,7 +150,7 @@ pub fn launch_managed_installer() -> Result<(), String> {
         ));
     }
     let path_w = to_wide(&svc_exe.to_string_lossy());
-    let args_w = to_wide("--install-managed");
+    let args_w = to_wide(flag);
     let rc = unsafe {
         ShellExecuteW(
             None,
@@ -338,6 +348,9 @@ pub fn spawn_backend_bridge(
                                         zero_leak_whitelist: settings.zero_leak_whitelist,
                                         block_doh_bypass: settings.block_doh_bypass,
                                         auto_block_threats: settings.auto_block_threats,
+                                        auto_block_heuristics: settings.auto_block_heuristics,
+                                        network_profile: settings.network_profile,
+                                        learning_mode_until: settings.learning_mode_until,
                                         managed_mode: settings.managed_mode,
                                         client_role: if is_current_process_elevated_admin() {
                                             ClientRole::Admin
@@ -348,6 +361,10 @@ pub fn spawn_backend_bridge(
                                         storage_dir: fb.storage_dir.clone(),
                                         threat_intel_count: fb.total_indicators(),
                                         findings: fb.local_findings.iter().cloned().collect(),
+                                        exclusions: db.list_exclusions().unwrap_or_default(),
+                                        recent_drops: Vec::new(),
+                                        quarantined_apps: Vec::new(),
+                                        auto_blocked_ips: Vec::new(),
                                         rules,
                                         pending_alerts: Vec::new(),
                                         history_today: hist,
@@ -802,6 +819,23 @@ async fn handle_local_fallback_request(
             on_event(ServerEvent::OperationResult { ok, message });
             return;
         }
+        ClientRequest::CheckForUpdates => {
+            let cur = env!("CARGO_PKG_VERSION");
+            let res = tokio::task::spawn_blocking(move || {
+                firewall_service::feeds::check_latest_release(cur)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Update check worker failed: {e}")));
+            let (ok, message) = match res {
+                Ok(Some((tag, url))) => {
+                    (true, format!("Update available: {tag} — download at {url}"))
+                }
+                Ok(None) => (true, format!("Tete Security v{cur} is up to date")),
+                Err(m) => (false, m),
+            };
+            on_event(ServerEvent::OperationResult { ok, message });
+            return;
+        }
         ClientRequest::TerminateProcess { pid, create_time } => {
             let res = tokio::task::spawn_blocking(move || terminate_process(pid, create_time))
                 .await
@@ -825,6 +859,7 @@ async fn handle_local_fallback_request(
         ClientRequest::SetAlertMode { .. }
         | ClientRequest::SetLockdown { .. }
         | ClientRequest::SetProtectionSettings { .. }
+        | ClientRequest::SetLearningMode { .. }
         | ClientRequest::SetManagedMode { .. } => {
             if let Some(ref db) = fb.db {
                 let mut st = db.get_settings().unwrap_or_default();
@@ -837,6 +872,11 @@ async fn handle_local_fallback_request(
                         st.quarantine_unknown = quarantine_unknown;
                     }
                     ClientRequest::SetLockdown { enabled } => st.lockdown = enabled,
+                    ClientRequest::SetLearningMode { hours } => {
+                        st.learning_mode_until = hours
+                            .filter(|&h| h > 0)
+                            .map(|h| now_unix().saturating_add((h.min(168) as i64) * 3600));
+                    }
                     ClientRequest::SetProtectionSettings {
                         alert_mode,
                         quarantine_unknown,
@@ -844,6 +884,7 @@ async fn handle_local_fallback_request(
                         zero_leak_whitelist,
                         block_doh_bypass,
                         auto_block_threats,
+                        auto_block_heuristics,
                     } => {
                         st.alert_mode = alert_mode;
                         st.quarantine_unknown = quarantine_unknown;
@@ -851,6 +892,7 @@ async fn handle_local_fallback_request(
                         st.zero_leak_whitelist = zero_leak_whitelist;
                         st.block_doh_bypass = block_doh_bypass;
                         st.auto_block_threats = auto_block_threats;
+                        st.auto_block_heuristics = auto_block_heuristics;
                     }
                     _ => {}
                 }
@@ -862,6 +904,9 @@ async fn handle_local_fallback_request(
                     zero_leak_whitelist: st.zero_leak_whitelist,
                     block_doh_bypass: st.block_doh_bypass,
                     auto_block_threats: st.auto_block_threats,
+                    auto_block_heuristics: st.auto_block_heuristics,
+                    network_profile: st.network_profile,
+                    learning_mode_until: st.learning_mode_until,
                     managed_mode: st.managed_mode,
                 });
             }
@@ -908,8 +953,20 @@ async fn handle_local_fallback_request(
             action,
             direction,
             note,
+            remote_port,
+            protocol,
+            expires_at,
         } => {
-            let _ = db.add_rule(&target, action, direction, note);
+            let _ = db.add_rule_with_details(
+                &target,
+                action,
+                direction,
+                note,
+                false,
+                remote_port,
+                protocol,
+                expires_at,
+            );
             let rules = db.list_rules().unwrap_or_default();
             on_event(ServerEvent::RulesUpdated { rules });
             on_event(ServerEvent::OperationResult {
@@ -938,6 +995,43 @@ async fn handle_local_fallback_request(
                 apps,
                 buckets,
             });
+        }
+        ClientRequest::SetNetworkProfile { profile } => {
+            let mut st = db.get_settings().unwrap_or_default();
+            st.network_profile = profile;
+            let _ = db.set_settings(st);
+            on_event(ServerEvent::SettingsUpdated {
+                alert_mode: st.alert_mode,
+                quarantine_unknown: st.quarantine_unknown,
+                lockdown: st.lockdown,
+                zero_leak_whitelist: st.zero_leak_whitelist,
+                block_doh_bypass: st.block_doh_bypass,
+                auto_block_threats: st.auto_block_threats,
+                auto_block_heuristics: st.auto_block_heuristics,
+                network_profile: st.network_profile,
+                learning_mode_until: st.learning_mode_until,
+                managed_mode: st.managed_mode,
+            });
+        }
+        ClientRequest::AddExclusion {
+            kind,
+            pattern,
+            note,
+        } => {
+            let _ = db.add_exclusion(kind, &pattern, note);
+            let exclusions = db.list_exclusions().unwrap_or_default();
+            on_event(ServerEvent::ExclusionsUpdated { exclusions });
+        }
+        ClientRequest::RemoveExclusion { id } => {
+            let _ = db.remove_exclusion(id);
+            let exclusions = db.list_exclusions().unwrap_or_default();
+            on_event(ServerEvent::ExclusionsUpdated { exclusions });
+        }
+        ClientRequest::ExportRules => {
+            let rules = db.list_rules().unwrap_or_default();
+            if let Ok(json) = serde_json::to_string_pretty(&rules) {
+                on_event(ServerEvent::RulesExported { json });
+            }
         }
         ClientRequest::PurgeAllWfpFilters => {
             let _ = db.clear_all_rules();

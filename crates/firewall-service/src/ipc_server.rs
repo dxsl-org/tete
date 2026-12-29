@@ -29,13 +29,12 @@ use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 /// Maximum concurrent local desktop IPC clients served simultaneously.
 const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
 
-/// SDDL granting:
-/// - Generic All (GA) to LocalSystem (SY) and Built-in Administrators (BA)
-/// - Generic Read + Write (GRGW) to Interactive local desktop users (IU)
-///
-/// Combined with `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE`,
-/// remote SMB access and unprivileged pipe squatting are blocked by the kernel.
-const PIPE_SDDL: PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+/// SDDL with Mandatory Integrity Label (`Medium` floor) blocking Low-Integrity/sandboxed clients.
+const PIPE_SDDL_WITH_ML: PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)");
+
+/// Fallback DACL-only SDDL if the current token lacks privilege to stamp a SACL/ML label
+/// (e.g., unprivileged unit-test processes).
+const PIPE_SDDL_DACL_ONLY: PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -99,20 +98,18 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 /// Create a hardened async Windows Named Pipe server instance with explicit DACL.
 /// The first instance uses `FILE_FLAG_FIRST_PIPE_INSTANCE` so Windows guarantees we own
 /// the pipe's security descriptor and cannot attach to a squatted pipe.
-fn create_hardened_pipe_instance(
+fn create_hardened_pipe_instance_with_sddl(
     pipe_name: &str,
     first_instance: bool,
+    sddl: PCWSTR,
 ) -> std::io::Result<NamedPipeServer> {
     let wide_name = to_wide(pipe_name);
     unsafe {
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PIPE_SDDL,
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &mut sd, None)
+            .map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+            })?;
 
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -145,6 +142,19 @@ fn create_hardened_pipe_instance(
         }
 
         NamedPipeServer::from_raw_handle(handle.0)
+    }
+}
+
+fn create_hardened_pipe_instance(
+    pipe_name: &str,
+    first_instance: bool,
+) -> std::io::Result<NamedPipeServer> {
+    match create_hardened_pipe_instance_with_sddl(pipe_name, first_instance, PIPE_SDDL_WITH_ML) {
+        Ok(p) => Ok(p),
+        Err(e) if matches!(e.raw_os_error(), Some(5) | Some(1314)) => {
+            create_hardened_pipe_instance_with_sddl(pipe_name, first_instance, PIPE_SDDL_DACL_ONLY)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -228,7 +238,10 @@ pub async fn run_pipe_server(
 ) -> std::io::Result<()> {
     let pipe_name = Arc::new(pipe_name);
     let client_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
-    let mut server = create_hardened_pipe_instance(&pipe_name, true)?;
+    let mut server = match recreate_pipe_with_backoff(&pipe_name, true, &mut shutdown_rx).await {
+        Some(p) => p,
+        None => return Ok(()),
+    };
     tracing::info!(pipe = %pipe_name, "Hardened Named Pipe IPC server listening");
 
     loop {
@@ -258,9 +271,11 @@ pub async fn run_pipe_server(
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "Named pipe connect error");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        server = match recreate_pipe_with_backoff(&pipe_name, false, &mut shutdown_rx).await {
-                            Some(next) => next,
+                        // Allocate replacement BEFORE dropping failed `server` to prevent squatting window.
+                        let next = recreate_pipe_with_backoff(&pipe_name, false, &mut shutdown_rx).await;
+                        drop(server);
+                        server = match next {
+                            Some(p) => p,
                             None => break,
                         };
                     }
@@ -292,8 +307,14 @@ async fn handle_client(
     let mut client_role: Option<ClientRole> = None;
     let mut subscribed = false;
 
+    let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(handshake_deadline), if client_role.is_none() => {
+                tracing::debug!("Disconnecting idle unauthenticated IPC client (handshake timeout)");
+                break;
+            }
             read_res = read_bounded_line(&mut reader, &mut line, MAX_IPC_FRAME_BYTES) => {
                 match read_res {
                     Ok(0) => break, // EOF / client disconnected
@@ -324,7 +345,15 @@ async fn handle_client(
                                     message: format!("Invalid IPC frame: {e}"),
                                 };
                                 if let Ok(bytes) = encode_frame(&err_ev) {
-                                    let _ = write_half.write_all(&bytes).await;
+                                    if tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        write_half.write_all(&bytes),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -337,8 +366,9 @@ async fn handle_client(
             }
             Some(ev) = direct_rx.recv() => {
                 if let Ok(bytes) = encode_frame(&ev) {
-                    if write_half.write_all(&bytes).await.is_err() {
-                        break;
+                    match tokio::time::timeout(Duration::from_secs(5), write_half.write_all(&bytes)).await {
+                        Ok(Ok(())) => {}
+                        _ => break,
                     }
                 }
             }
@@ -346,8 +376,9 @@ async fn handle_client(
                 match bcast {
                     Ok(ev) => {
                         if let Ok(bytes) = encode_frame(&ev) {
-                            if write_half.write_all(&bytes).await.is_err() {
-                                break;
+                            match tokio::time::timeout(Duration::from_secs(5), write_half.write_all(&bytes)).await {
+                                Ok(Ok(())) => {}
+                                _ => break,
                             }
                         }
                     }

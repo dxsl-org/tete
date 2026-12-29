@@ -24,12 +24,29 @@ use windows::Win32::Security::WinTrust::{
     WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
     WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
     WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG,
-    WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOKE_NONE,
+    WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 /// `TRUST_E_NOSIGNATURE` (0x800B0100)
 const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
+const CERT_E_REVOKED: i32 = 0x800B_010Cu32 as i32;
+const CRYPT_E_REVOKED: i32 = 0x8009_2010u32 as i32;
+const CRYPT_E_NO_REVOCATION_CHECK: i32 = 0x8009_2012u32 as i32;
+const CRYPT_E_REVOCATION_OFFLINE: i32 = 0x8009_2013u32 as i32;
+const CERT_E_REVOCATION_FAILURE: i32 = 0x800B_010Eu32 as i32;
+
+fn is_revoked_status(status: i32) -> bool {
+    status == CERT_E_REVOKED || status == CRYPT_E_REVOKED
+}
+
+fn is_revocation_cache_miss(status: i32) -> bool {
+    matches!(
+        status,
+        CRYPT_E_NO_REVOCATION_CHECK | CRYPT_E_REVOCATION_OFFLINE | CERT_E_REVOCATION_FAILURE
+    )
+}
 
 /// Core Windows binaries whose names malware most often imitates.
 pub const SYSTEM_PROCESS_NAMES: &[&str] = &[
@@ -135,45 +152,66 @@ fn verify_embedded_authenticode(path: &Path, wide_path: &[u16]) -> SignatureStat
             pgKnownSubject: std::ptr::null_mut(),
         };
 
-        let mut wvt_data = WINTRUST_DATA {
-            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-            dwUIChoice: WTD_UI_NONE,
-            fdwRevocationChecks: WTD_REVOKE_NONE,
-            dwUnionChoice: WTD_CHOICE_FILE,
-            Anonymous: WINTRUST_DATA_0 {
-                pFile: &mut file_info,
-            },
-            dwStateAction: WTD_STATEACTION_VERIFY,
-            dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
-            ..Default::default()
-        };
+        // First pass: check local cached CRL / Disallowed CTL store (still 100% offline!).
+        // Fall back to `WTD_REVOKE_NONE` only on revocation cache misses so uncached valid certs pass.
+        for (revoke_mode, prov_flags) in [
+            (
+                WTD_REVOKE_WHOLECHAIN,
+                WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+            ),
+            (WTD_REVOKE_NONE, WTD_CACHE_ONLY_URL_RETRIEVAL),
+        ] {
+            let mut wvt_data = WINTRUST_DATA {
+                cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+                dwUIChoice: WTD_UI_NONE,
+                fdwRevocationChecks: revoke_mode,
+                dwUnionChoice: WTD_CHOICE_FILE,
+                Anonymous: WINTRUST_DATA_0 {
+                    pFile: &mut file_info,
+                },
+                dwStateAction: WTD_STATEACTION_VERIFY,
+                dwProvFlags: prov_flags,
+                ..Default::default()
+            };
 
-        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        let hwnd = HWND((-1isize) as *mut c_void);
-        let status = WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
+            let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+            let hwnd = HWND((-1isize) as *mut c_void);
+            let status = WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
 
-        let result = if status == 0 {
-            let (publisher, is_microsoft, thumbprint) =
-                extract_signer_info_from_state(wvt_data.hWVTStateData)
-                    .unwrap_or_else(|| ("Verified Publisher".into(), false, None));
-            SignatureStatus::Signed {
-                publisher,
-                is_microsoft,
-                thumbprint,
+            let maybe_result = if status == 0 {
+                let (publisher, is_microsoft, thumbprint) =
+                    extract_signer_info_from_state(wvt_data.hWVTStateData)
+                        .unwrap_or_else(|| ("Verified Publisher".into(), false, None));
+                Some(SignatureStatus::Signed {
+                    publisher,
+                    is_microsoft,
+                    thumbprint,
+                })
+            } else if status == TRUST_E_NOSIGNATURE {
+                Some(SignatureStatus::Unsigned)
+            } else if is_revoked_status(status) {
+                Some(SignatureStatus::Invalid {
+                    code: status as u32,
+                })
+            } else if revoke_mode == WTD_REVOKE_WHOLECHAIN && is_revocation_cache_miss(status) {
+                None
+            } else {
+                Some(SignatureStatus::Invalid {
+                    code: status as u32,
+                })
+            };
+
+            // Always close WinTrust state to avoid native memory leaks (while `opened` is still alive).
+            wvt_data.dwStateAction = WTD_STATEACTION_CLOSE;
+            let _ = WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
+
+            if let Some(res) = maybe_result {
+                drop(opened);
+                return res;
             }
-        } else if status == TRUST_E_NOSIGNATURE {
-            SignatureStatus::Unsigned
-        } else {
-            SignatureStatus::Invalid {
-                code: status as u32,
-            }
-        };
-
-        // Always close WinTrust state to avoid native memory leaks (while `opened` is still alive).
-        wvt_data.dwStateAction = WTD_STATEACTION_CLOSE;
-        let _ = WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
+        }
         drop(opened);
-        result
+        SignatureStatus::Unsigned
     }
 }
 
@@ -263,42 +301,64 @@ fn verify_catalog_signature(path: &Path, wide_path: &[u16]) -> SignatureStatus {
                     hCatAdmin: cat_admin,
                 };
 
-                let mut wvt_data = WINTRUST_DATA {
-                    cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-                    dwUIChoice: WTD_UI_NONE,
-                    fdwRevocationChecks: WTD_REVOKE_NONE,
-                    dwUnionChoice: WTD_CHOICE_CATALOG,
-                    Anonymous: WINTRUST_DATA_0 {
-                        pCatalog: &mut wvt_cat,
-                    },
-                    dwStateAction: WTD_STATEACTION_VERIFY,
-                    dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
-                    ..Default::default()
-                };
+                let mut verified: Option<SignatureStatus> = None;
+                for (revoke_mode, prov_flags) in [
+                    (
+                        WTD_REVOKE_WHOLECHAIN,
+                        WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+                    ),
+                    (WTD_REVOKE_NONE, WTD_CACHE_ONLY_URL_RETRIEVAL),
+                ] {
+                    let mut wvt_data = WINTRUST_DATA {
+                        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+                        dwUIChoice: WTD_UI_NONE,
+                        fdwRevocationChecks: revoke_mode,
+                        dwUnionChoice: WTD_CHOICE_CATALOG,
+                        Anonymous: WINTRUST_DATA_0 {
+                            pCatalog: &mut wvt_cat,
+                        },
+                        dwStateAction: WTD_STATEACTION_VERIFY,
+                        dwProvFlags: prov_flags,
+                        ..Default::default()
+                    };
 
-                let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-                let hwnd = HWND((-1isize) as *mut c_void);
-                let status =
-                    WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
+                    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+                    let hwnd = HWND((-1isize) as *mut c_void);
+                    let status =
+                        WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
 
-                let verified = if status == 0 {
-                    let (publisher, is_microsoft, thumbprint) =
-                        extract_signer_info_from_state(wvt_data.hWVTStateData)
-                            .unwrap_or_else(|| ("Catalog Verified Publisher".into(), false, None));
-                    Some(SignatureStatus::Signed {
-                        publisher,
-                        is_microsoft,
-                        thumbprint,
-                    })
-                } else {
-                    if status != TRUST_E_NOSIGNATURE {
+                    let done = if status == 0 {
+                        let (publisher, is_microsoft, thumbprint) = extract_signer_info_from_state(
+                            wvt_data.hWVTStateData,
+                        )
+                        .unwrap_or_else(|| ("Catalog Verified Publisher".into(), false, None));
+                        verified = Some(SignatureStatus::Signed {
+                            publisher,
+                            is_microsoft,
+                            thumbprint,
+                        });
+                        true
+                    } else if is_revoked_status(status) {
                         last_invalid = Some(status as u32);
-                    }
-                    None
-                };
+                        true
+                    } else if revoke_mode == WTD_REVOKE_WHOLECHAIN
+                        && is_revocation_cache_miss(status)
+                    {
+                        false
+                    } else {
+                        if status != TRUST_E_NOSIGNATURE {
+                            last_invalid = Some(status as u32);
+                        }
+                        true
+                    };
 
-                wvt_data.dwStateAction = WTD_STATEACTION_CLOSE;
-                let _ = WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
+                    wvt_data.dwStateAction = WTD_STATEACTION_CLOSE;
+                    let _ =
+                        WinVerifyTrust(hwnd, &mut action, &mut wvt_data as *mut _ as *mut c_void);
+                    if done {
+                        break;
+                    }
+                }
 
                 if let Some(sig) = verified {
                     let _ = CryptCATAdminReleaseCatalogContext(cat_admin, cat_ctx, 0);
@@ -375,12 +435,6 @@ unsafe fn extract_signer_info_from_state(
         None
     };
 
-    let thumbprint = match (leaf_tp, root_tp) {
-        (Some(leaf), Some(root)) => Some(format!("{leaf}|root:{root}")),
-        (Some(leaf), None) => Some(leaf),
-        _ => None,
-    };
-
     let mut is_microsoft = false;
     if !(*signer).pChainContext.is_null() {
         let policy_para = CERT_CHAIN_POLICY_PARA {
@@ -423,6 +477,12 @@ unsafe fn extract_signer_info_from_state(
         "Verified Publisher".to_string()
     } else {
         name
+    };
+    let pub_norm = publisher.trim().to_lowercase();
+    let thumbprint = match (leaf_tp, root_tp) {
+        (Some(leaf), Some(root)) => Some(format!("{leaf}|pub:{pub_norm}|root:{root}")),
+        (Some(leaf), None) => Some(format!("{leaf}|pub:{pub_norm}")),
+        _ => None,
     };
     Some((publisher, is_microsoft, thumbprint))
 }

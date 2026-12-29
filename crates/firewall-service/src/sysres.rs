@@ -322,7 +322,7 @@ fn stem(name: &str) -> &str {
 
 /// Name differs from a core Windows binary by a single edit (e.g. `svch0st.exe`, `lsas.exe`).
 pub fn lookalike_system_name(name_lower: &str) -> Option<&'static str> {
-    if SYSTEM_PROCESS_NAMES.contains(&name_lower) {
+    if SYSTEM_PROCESS_NAMES.contains(&name_lower) || name_lower == "sass.exe" {
         return None;
     }
     let s = stem(name_lower);

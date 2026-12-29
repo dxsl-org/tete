@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Networking::WinHttp::{
@@ -24,7 +25,11 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+    BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptImportKeyPair,
+    BCryptOpenAlgorithmProvider, BCryptVerifySignature, CryptProtectData, CryptUnprotectData,
+    BCRYPT_ALG_HANDLE, BCRYPT_ECCKEY_BLOB, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM,
+    BCRYPT_ECDSA_PUBLIC_P256_MAGIC, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
+    BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
     CRYPT_INTEGER_BLOB,
 };
 
@@ -50,12 +55,22 @@ static LAST_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
 /// GitHub's asset CDN over HTTPS, which WinHTTP follows).
 const RULES_HOST: &str = "github.com";
 const RULES_PATH: &str = "/dxsl-org/tete-rules/releases/latest/download/tete-rules.pack";
+const RULES_SHA256_PATH: &str =
+    "/dxsl-org/tete-rules/releases/latest/download/tete-rules.pack.sha256";
+const RULES_SIG_PATH: &str = "/dxsl-org/tete-rules/releases/latest/download/tete-rules.pack.sig";
+/// Optional pinned ECDSA P-256 uncompressed public key (X||Y, 64 bytes) for rule-pack signatures.
+const PINNED_RULE_PACK_PUBKEY: Option<[u8; 64]> = None;
 /// Local guard against hammering GitHub with repeated clicks.
 pub const RULES_MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// A download compiling to fewer rules is not a real pack (error page, truncated file).
 const MIN_PACK_RULES: usize = 100;
 
 static LAST_RULES_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_UPDATE_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+
+const UPDATE_HOST: &str = "api.github.com";
+const UPDATE_PATH: &str = "/repos/dxsl-org/tete/releases/latest";
+pub const UPDATE_CHECK_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Claim a fetch slot: `Err` with the remaining wait when the last fetch was too recent.
 fn rate_limit(last: &Mutex<Option<Instant>>, interval: Duration, what: &str) -> Result<(), String> {
@@ -128,6 +143,7 @@ fn dpapi_with_entropy(
     data: &[u8],
     protect: bool,
     entropy: Option<&[u8]>,
+    machine_scope: bool,
 ) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(data.len()).map_err(|_| "key too large".to_string())?,
@@ -138,9 +154,13 @@ fn dpapi_with_entropy(
         pbData: e.as_ptr().cast_mut(),
     });
     let mut out = DpapiBlob(CRYPT_INTEGER_BLOB::default());
-    // Machine scope: the elevated service (LocalSystem) and the UI fallback (user) can both
-    // read the key; app-specific entropy prevents trivial zero-arg decryption.
-    let flags = CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE;
+    // Use machine scope ONLY in ProgramData (SYSTEM service); portable/user mode uses user scope
+    // so other local accounts cannot decrypt the user's abuse.ch Auth-Key.
+    let flags = if machine_scope {
+        CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE
+    } else {
+        CRYPTPROTECT_UI_FORBIDDEN
+    };
     let res = unsafe {
         if protect {
             CryptProtectData(
@@ -168,12 +188,20 @@ fn dpapi_with_entropy(
     Ok(out.bytes())
 }
 
-fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+fn use_machine_dpapi_scope(data_dir: &Path) -> bool {
+    let managed = crate::managed::normalize_rule_path(crate::managed::MANAGED_DATA_DIR);
+    let current = crate::managed::normalize_rule_path(&data_dir.to_string_lossy());
+    current.eq_ignore_ascii_case(&managed)
+}
+
+fn dpapi_for_dir(data_dir: &Path, data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+    let machine_scope = use_machine_dpapi_scope(data_dir);
     if protect {
-        dpapi_with_entropy(data, true, Some(DPAPI_ENTROPY_V2))
+        dpapi_with_entropy(data, true, Some(DPAPI_ENTROPY_V2), machine_scope)
     } else {
-        dpapi_with_entropy(data, false, Some(DPAPI_ENTROPY_V2))
-            .or_else(|_| dpapi_with_entropy(data, false, None))
+        dpapi_with_entropy(data, false, Some(DPAPI_ENTROPY_V2), false)
+            .or_else(|_| dpapi_with_entropy(data, false, Some(DPAPI_ENTROPY_V2), true))
+            .or_else(|_| dpapi_with_entropy(data, false, None, true))
     }
 }
 
@@ -186,7 +214,7 @@ pub fn save_auth_key(data_dir: &Path, key: &str) -> Result<(), String> {
     if !is_valid_auth_key(key) {
         return Err("Invalid abuse.ch Auth-Key format (expected 16-128 letters/digits)".into());
     }
-    let blob = dpapi(key.as_bytes(), true)?;
+    let blob = dpapi_for_dir(data_dir, key.as_bytes(), true)?;
     let path = key_path(data_dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create {parent:?}: {e}"))?;
@@ -197,10 +225,65 @@ pub fn save_auth_key(data_dir: &Path, key: &str) -> Result<(), String> {
 /// Decrypt the stored Auth-Key, if any.
 pub fn load_auth_key(data_dir: &Path) -> Option<String> {
     let blob = std::fs::read(key_path(data_dir)).ok()?;
-    let plain = dpapi(&blob, false).ok()?;
+    let plain = dpapi_for_dir(data_dir, &blob, false).ok()?;
     String::from_utf8(plain)
         .ok()
         .filter(|k| is_valid_auth_key(k))
+}
+
+/// Verify a raw IEEE P1363 ECDSA P-256 signature (`r || s`, 64 bytes) over SHA-256(`data`)
+/// using Windows CNG (`BCryptVerifySignature`) with zero external cryptography crates.
+pub fn verify_ecdsa_p256_sha256(
+    data: &[u8],
+    sig_raw_64: &[u8],
+    pubkey_uncompressed_xy_64: &[u8],
+) -> Result<bool, String> {
+    if sig_raw_64.len() != 64 || pubkey_uncompressed_xy_64.len() != 64 {
+        return Err("ECDSA P-256 signature and public key must be 64 bytes each".into());
+    }
+    let digest = Sha256::digest(data);
+    let mut blob = Vec::with_capacity(std::mem::size_of::<BCRYPT_ECCKEY_BLOB>() + 64);
+    let hdr = BCRYPT_ECCKEY_BLOB {
+        dwMagic: BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
+        cbKey: 32,
+    };
+    unsafe {
+        blob.extend_from_slice(std::slice::from_raw_parts(
+            (&hdr as *const BCRYPT_ECCKEY_BLOB).cast::<u8>(),
+            std::mem::size_of::<BCRYPT_ECCKEY_BLOB>(),
+        ));
+        blob.extend_from_slice(pubkey_uncompressed_xy_64);
+
+        let mut alg = BCRYPT_ALG_HANDLE::default();
+        let st = BCryptOpenAlgorithmProvider(
+            &mut alg,
+            BCRYPT_ECDSA_P256_ALGORITHM,
+            None,
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        );
+        if st.is_err() {
+            return Err(format!(
+                "BCryptOpenAlgorithmProvider failed: 0x{:08X}",
+                st.0
+            ));
+        }
+        let mut key = BCRYPT_KEY_HANDLE::default();
+        let st_imp = BCryptImportKeyPair(alg, None, BCRYPT_ECCPUBLIC_BLOB, &mut key, &blob, 0);
+        if st_imp.is_err() {
+            let _ = BCryptCloseAlgorithmProvider(alg, 0);
+            return Err(format!("BCryptImportKeyPair failed: 0x{:08X}", st_imp.0));
+        }
+        let st_ver = BCryptVerifySignature(key, None, &digest, sig_raw_64, BCRYPT_FLAGS(0));
+        let _ = BCryptDestroyKey(key);
+        let _ = BCryptCloseAlgorithmProvider(alg, 0);
+        Ok(st_ver.is_ok())
+    }
+}
+
+fn parse_sha256_sidecar(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let tok = text.split_whitespace().next()?;
+    (tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit())).then(|| tok.to_lowercase())
 }
 
 /// Closes a WinHTTP handle on drop.
@@ -443,6 +526,32 @@ pub fn update_rule_pack(scanner: &FileScanner, data_dir: &Path) -> Result<String
         other => return Err(format!("YARA rule pack download failed (HTTP {other})")),
     }
     let count = validate_rule_pack(&body)?;
+    // Best-effort checksum sidecar verification when published alongside the pack.
+    if let Ok((200, sum_body)) = https_get(RULES_HOST, RULES_SHA256_PATH) {
+        if let Some(expected_hex) = parse_sha256_sidecar(&sum_body) {
+            let actual_hex: String = Sha256::digest(&body)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if actual_hex != expected_hex {
+                return Err(format!(
+                    "YARA rule pack SHA-256 mismatch (expected {expected_hex}, got {actual_hex})"
+                ));
+            }
+        }
+    }
+    // Optional pinned ECDSA P-256 signature verification.
+    if let Some(ref pubkey) = PINNED_RULE_PACK_PUBKEY {
+        let (sig_status, sig_body) = https_get(RULES_HOST, RULES_SIG_PATH)?;
+        if sig_status != 200 {
+            return Err(format!(
+                "Missing required YARA rule pack signature (HTTP {sig_status})"
+            ));
+        }
+        if !verify_ecdsa_p256_sha256(&body, &sig_body, pubkey)? {
+            return Err("YARA rule pack ECDSA P-256 signature verification failed".into());
+        }
+    }
 
     let target = downloaded_rule_pack_path(data_dir);
     if let Some(parent) = target.parent() {
@@ -462,9 +571,125 @@ pub fn update_rule_pack(scanner: &FileScanner, data_dir: &Path) -> Result<String
     ))
 }
 
+fn parse_semver(ver: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = ver.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns `true` when `latest` is strictly newer than `current` (e.g. `"v0.2.0"` > `"0.1.2"`).
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(c), Some(l)) => l > c,
+        _ => false,
+    }
+}
+
+/// Opt-in, manual-only check against GitHub Releases for `dxsl-org/tete`.
+/// Returns `Ok(Some((tag, url)))` when a newer version is available, or `Ok(None)` if up to date.
+/// Never downloads or executes anything automatically.
+pub fn check_latest_release(current_version: &str) -> Result<Option<(String, String)>, String> {
+    rate_limit(
+        &LAST_UPDATE_CHECK,
+        UPDATE_CHECK_MIN_INTERVAL,
+        "Update check",
+    )?;
+    let (status, body) = https_get(UPDATE_HOST, UPDATE_PATH)?;
+    if status != 200 {
+        return Err(format!("GitHub update check failed (HTTP {status})"));
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| format!("Invalid GitHub response: {e}"))?;
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "GitHub release response missing tag_name".to_string())?;
+    let url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/dxsl-org/tete/releases/latest");
+    if is_newer_version(current_version, tag) {
+        Ok(Some((tag.to_string(), url.to_string())))
+    } else {
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ecdsa_p256_cng_roundtrip_and_tamper_rejection() {
+        use windows::Win32::Security::Cryptography::{
+            BCryptExportKey, BCryptFinalizeKeyPair, BCryptGenerateKeyPair, BCryptSignHash,
+        };
+        unsafe {
+            let mut alg = BCRYPT_ALG_HANDLE::default();
+            assert!(BCryptOpenAlgorithmProvider(
+                &mut alg,
+                BCRYPT_ECDSA_P256_ALGORITHM,
+                None,
+                BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+            )
+            .is_ok());
+            let mut key = BCRYPT_KEY_HANDLE::default();
+            assert!(BCryptGenerateKeyPair(alg, &mut key, 256, 0).is_ok());
+            assert!(BCryptFinalizeKeyPair(key, 0).is_ok());
+
+            let mut pub_len = 0u32;
+            assert!(
+                BCryptExportKey(key, None, BCRYPT_ECCPUBLIC_BLOB, None, &mut pub_len, 0).is_ok()
+            );
+            let mut pub_blob = vec![0u8; pub_len as usize];
+            assert!(BCryptExportKey(
+                key,
+                None,
+                BCRYPT_ECCPUBLIC_BLOB,
+                Some(&mut pub_blob),
+                &mut pub_len,
+                0
+            )
+            .is_ok());
+            let pub_xy = &pub_blob[std::mem::size_of::<BCRYPT_ECCKEY_BLOB>()..];
+
+            let payload = b"tete-rules.pack integrity test payload";
+            let digest = Sha256::digest(payload);
+            let mut sig_len = 0u32;
+            assert!(
+                BCryptSignHash(key, None, &digest, None, &mut sig_len, BCRYPT_FLAGS(0)).is_ok()
+            );
+            let mut sig = vec![0u8; sig_len as usize];
+            assert!(BCryptSignHash(
+                key,
+                None,
+                &digest,
+                Some(&mut sig),
+                &mut sig_len,
+                BCRYPT_FLAGS(0),
+            )
+            .is_ok());
+
+            let _ = BCryptDestroyKey(key);
+            let _ = BCryptCloseAlgorithmProvider(alg, 0);
+
+            assert_eq!(verify_ecdsa_p256_sha256(payload, &sig, pub_xy), Ok(true));
+            assert_eq!(
+                verify_ecdsa_p256_sha256(b"tampered payload", &sig, pub_xy),
+                Ok(false)
+            );
+            let mut bad_sig = sig;
+            bad_sig[0] ^= 0xFF;
+            assert_eq!(
+                verify_ecdsa_p256_sha256(payload, &bad_sig, pub_xy),
+                Ok(false)
+            );
+        }
+    }
 
     #[test]
     fn bogus_rule_packs_are_rejected() {
@@ -559,5 +784,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let err = update_malwarebazaar(&FileScanner::builtin(), &dir, None).unwrap_err();
         assert!(err.starts_with("No abuse.ch Auth-Key"));
+    }
+
+    #[test]
+    fn semver_update_comparison() {
+        assert!(is_newer_version("0.1.2", "v0.1.3"));
+        assert!(is_newer_version("0.1.2", "0.2.0"));
+        assert!(is_newer_version("0.1.2", "v1.0.0"));
+        assert!(!is_newer_version("0.1.2", "v0.1.2"));
+        assert!(!is_newer_version("0.2.0", "v0.1.9"));
+        assert!(!is_newer_version("0.1.2", "not-a-version"));
     }
 }

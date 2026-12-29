@@ -3,8 +3,10 @@ use std::path::PathBuf;
 use firewall_ipc::{StorageMode, DEFAULT_PIPE_NAME};
 use firewall_service::db::FirewallDb;
 use firewall_service::engine::{run_engine, ServiceConfig};
+use firewall_service::logging::init_file_and_stderr_logging;
 use firewall_service::managed::{
-    install_managed_pc, is_current_process_elevated_admin, uninstall_managed_pc,
+    install_managed_pc, install_personal_pc, is_current_process_elevated_admin,
+    uninstall_managed_pc,
 };
 use firewall_service::service_scm::{
     install_windows_service, run_windows_service, uninstall_windows_service,
@@ -14,12 +16,13 @@ use tokio::sync::watch;
 
 fn print_help() {
     println!(
-        "Tete Service (100% User-Mode WFP + ETW + IP Helper)\n\
+        "Tete Security Service (100% User-Mode WFP + ETW + IP Helper)\n\
          Usage:\n\
            tete-service [--daemon] [--pipe <name>] [--db <path>]\n\
            tete-service --service\n\
            tete-service --install-service\n\
            tete-service --uninstall-service\n\
+           tete-service --install-personal [--no-uac]\n\
            tete-service --install-managed [--no-uac]\n\
            tete-service --uninstall-managed [--no-uac]\n\
            tete-service --teardown\n\
@@ -28,13 +31,6 @@ fn print_help() {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
     let mut db_path: Option<PathBuf> = None;
@@ -52,6 +48,7 @@ fn main() {
             "--daemon" => mode = "daemon",
             "--install-service" => mode = "install",
             "--uninstall-service" => mode = "uninstall",
+            "--install-personal" => mode = "install-personal",
             "--install-managed" => mode = "install-managed",
             "--uninstall-managed" => mode = "uninstall-managed",
             "--no-uac" => prompt_uac = false,
@@ -73,6 +70,25 @@ fn main() {
         i += 1;
     }
 
+    let log_base_dir = if mode == "service" || FirewallDb::managed_db_path().exists() {
+        PathBuf::from(firewall_service::managed::MANAGED_DATA_DIR)
+    } else if let Some(ref p) = db_path {
+        p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| {
+            FirewallDb::default_db_location()
+                .0
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        })
+    } else {
+        FirewallDb::default_db_location()
+            .0
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    init_file_and_stderr_logging(&log_base_dir.join("logs"), "tete-service", "info");
+
     match mode {
         "service" => {
             if let Err(e) = run_windows_service() {
@@ -92,6 +108,15 @@ fn main() {
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);
+            }
+        },
+        "install-personal" => match install_personal_pc(prompt_uac) {
+            Ok(()) => println!(
+                "Tete Security installed as a 24/7 personal service (C:\\Program Files\\Tete)."
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(5);
             }
         },
         "install-managed" => match install_managed_pc(prompt_uac) {
@@ -181,6 +206,7 @@ fn main() {
                 db_path: resolved_db_path,
                 enable_ui_watchdog: false,
                 storage_mode,
+                on_ready: None,
             };
             if let Err(e) = rt.block_on(run_engine(cfg, shutdown_rx, shutdown_tx)) {
                 eprintln!("{e}");

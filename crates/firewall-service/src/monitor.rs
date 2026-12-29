@@ -465,10 +465,14 @@ impl NetworkMonitor {
 
         let mut by_app: HashMap<String, AppAcc> = HashMap::new();
         let mut accounted_global_pids: HashSet<u32> = HashSet::new();
+        let mut tick_procs: HashMap<u32, (String, String, u64)> = HashMap::with_capacity(64);
         let mut connections = Vec::with_capacity(raw_sockets.len());
 
         for sock in &raw_sockets {
-            let (app_path, app_name, create_time) = self.resolve_process_with_ct(sock.pid);
+            let (app_path, app_name, create_time) = tick_procs
+                .entry(sock.pid)
+                .or_insert_with(|| self.resolve_process_with_ct(sock.pid))
+                .clone();
             let rdns_status = self.dns_cache.lookup_status(sock.remote_addr);
             let remote_hostname = match &rdns_status {
                 RdnsStatus::Resolved(h) => Some(h.clone()),

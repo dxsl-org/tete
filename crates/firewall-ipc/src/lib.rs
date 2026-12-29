@@ -126,6 +126,67 @@ pub enum StorageMode {
     ManagedProgramData,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum NetworkProfile {
+    #[default]
+    HomePrivate,
+    PublicStrict,
+}
+
+impl NetworkProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NetworkProfile::HomePrivate => "home_private",
+            NetworkProfile::PublicStrict => "public_strict",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "public_strict" => NetworkProfile::PublicStrict,
+            _ => NetworkProfile::HomePrivate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExclusionKind {
+    AppPath,
+    FolderPrefix,
+    FindingKind,
+    PeerIp,
+}
+
+impl ExclusionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExclusionKind::AppPath => "app_path",
+            ExclusionKind::FolderPrefix => "folder_prefix",
+            ExclusionKind::FindingKind => "finding_kind",
+            ExclusionKind::PeerIp => "peer_ip",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "app_path" => Some(ExclusionKind::AppPath),
+            "folder_prefix" => Some(ExclusionKind::FolderPrefix),
+            "finding_kind" => Some(ExclusionKind::FindingKind),
+            "peer_ip" => Some(ExclusionKind::PeerIp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallExclusion {
+    pub id: i64,
+    pub kind: ExclusionKind,
+    pub pattern: String,
+    pub note: Option<String>,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallRule {
     pub id: i64,
@@ -137,6 +198,32 @@ pub struct FirewallRule {
     pub note: Option<String>,
     #[serde(default)]
     pub locked_by_admin: bool,
+    #[serde(default)]
+    pub hit_count: u64,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+    #[serde(default)]
+    pub protocol: Option<u8>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedTrafficEvent {
+    pub timestamp_unix: i64,
+    pub app_path: String,
+    pub app_name: String,
+    pub protocol: Protocol,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub rule_id: Option<i64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoBlockedIpEntry {
+    pub ip: String,
+    pub remaining_secs: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +311,8 @@ pub enum SecurityFindingKind {
     SuspiciousPersistence,
     /// Running image or autostart file matched an offline SHA-256 IOC or a YARA-lite rule.
     KnownMalware,
+    /// Unauthorized process accessed browser credentials/cookies, crypto wallet, or SSH/cloud keys.
+    CredentialAccess,
 }
 
 impl SecurityFindingKind {
@@ -252,6 +341,7 @@ impl SecurityFindingKind {
             SecurityFindingKind::ResourceAbuse => "RESOURCE ABUSE",
             SecurityFindingKind::SuspiciousPersistence => "PERSISTENCE",
             SecurityFindingKind::KnownMalware => "MALWARE IOC",
+            SecurityFindingKind::CredentialAccess => "CRED THEFT",
         }
     }
 
@@ -408,6 +498,12 @@ pub enum ClientRequest {
         action: RuleAction,
         direction: RuleDirection,
         note: Option<String>,
+        #[serde(default)]
+        remote_port: Option<u16>,
+        #[serde(default)]
+        protocol: Option<u8>,
+        #[serde(default)]
+        expires_at: Option<i64>,
     },
     ToggleRule {
         rule_id: i64,
@@ -435,6 +531,8 @@ pub enum ClientRequest {
         zero_leak_whitelist: bool,
         block_doh_bypass: bool,
         auto_block_threats: bool,
+        #[serde(default)]
+        auto_block_heuristics: bool,
     },
     SetManagedMode {
         enabled: bool,
@@ -443,6 +541,32 @@ pub enum ClientRequest {
         indicators_text: String,
     },
     ClearSecurityFindings,
+    UnblockAutoIp {
+        ip: String,
+    },
+    UnquarantineApp {
+        app_path: String,
+    },
+    ClearBlockedTraffic,
+    SetNetworkProfile {
+        profile: NetworkProfile,
+    },
+    AddExclusion {
+        kind: ExclusionKind,
+        pattern: String,
+        note: Option<String>,
+    },
+    RemoveExclusion {
+        id: i64,
+    },
+    ExportRules,
+    ImportRules {
+        rules_json: String,
+    },
+    SetLearningMode {
+        hours: Option<u32>,
+    },
+    CheckForUpdates,
     QueryHistory {
         window: HistoryWindow,
     },
@@ -553,6 +677,10 @@ pub enum AutorunLocation {
     IfeoDebugger,
     SilentProcessExit,
     AppInitDlls,
+    ComHijack,
+    WmiSubscription,
+    BrowserExtension,
+    PowerShellProfile,
 }
 
 impl AutorunLocation {
@@ -568,6 +696,10 @@ impl AutorunLocation {
             AutorunLocation::IfeoDebugger => "IFEO",
             AutorunLocation::SilentProcessExit => "SILENT EXIT",
             AutorunLocation::AppInitDlls => "APPINIT",
+            AutorunLocation::ComHijack => "COM HIJACK",
+            AutorunLocation::WmiSubscription => "WMI",
+            AutorunLocation::BrowserExtension => "BROWSER EXT",
+            AutorunLocation::PowerShellProfile => "PS PROFILE",
         }
     }
 }
@@ -608,6 +740,12 @@ pub enum ServerEvent {
         #[serde(default)]
         auto_block_threats: bool,
         #[serde(default)]
+        auto_block_heuristics: bool,
+        #[serde(default)]
+        network_profile: NetworkProfile,
+        #[serde(default)]
+        learning_mode_until: Option<i64>,
+        #[serde(default)]
         managed_mode: bool,
         #[serde(default)]
         client_role: ClientRole,
@@ -619,6 +757,14 @@ pub enum ServerEvent {
         threat_intel_count: usize,
         #[serde(default)]
         findings: Vec<SecurityFinding>,
+        #[serde(default)]
+        exclusions: Vec<FirewallExclusion>,
+        #[serde(default)]
+        recent_drops: Vec<BlockedTrafficEvent>,
+        #[serde(default)]
+        quarantined_apps: Vec<String>,
+        #[serde(default)]
+        auto_blocked_ips: Vec<AutoBlockedIpEntry>,
         rules: Vec<FirewallRule>,
         pending_alerts: Vec<AlertPrompt>,
         history_today: Vec<AppUsageSummary>,
@@ -651,10 +797,29 @@ pub enum ServerEvent {
         #[serde(default)]
         auto_block_threats: bool,
         #[serde(default)]
+        auto_block_heuristics: bool,
+        #[serde(default)]
+        network_profile: NetworkProfile,
+        #[serde(default)]
+        learning_mode_until: Option<i64>,
+        #[serde(default)]
         managed_mode: bool,
+    },
+    ExclusionsUpdated {
+        exclusions: Vec<FirewallExclusion>,
+    },
+    RulesExported {
+        json: String,
     },
     SecurityFindingRaised {
         finding: SecurityFinding,
+    },
+    BlockedTrafficRaised {
+        event: BlockedTrafficEvent,
+    },
+    ActiveBlocksUpdated {
+        quarantined_apps: Vec<String>,
+        auto_blocked_ips: Vec<AutoBlockedIpEntry>,
     },
     ThreatIntelUpdated {
         total_indicators: usize,
@@ -751,6 +916,22 @@ mod tests {
                 action: RuleAction::Block,
                 direction: RuleDirection::Outbound,
                 note: Some("Block telemetry".into()),
+                remote_port: Some(443),
+                protocol: Some(6),
+                expires_at: None,
+            },
+            ClientRequest::SetNetworkProfile {
+                profile: NetworkProfile::PublicStrict,
+            },
+            ClientRequest::AddExclusion {
+                kind: ExclusionKind::FolderPrefix,
+                pattern: r"D:\Projects\target".into(),
+                note: Some("Dev build dir".into()),
+            },
+            ClientRequest::RemoveExclusion { id: 3 },
+            ClientRequest::ExportRules,
+            ClientRequest::ImportRules {
+                rules_json: "[]".into(),
             },
             ClientRequest::SetAlertMode {
                 enabled: true,
@@ -765,6 +946,22 @@ mod tests {
                 window: HistoryWindow::Days7,
             },
             ClientRequest::PurgeAllWfpFilters,
+            ClientRequest::UnblockAutoIp {
+                ip: "198.51.100.7".into(),
+            },
+            ClientRequest::UnquarantineApp {
+                app_path: r"C:\Temp\demo.exe".into(),
+            },
+            ClientRequest::ClearBlockedTraffic,
+            ClientRequest::SetProtectionSettings {
+                alert_mode: true,
+                quarantine_unknown: true,
+                lockdown: false,
+                zero_leak_whitelist: false,
+                block_doh_bypass: false,
+                auto_block_threats: true,
+                auto_block_heuristics: false,
+            },
             ClientRequest::ScanAutoruns,
             ClientRequest::UpdateMalwareFeed {
                 auth_key: Some("k".repeat(32)),
@@ -774,6 +971,8 @@ mod tests {
                 pid: 4242,
                 create_time: 133_000_000_000_000_000,
             },
+            ClientRequest::SetLearningMode { hours: Some(24) },
+            ClientRequest::CheckForUpdates,
         ];
 
         for req in requests {
@@ -857,6 +1056,35 @@ mod tests {
         let decoded: ServerEvent =
             decode_frame(std::str::from_utf8(&encoded).unwrap()).expect("decode");
         assert_eq!(proc_ev, decoded);
+
+        let drop_ev = ServerEvent::BlockedTrafficRaised {
+            event: BlockedTrafficEvent {
+                timestamp_unix: 1_700_000_000,
+                app_path: r"C:\Temp\app.exe".into(),
+                app_name: "app.exe".into(),
+                protocol: Protocol::TcpV4,
+                remote_addr: "203.0.113.10".into(),
+                remote_port: 443,
+                rule_id: Some(7),
+                reason: "Blocked by Rule #7".into(),
+            },
+        };
+        let encoded = encode_frame(&drop_ev).expect("encode");
+        let decoded: ServerEvent =
+            decode_frame(std::str::from_utf8(&encoded).unwrap()).expect("decode");
+        assert_eq!(drop_ev, decoded);
+
+        let blocks_ev = ServerEvent::ActiveBlocksUpdated {
+            quarantined_apps: vec![r"c:\temp\app.exe".into()],
+            auto_blocked_ips: vec![AutoBlockedIpEntry {
+                ip: "198.51.100.7".into(),
+                remaining_secs: 1200,
+            }],
+        };
+        let encoded = encode_frame(&blocks_ev).expect("encode");
+        let decoded: ServerEvent =
+            decode_frame(std::str::from_utf8(&encoded).unwrap()).expect("decode");
+        assert_eq!(blocks_ev, decoded);
     }
 
     #[test]

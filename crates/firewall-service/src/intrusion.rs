@@ -245,6 +245,7 @@ pub struct ArpSpoofDetector {
     last_gateway_ip: HashMap<u32, Ipv4Addr>,
     cooldown: HashMap<(u32, [u8; 6]), i64>,
     last_poll_unix: i64,
+    last_inspect_unix: i64,
 }
 
 impl ArpSpoofDetector {
@@ -268,7 +269,14 @@ impl ArpSpoofDetector {
     ) -> Vec<(String, String)> {
         let mut alerts = Vec::new();
 
-        // Reset interface baseline cleanly on Wi-Fi roaming / gateway IP change.
+        // Reset baselines cleanly after sleep/Wi-Fi roam (> 300s gap) or gateway IP change.
+        let roamed_after_gap =
+            self.last_inspect_unix > 0 && now_unix.saturating_sub(self.last_inspect_unix) > 300;
+        self.last_inspect_unix = now_unix;
+        if roamed_after_gap {
+            self.known_gateway_mac.clear();
+            self.last_gateway_ip.clear();
+        }
         for (&if_idx, &gw_ip) in gateways {
             if let Some(&prev_gw) = self.last_gateway_ip.get(&if_idx) {
                 if prev_gw != gw_ip {
@@ -581,7 +589,8 @@ const BIND_SHELL_BINS: &[&str] = &[
     "socat.exe",
 ];
 
-const BACKDOOR_LISTEN_PORTS: &[u16] = &[1337, 4444, 5555, 6666, 6667, 12345, 31337, 54321];
+const BACKDOOR_LISTEN_PORTS: &[u16] = &[12345, 31337, 54321];
+const DEV_OR_DUAL_USE_PORTS: &[u16] = &[1337, 4444, 5555, 6666, 6667];
 
 #[derive(Debug, Clone)]
 pub struct ListenerAlert {
@@ -618,14 +627,16 @@ impl ListenerExposureAnalyzer {
             let path_lower = app_path.to_lowercase();
             let name_lower = app_name.to_lowercase();
 
-            let is_shell_bin = BIND_SHELL_BINS.iter().any(|&b| b == name_lower);
-            let is_backdoor_port = *trust != TrustLevel::SystemTrusted
-                && BACKDOOR_LISTEN_PORTS.contains(&s.local_port);
             let in_risky_dir = path_lower.contains(r"\appdata\local\temp\")
                 || path_lower.contains(r"\windows\temp\")
                 || path_lower.contains(r"\downloads\")
                 || path_lower.contains(r"\users\public\")
                 || path_lower.contains(r"\$recycle.bin\");
+            let is_shell_bin = BIND_SHELL_BINS.iter().any(|&b| b == name_lower);
+            let is_backdoor_port = *trust != TrustLevel::SystemTrusted
+                && (BACKDOOR_LISTEN_PORTS.contains(&s.local_port)
+                    || (DEV_OR_DUAL_USE_PORTS.contains(&s.local_port)
+                        && (is_shell_bin || in_risky_dir)));
             let is_untrusted_temp_listener = in_risky_dir && trust.is_risky_or_unsigned();
 
             if !is_shell_bin && !is_backdoor_port && !is_untrusted_temp_listener {
@@ -1395,7 +1406,7 @@ impl C2EvasionAndMinerAnalyzer {
         ))
     }
 
-    /// Cross-domain cryptojacking correlation: sustained high CPU burn (`>= 65%` for `>= 3` ticks)
+    /// Cross-domain cryptojacking correlation: sustained high CPU burn (`>= 65%` for `>= 30s`)
     /// paired with a canonical Stratum port or persistent micro-bandwidth external TCP flow.
     #[allow(clippy::too_many_arguments)] // reason: plain per-process telemetry fields, called from one place
     pub fn check_process_cryptomining(
@@ -1404,11 +1415,11 @@ impl C2EvasionAndMinerAnalyzer {
         app_path: &str,
         trust_level: TrustLevel,
         cpu_percent: f32,
-        high_cpu_streak: u8,
+        high_cpu_secs: u8,
         total_bps: u64,
         remote_endpoints: &[(IpAddr, u16)],
     ) -> Option<(String, String)> {
-        if !trust_level.is_risky_or_unsigned() || high_cpu_streak < 3 {
+        if !trust_level.is_risky_or_unsigned() || high_cpu_secs < 30 {
             return None;
         }
         let public_ep = remote_endpoints
@@ -1417,7 +1428,28 @@ impl C2EvasionAndMinerAnalyzer {
             .find(|&(ip, port)| port != 0 && is_global_public_ip(ip))?;
 
         let on_stratum_port = STRATUM_PORTS.contains(&public_ep.1);
-        let is_micro_flow = total_bps > 0 && total_bps <= 12_288;
+        let name_lower = std::path::Path::new(app_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let is_dev_compute_tool = matches!(
+            name_lower.as_str(),
+            "rustc.exe"
+                | "cargo.exe"
+                | "cl.exe"
+                | "link.exe"
+                | "lld.exe"
+                | "clang.exe"
+                | "gcc.exe"
+                | "g++.exe"
+                | "go.exe"
+                | "ffmpeg.exe"
+                | "7z.exe"
+                | "ollama.exe"
+                | "llama-server.exe"
+        );
+        let is_micro_flow = !is_dev_compute_tool && total_bps > 0 && total_bps <= 12_288;
         if !on_stratum_port && !is_micro_flow {
             return None;
         }
@@ -1664,10 +1696,22 @@ mod tests {
                 r"C:\Temp\xmrig.exe",
                 TrustLevel::Unsigned,
                 92.0,
-                4,
+                45,
                 512,
                 &[(raw_ip, 3333)]
             )
             .is_some());
+        // Short CPU spike (2s) must not trigger cryptomining alert
+        assert!(c2
+            .check_process_cryptomining(
+                1030,
+                r"C:\Temp\rustc_helper.exe",
+                TrustLevel::Unsigned,
+                92.0,
+                2,
+                512,
+                &[(raw_ip, 443)]
+            )
+            .is_none());
     }
 }

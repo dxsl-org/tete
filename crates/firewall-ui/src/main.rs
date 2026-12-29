@@ -10,7 +10,7 @@ use firewall_ui::i18n::{
 };
 use firewall_ui::ipc_client::{
     launch_admin_ui_console, launch_elevated_service, launch_managed_installer,
-    spawn_backend_bridge,
+    launch_personal_installer, spawn_backend_bridge,
 };
 use firewall_ui::state::{UiAction, UiState};
 use firewall_ui::theme::configure_app_theme;
@@ -39,6 +39,7 @@ const GRAPH_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 enum ElevationKind {
     ElevateService { save_temporary: bool },
     UnlockAdminConsole,
+    InstallPersonalProtection,
     InstallManagedProtection,
 }
 
@@ -99,7 +100,9 @@ struct FirewallDesktopApp {
     embedded: Option<Embedded>,
     state: Option<UiState>,
     visible: bool,
+    occluded: bool,
     notified_tray_once: bool,
+    last_alert_balloon: Option<Instant>,
     last_threat_balloon: Option<Instant>,
     next_graph_frame: Instant,
 }
@@ -123,7 +126,9 @@ impl FirewallDesktopApp {
             embedded: None,
             state: None,
             visible: !start_minimized,
+            occluded: false,
             notified_tray_once: false,
+            last_alert_balloon: None,
             last_threat_balloon: None,
             next_graph_frame: Instant::now() + GRAPH_FRAME_INTERVAL,
         }
@@ -131,6 +136,7 @@ impl FirewallDesktopApp {
 
     fn is_actively_visible(&self) -> bool {
         self.visible
+            && !self.occluded
             && self
                 .embedded
                 .as_ref()
@@ -224,6 +230,9 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                         ..
                     } => {
                         set_tray_status(service_mode.is_wfp_active(), *alert_mode, *lockdown);
+                        if let Some(ref tray) = self.tray {
+                            tray.refresh_status();
+                        }
                     }
                     ServerEvent::SettingsUpdated {
                         alert_mode,
@@ -232,41 +241,40 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                     } => {
                         let wfp_on = self.state.as_ref().is_some_and(|s| *s.is_wfp_active.get());
                         set_tray_status(wfp_on, *alert_mode, *lockdown);
+                        if let Some(ref tray) = self.tray {
+                            tray.refresh_status();
+                        }
                     }
                     _ => {}
                 }
                 if let ServerEvent::AlertRaised { ref alert } = ev {
-                    if let Some(ref tray) = self.tray {
-                        let lang = self
-                            .state
-                            .as_ref()
-                            .map(|s| s.current_lang())
-                            .unwrap_or(self.initial_lang);
-                        let dest = alert
-                            .remote_hostname
-                            .as_deref()
-                            .unwrap_or(&alert.remote_addr);
-                        tray.show_balloon(
-                            tr(lang).tray_alert_title,
-                            &format!(
-                                "[{}] {} (PID {}) -> {}:{}",
-                                trust_badge_label(lang, alert.trust_level),
-                                alert.app_name,
-                                alert.pid,
-                                dest,
-                                alert.remote_port
-                            ),
-                            true,
-                        );
-                    }
-                    // Bring window forward on Alert Mode prompt if hidden in tray or minimized.
-                    if let Some(emb) = self.embedded.as_ref() {
-                        if !self.is_actively_visible() {
-                            emb.window().set_minimized(false);
-                            emb.window().set_visible(true);
-                            emb.window().focus_window();
-                            self.visible = true;
-                            self.sync_visibility_to_state();
+                    let allow_balloon = self
+                        .last_alert_balloon
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(4));
+                    if allow_balloon {
+                        if let Some(ref tray) = self.tray {
+                            let lang = self
+                                .state
+                                .as_ref()
+                                .map(|s| s.current_lang())
+                                .unwrap_or(self.initial_lang);
+                            let dest = alert
+                                .remote_hostname
+                                .as_deref()
+                                .unwrap_or(&alert.remote_addr);
+                            tray.show_balloon(
+                                tr(lang).tray_alert_title,
+                                &format!(
+                                    "[{}] {} (PID {}) -> {}:{}",
+                                    trust_badge_label(lang, alert.trust_level),
+                                    alert.app_name,
+                                    alert.pid,
+                                    dest,
+                                    alert.remote_port
+                                ),
+                                true,
+                            );
+                            self.last_alert_balloon = Some(Instant::now());
                         }
                     }
                 }
@@ -380,6 +388,12 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                         launch_admin_ui_console(lang)
                     });
                 }
+                UiAction::InstallPersonalProtection => {
+                    self.spawn_elevation(
+                        ElevationKind::InstallPersonalProtection,
+                        launch_personal_installer,
+                    );
+                }
                 UiAction::InstallManagedProtection => {
                     self.spawn_elevation(
                         ElevationKind::InstallManagedProtection,
@@ -389,8 +403,8 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                 UiAction::SetupChosen(choice) => match choice {
                     SetupChoice::Install => {
                         self.spawn_elevation(
-                            ElevationKind::InstallManagedProtection,
-                            launch_managed_installer,
+                            ElevationKind::InstallPersonalProtection,
+                            launch_personal_installer,
                         );
                     }
                     SetupChoice::Temporary => {
@@ -458,6 +472,9 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                             ElevationKind::UnlockAdminConsole => {
                                 tr(lang).toast_launching_admin_console
                             }
+                            ElevationKind::InstallPersonalProtection => {
+                                tr(lang).toast_installing_personal
+                            }
                             ElevationKind::InstallManagedProtection => {
                                 tr(lang).toast_installing_managed
                             }
@@ -470,8 +487,9 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                         };
                         let active_vis = self.is_actively_visible();
                         if let Some(emb) = self.embedded.as_mut() {
-                            emb.app_mut()
-                                .show_toast(ToastConfig::new(msg, ToastKind::Info).duration_ms(3500));
+                            emb.app_mut().show_toast(
+                                ToastConfig::new(msg, ToastKind::Info).duration_ms(3500),
+                            );
                             if active_vis {
                                 emb.wake();
                             }
@@ -481,7 +499,8 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
                         // UAC cancelled: restore previous first-run setup prompt if applicable.
                         if matches!(
                             kind,
-                            ElevationKind::InstallManagedProtection
+                            ElevationKind::InstallPersonalProtection
+                                | ElevationKind::InstallManagedProtection
                                 | ElevationKind::ElevateService {
                                     save_temporary: true
                                 }
@@ -543,10 +562,10 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
             return;
         }
 
-        if matches!(
-            event,
-            WindowEvent::Resized(_) | WindowEvent::Occluded(_) | WindowEvent::Focused(_)
-        ) {
+        if let WindowEvent::Occluded(occ) = event {
+            self.occluded = occ;
+            self.sync_visibility_to_state();
+        } else if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(_)) {
             self.sync_visibility_to_state();
         }
 
@@ -600,12 +619,12 @@ impl ApplicationHandler<UiUserEvent> for FirewallDesktopApp {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let (ui_data_dir, _) = firewall_service::db::resolve_portable_data_dir("ui_prefs.json");
+    firewall_service::logging::init_file_and_stderr_logging(
+        &ui_data_dir.join("logs"),
+        "tete-ui",
+        "info",
+    );
 
     let mut initial_lang = load_preferred_lang();
     let mut start_minimized = false;
@@ -628,8 +647,15 @@ fn main() {
     set_tray_lang(initial_lang);
 
     // Enforce single tray UI instance per Windows user session (elevated `--admin-console`
-    // is exempt so an Admin can unlock a Managed User desktop alongside the user's tray UI).
-    let _single_instance = if is_admin_console {
+    // and portable upgrade copies outside `Program Files` are exempt so an Admin can unlock
+    // or upgrade from a freshly extracted ZIP without silently waking the old copy).
+    let is_upgrade_copy = std::env::current_exe()
+        .map(|exe| {
+            !firewall_service::service_scm::in_program_files(&exe)
+                && std::path::Path::new(r"C:\Program Files\Tete\tete.exe").exists()
+        })
+        .unwrap_or(false);
+    let _single_instance = if is_admin_console || is_upgrade_copy {
         None
     } else {
         match acquire_single_instance_mutex() {

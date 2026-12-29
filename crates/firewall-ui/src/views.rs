@@ -1,7 +1,8 @@
 use firewall_ipc::{
-    format_bytes, format_rate, AppTrafficRow, AppUsageSummary, AutorunEntry, ClientRequest,
-    ConnectionSnapshot, FirewallRule, HistoryWindow, ProcessRow, RuleAction, RuleDirection,
-    SecurityFinding, TrustLevel,
+    format_bytes, format_rate, AppTrafficRow, AppUsageSummary, AutoBlockedIpEntry, AutorunEntry,
+    BlockedTrafficEvent, ClientRequest, ConnectionSnapshot, FirewallExclusion, FirewallRule,
+    HistoryWindow, NetworkProfile, ProcessRow, RuleAction, RuleDirection, SecurityFinding,
+    TrustLevel,
 };
 use lipos::prelude::*;
 
@@ -11,7 +12,7 @@ use crate::i18n::{
     rule_action_badge, rule_dir_badge, rule_kind_badge, tr, translate_backend_reason,
     translate_primary_remote, trust_badge_label, Lang, SetupChoice,
 };
-use crate::state::{AppSortCol, ProcSortCol, UiAction, UiState};
+use crate::state::{AppSortCol, PendingConfirm, ProcSortCol, UiAction, UiState};
 use crate::theme::palette;
 
 fn t(state: &UiState, pick: fn(&'static crate::i18n::Strings) -> &'static str) -> Computed<String> {
@@ -21,6 +22,7 @@ fn t(state: &UiState, pick: fn(&'static crate::i18n::Strings) -> &'static str) -
 /// Build the complete Lipos declarative widget tree for Tete.
 pub fn build_root_ui(state: &UiState) -> impl IntoNode {
     let top_bar = build_top_bar(state);
+    let confirm_banner = build_confirm_banner(state);
     let setup_card = build_setup_prompt(state);
     let temporary_banner = build_temporary_run_banner(state);
     let threat_banner = build_threat_warning_banner(state);
@@ -73,6 +75,7 @@ pub fn build_root_ui(state: &UiState) -> impl IntoNode {
             .height(Length::Fill)
             .gap(0.0)
             .child(top_bar)
+            .child(confirm_banner)
             .child(setup_card)
             .child(temporary_banner)
             .child(threat_banner)
@@ -197,9 +200,19 @@ fn build_top_bar(state: &UiState) -> impl IntoNode {
                     .on_toggled({
                         let s = state.clone();
                         move |enabled| {
-                            s.emit(UiAction::SendRequest(ClientRequest::SetLockdown {
-                                enabled,
-                            }));
+                            if enabled {
+                                s.request_confirm(PendingConfirm::EnableLockdown);
+                            } else {
+                                if matches!(
+                                    *s.pending_confirm.get(),
+                                    Some(PendingConfirm::EnableLockdown)
+                                ) {
+                                    s.pending_confirm.set(None);
+                                }
+                                s.emit(UiAction::SendRequest(ClientRequest::SetLockdown {
+                                    enabled: false,
+                                }));
+                            }
                         }
                     }),
             ),
@@ -224,6 +237,11 @@ fn build_top_bar(state: &UiState) -> impl IntoNode {
                             .font_size(16.0)
                             .font_weight(FontWeight::SemiBold)
                             .color(palette::TEXT_PRIMARY),
+                    )
+                    .child(
+                        Text::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .font_size(11.0)
+                            .color(palette::TEXT_MUTED),
                     )
                     .child(status_pill)
                     .child(managed_badge)
@@ -417,7 +435,70 @@ fn build_threat_warning_banner(state: &UiState) -> impl IntoNode {
     )
 }
 
+fn build_confirm_banner(state: &UiState) -> impl IntoNode {
+    let confirm_btn = Button::new(t(state, |s| s.btn_confirm))
+        .font_size(12.0)
+        .font_weight(FontWeight::SemiBold)
+        .on_clicked({
+            let s = state.clone();
+            move || s.confirm_pending()
+        });
+    let cancel_btn = Button::new(t(state, |s| s.btn_cancel))
+        .font_size(12.0)
+        .on_clicked({
+            let s = state.clone();
+            move || s.cancel_confirm()
+        });
+    When::new(
+        state.has_pending_confirm.clone(),
+        Decoration::new(
+            FlexBox::row()
+                .width(Length::Fill)
+                .align_items(AlignItems::Center)
+                .justify(Justify::SpaceBetween)
+                .gap(12.0)
+                .flex_child(
+                    Text::new(state.confirm_prompt_text.clone())
+                        .font_size(12.0)
+                        .font_weight(FontWeight::SemiBold)
+                        .color(palette::AMBER_ALERT),
+                    1.0,
+                )
+                .child(
+                    FlexBox::row()
+                        .hug()
+                        .gap(8.0)
+                        .child(confirm_btn)
+                        .child(cancel_btn),
+                ),
+        )
+        .padding(8.0)
+        .background(palette::AMBER_BG)
+        .border_width(1.0)
+        .border_color(palette::AMBER_ALERT),
+    )
+}
+
 fn build_alert_banner(state: &UiState) -> impl IntoNode {
+    let allow_once_btn = When::new(
+        state.is_managed_restricted.map(|r| !*r),
+        Button::new(t(state, |s| s.btn_allow_once))
+            .font_size(12.0)
+            .on_clicked({
+                let s = state.clone();
+                move || {
+                    let id = *s.current_alert_id.get();
+                    if id != 0 {
+                        s.emit(UiAction::SendRequest(ClientRequest::ResolveAlert {
+                            alert_id: id,
+                            action: RuleAction::Allow,
+                            remember: false,
+                        }));
+                    }
+                }
+            }),
+    );
+
     let allow_btn = When::new(
         state.is_managed_restricted.map(|r| !*r),
         Button::new(t(state, |s| s.btn_allow_app))
@@ -485,6 +566,7 @@ fn build_alert_banner(state: &UiState) -> impl IntoNode {
                     FlexBox::row()
                         .hug()
                         .gap(8.0)
+                        .child(allow_once_btn)
                         .child(allow_btn)
                         .child(block_btn),
                 ),
@@ -925,13 +1007,30 @@ fn build_rules_tab(state: &UiState) -> impl IntoNode {
             }),
     );
 
+    let port_input = TextEdit::new(&state.new_rule_port)
+        .placeholder(t(state, |s| s.rule_port_placeholder))
+        .width(68.0);
+    let proto_dd = Dropdown::new(
+        state.new_rule_proto.clone(),
+        vec!["Any".into(), "TCP".into(), "UDP".into()],
+    )
+    .width(74.0);
+    let duration_dd = Dropdown::new(
+        state.new_rule_duration.clone(),
+        vec!["Permanent".into(), "15 min".into(), "1 hour".into()],
+    )
+    .width(100.0);
+
     let creator_bar = Decoration::new(
         FlexBox::row()
             .width(Length::Fill)
             .align_items(AlignItems::Center)
-            .gap(8.0)
+            .gap(6.0)
             .child(kind_dd)
             .flex_child(target_input, 1.0)
+            .child(port_input)
+            .child(proto_dd)
+            .child(duration_dd)
             .child(dir_dd)
             .child(add_block)
             .child(add_allow),
@@ -941,6 +1040,59 @@ fn build_rules_tab(state: &UiState) -> impl IntoNode {
     .border_radius(8.0)
     .border_width(1.0)
     .border_color(palette::BORDER_SUBTLE);
+
+    let rules_toolbar = FlexBox::row()
+        .width(Length::Fill)
+        .align_items(AlignItems::Center)
+        .gap(8.0)
+        .flex_child(
+            TextEdit::new(&state.rule_search)
+                .placeholder(t(state, |s| s.rule_search_placeholder))
+                .on_edited({
+                    let s = state.clone();
+                    move |text| {
+                        s.rule_search.set(text.to_string());
+                        s.rebuild_rules_view();
+                    }
+                }),
+            1.0,
+        )
+        .child(When::new(
+            state.is_managed_restricted.map(|r| !*r),
+            Switch::new(state.public_strict_enabled.clone())
+                .label(t(state, |s| s.sw_public_strict))
+                .on_toggled({
+                    let s = state.clone();
+                    move |strict| {
+                        let profile = if strict {
+                            NetworkProfile::PublicStrict
+                        } else {
+                            NetworkProfile::HomePrivate
+                        };
+                        s.network_profile.set(profile);
+                        s.emit(UiAction::SendRequest(ClientRequest::SetNetworkProfile {
+                            profile,
+                        }));
+                    }
+                }),
+        ))
+        .child(
+            Button::new(t(state, |s| s.btn_export_rules))
+                .font_size(11.0)
+                .on_clicked({
+                    let s = state.clone();
+                    move || s.emit(UiAction::SendRequest(ClientRequest::ExportRules))
+                }),
+        )
+        .child(When::new(
+            state.is_managed_restricted.map(|r| !*r),
+            Button::new(t(state, |s| s.btn_import_rules))
+                .font_size(11.0)
+                .on_clicked({
+                    let s = state.clone();
+                    move || s.import_rules_from_export_file()
+                }),
+        ));
 
     let state_rules = state.clone();
     let rules_list = ListView::rows(
@@ -985,7 +1137,25 @@ fn build_rules_tab(state: &UiState) -> impl IntoNode {
                             } else {
                                 ""
                             };
-                            format!("{}{lock}", r.target.value_str())
+                            let scope = match (r.remote_port, r.protocol) {
+                                (Some(p), Some(6)) => format!(":{p}/TCP"),
+                                (Some(p), Some(17)) => format!(":{p}/UDP"),
+                                (Some(p), _) => format!(":{p}"),
+                                (None, Some(6)) => " [TCP]".into(),
+                                (None, Some(17)) => " [UDP]".into(),
+                                _ => String::new(),
+                            };
+                            let temp = if r.expires_at.is_some() {
+                                " [temp]"
+                            } else {
+                                ""
+                            };
+                            let hits = if r.hit_count > 0 {
+                                format!(" ({} hits)", r.hit_count)
+                            } else {
+                                String::new()
+                            };
+                            format!("{}{scope}{temp}{lock}{hits}", r.target.value_str())
                         }))
                         .font_size(13.0)
                         .color(palette::TEXT_PRIMARY)
@@ -1036,10 +1206,11 @@ fn build_rules_tab(state: &UiState) -> impl IntoNode {
                                 Button::new(lang.map(|l| tr(*l).btn_delete.to_string()))
                                     .font_size(12.0)
                                     .on_clicked(move || {
-                                        let id = r_del.get().id;
-                                        s_del.emit(UiAction::SendRequest(
-                                            ClientRequest::DeleteRule { rule_id: id },
-                                        ));
+                                        let r = r_del.get().clone();
+                                        s_del.request_confirm(PendingConfirm::DeleteRule {
+                                            id: r.id,
+                                            label: r.target.value_str().to_string(),
+                                        });
                                     }),
                             ),
                     )),
@@ -1068,9 +1239,184 @@ fn build_rules_tab(state: &UiState) -> impl IntoNode {
                 .font_size(12.0)
                 .on_clicked({
                     let s = state.clone();
-                    move || s.emit(UiAction::SendRequest(ClientRequest::PurgeAllWfpFilters))
+                    move || s.request_confirm(PendingConfirm::PurgeWfp)
                 }),
         ));
+
+    let s_q = state.clone();
+    let quarantined_list = ListView::rows(
+        &state.quarantined_apps_model,
+        move |app_sig: Signal<String>, _idx| {
+            let s_unq = s_q.clone();
+            let a_unq = app_sig.clone();
+            let lang = s_q.lang.clone();
+            FlexBox::row()
+                .width(Length::Fill)
+                .align_items(AlignItems::Center)
+                .gap(8.0)
+                .child(
+                    Text::new("QUARANTINE")
+                        .width(86.0)
+                        .font_size(11.0)
+                        .font_weight(FontWeight::SemiBold)
+                        .color(palette::AMBER_ALERT),
+                )
+                .flex_child(
+                    Text::new(app_sig)
+                        .font_size(12.0)
+                        .color(palette::TEXT_PRIMARY)
+                        .overflow(TextOverflow::Elide),
+                    1.0,
+                )
+                .child(
+                    Button::new(lang.map(|l| tr(*l).btn_unquarantine.to_string()))
+                        .font_size(11.0)
+                        .on_clicked(move || {
+                            s_unq.emit(UiAction::SendRequest(ClientRequest::UnquarantineApp {
+                                app_path: a_unq.get().clone(),
+                            }));
+                        }),
+                )
+        },
+    )
+    .item_height(28.0);
+
+    let s_ip = state.clone();
+    let auto_ips_list = ListView::rows(
+        &state.auto_blocked_ips_model,
+        move |entry_sig: Signal<AutoBlockedIpEntry>, _idx| {
+            let s_unb = s_ip.clone();
+            let e_unb = entry_sig.clone();
+            let lang = s_ip.lang.clone();
+            FlexBox::row()
+                .width(Length::Fill)
+                .align_items(AlignItems::Center)
+                .gap(8.0)
+                .child(
+                    Text::new("AUTO-IP")
+                        .width(86.0)
+                        .font_size(11.0)
+                        .font_weight(FontWeight::SemiBold)
+                        .color(palette::CORAL_BLOCK),
+                )
+                .flex_child(
+                    Text::new(entry_sig.map(|e| format!("{} ({}s left)", e.ip, e.remaining_secs)))
+                        .font_size(12.0)
+                        .color(palette::TEXT_PRIMARY)
+                        .overflow(TextOverflow::Elide),
+                    1.0,
+                )
+                .child(
+                    Button::new(lang.map(|l| tr(*l).btn_unblock_ip.to_string()))
+                        .font_size(11.0)
+                        .on_clicked(move || {
+                            s_unb.emit(UiAction::SendRequest(ClientRequest::UnblockAutoIp {
+                                ip: e_unb.get().ip.clone(),
+                            }));
+                        }),
+                )
+        },
+    )
+    .item_height(28.0);
+
+    let s_drop = state.clone();
+    let drops_list = ListView::rows(
+        &state.drops_model,
+        move |ev_sig: Signal<BlockedTrafficEvent>, _idx| {
+            let s_allow = s_drop.clone();
+            let e_allow = ev_sig.clone();
+            let lang = s_drop.lang.clone();
+            FlexBox::row()
+                .width(Length::Fill)
+                .align_items(AlignItems::Center)
+                .gap(8.0)
+                .flex_child(
+                    Text::new(ev_sig.map(|d| {
+                        format!(
+                            "{} -> {}:{} ({})",
+                            d.app_name, d.remote_addr, d.remote_port, d.reason
+                        )
+                    }))
+                    .font_size(11.0)
+                    .color(palette::TEXT_SECONDARY)
+                    .overflow(TextOverflow::Elide),
+                    1.0,
+                )
+                .child(When::new(
+                    s_drop.is_managed_restricted.map(|r| !*r),
+                    Button::new(lang.map(|l| tr(*l).btn_allow_app.to_string()))
+                        .font_size(11.0)
+                        .on_clicked(move || {
+                            let d = e_allow.get().clone();
+                            s_allow.emit(UiAction::SendRequest(ClientRequest::SetAppRule {
+                                app_path: d.app_path,
+                                app_name: d.app_name,
+                                action: RuleAction::Allow,
+                                direction: RuleDirection::Both,
+                            }));
+                        }),
+                ))
+        },
+    )
+    .item_height(28.0);
+
+    let drops_card = Decoration::new(
+        FlexBox::column()
+            .width(Length::Fill)
+            .gap(6.0)
+            .child(
+                FlexBox::row()
+                    .width(Length::Fill)
+                    .align_items(AlignItems::Center)
+                    .justify(Justify::SpaceBetween)
+                    .child(
+                        Text::new(t(state, |s| s.drops_card_title))
+                            .font_size(11.0)
+                            .font_weight(FontWeight::SemiBold)
+                            .color(palette::CYAN_RX),
+                    )
+                    .child(
+                        Button::new(t(state, |s| s.btn_clear_drops))
+                            .font_size(11.0)
+                            .on_clicked({
+                                let s = state.clone();
+                                move || s.clear_blocked_traffic()
+                            }),
+                    ),
+            )
+            .child(
+                Decoration::new(
+                    FlexBox::column()
+                        .width(Length::Fill)
+                        .height(56.0)
+                        .flex_child(quarantined_list, 1.0),
+                )
+                .background(palette::BG_WINDOW),
+            )
+            .child(
+                Decoration::new(
+                    FlexBox::column()
+                        .width(Length::Fill)
+                        .height(56.0)
+                        .flex_child(auto_ips_list, 1.0),
+                )
+                .background(palette::BG_WINDOW),
+            )
+            .child(
+                Decoration::new(
+                    FlexBox::column()
+                        .width(Length::Fill)
+                        .height(96.0)
+                        .flex_child(drops_list, 1.0),
+                )
+                .background(palette::BG_WINDOW),
+            ),
+    )
+    .padding(8.0)
+    .background(palette::BG_SURFACE)
+    .border_radius(8.0)
+    .border_width(1.0)
+    .border_color(palette::BORDER_SUBTLE);
 
     FlexBox::column()
         .width(Length::Fill)
@@ -1078,7 +1424,9 @@ fn build_rules_tab(state: &UiState) -> impl IntoNode {
         .padding(10.0)
         .gap(10.0)
         .child(creator_bar)
+        .child(rules_toolbar)
         .flex_child(rules_list, 1.0)
+        .child(drops_card)
         .child(teardown_bar)
 }
 
@@ -1286,6 +1634,13 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
             move |_| s.send_protection_settings()
         });
 
+    let auto_block_heur_sw = Switch::new(state.auto_block_heuristics.clone())
+        .label(t(state, |s| s.sw_auto_block_heuristics))
+        .on_toggled({
+            let s = state.clone();
+            move |_| s.send_protection_settings()
+        });
+
     let managed_sw = Switch::new(state.managed_mode.clone())
         .label(t(state, |s| s.sw_managed_mode))
         .on_toggled({
@@ -1305,6 +1660,22 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
             move || s.emit(UiAction::InstallManagedProtection)
         });
 
+    let learning_btn = Button::new(state.learning_mode_active.zip(&state.lang).map(
+        |(active, l)| {
+            let st = tr(*l);
+            if *active {
+                st.btn_stop_learning.to_string()
+            } else {
+                st.btn_start_learning.to_string()
+            }
+        },
+    ))
+    .font_size(12.0)
+    .on_clicked({
+        let s = state.clone();
+        move || s.toggle_learning_mode()
+    });
+
     let shields_card = When::new(
         state.is_managed_restricted.map(|r| !*r),
         Decoration::new(
@@ -1323,8 +1694,15 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                         .align_items(AlignItems::Center)
                         .gap(16.0)
                         .child(zero_leak_sw)
-                        .child(doh_sw)
-                        .child(auto_block_sw),
+                        .child(doh_sw),
+                )
+                .child(
+                    FlexBox::row()
+                        .width(Length::Fill)
+                        .align_items(AlignItems::Center)
+                        .gap(16.0)
+                        .child(auto_block_sw)
+                        .child(auto_block_heur_sw),
                 )
                 .child(
                     FlexBox::row()
@@ -1333,7 +1711,13 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                         .justify(Justify::SpaceBetween)
                         .gap(12.0)
                         .child(managed_sw)
-                        .child(install_managed_btn),
+                        .child(
+                            FlexBox::row()
+                                .hug()
+                                .gap(8.0)
+                                .child(learning_btn)
+                                .child(install_managed_btn),
+                        ),
                 ),
         )
         .padding(10.0)
@@ -1370,6 +1754,12 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
         .on_clicked({
             let s = state.clone();
             move || s.update_rule_pack()
+        });
+    let check_updates_btn = Button::new(t(state, |s| s.btn_check_updates))
+        .font_size(12.0)
+        .on_clicked({
+            let s = state.clone();
+            move || s.check_for_updates()
         });
 
     let threat_intel_card = Decoration::new(
@@ -1408,7 +1798,8 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                     .gap(8.0)
                     .flex_child(abusech_key, 1.0)
                     .child(update_feed_btn)
-                    .child(update_rules_btn),
+                    .child(update_rules_btn)
+                    .child(check_updates_btn),
             ),
     )
     .padding(10.0)
@@ -1442,7 +1833,9 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
         &state.findings_model,
         move |row: Signal<SecurityFinding>, _idx| {
             let s_block = state_findings.clone();
+            let s_insp = state_findings.clone();
             let row_block = row.clone();
+            let row_insp = row.clone();
             let lang = state_findings.lang.clone();
 
             let badge = Decoration::new(
@@ -1473,7 +1866,7 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                 FlexBox::row()
                     .width(Length::Fill)
                     .align_items(AlignItems::Center)
-                    .gap(10.0)
+                    .gap(8.0)
                     .child(badge)
                     .flex_child(
                         FlexBox::column()
@@ -1508,6 +1901,13 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
                         1.0,
                     )
                     .child(
+                        Button::new(lang.map(|l| tr(*l).btn_inspect.to_string()))
+                            .font_size(11.0)
+                            .on_clicked(move || {
+                                s_insp.selected_finding.set(Some(row_insp.get().clone()));
+                            }),
+                    )
+                    .child(
                         Button::new(row.zip(&lang).map(|(f, l)| {
                             let s = tr(*l);
                             if f.kind.is_inbound_ip_attack() {
@@ -1534,6 +1934,187 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
     )
     .item_height(54.0);
 
+    let detail_card = When::new(
+        state.has_selected_finding.clone(),
+        Decoration::new(
+            FlexBox::column()
+                .width(Length::Fill)
+                .gap(4.0)
+                .child(
+                    FlexBox::row()
+                        .width(Length::Fill)
+                        .align_items(AlignItems::Center)
+                        .justify(Justify::SpaceBetween)
+                        .flex_child(
+                            Text::new(state.selected_finding_header.clone())
+                                .font_size(12.0)
+                                .font_weight(FontWeight::SemiBold)
+                                .color(palette::CORAL_BLOCK)
+                                .overflow(TextOverflow::Elide),
+                            1.0,
+                        )
+                        .child(
+                            FlexBox::row()
+                                .hug()
+                                .gap(6.0)
+                                .child(When::new(
+                                    state.is_managed_restricted.map(|r| !*r),
+                                    Button::new(t(state, |s| s.btn_ignore_app))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || {
+                                                if let Some(f) = s.selected_finding.get().clone() {
+                                                    s.ignore_finding_app(&f);
+                                                }
+                                            }
+                                        }),
+                                ))
+                                .child(
+                                    Button::new(t(state, |s| s.btn_open_folder))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || {
+                                                if let Some(f) = s.selected_finding.get().clone() {
+                                                    let path = f.app_path.trim().to_string();
+                                                    if std::path::Path::new(&path).exists() {
+                                                        let _ = std::process::Command::new(
+                                                            "explorer.exe",
+                                                        )
+                                                        .arg(format!("/select,{path}"))
+                                                        .spawn();
+                                                    }
+                                                }
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(t(state, |s| s.btn_close))
+                                        .font_size(11.0)
+                                        .on_clicked({
+                                            let s = state.clone();
+                                            move || s.selected_finding.set(None)
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    Text::new(state.selected_finding_meta.clone())
+                        .font_size(11.0)
+                        .color(palette::TEXT_MUTED),
+                )
+                .child(
+                    Text::new(state.selected_finding_detail.clone())
+                        .font_size(12.0)
+                        .color(palette::TEXT_PRIMARY),
+                ),
+        )
+        .padding(8.0)
+        .background(palette::BG_ELEVATED)
+        .border_radius(6.0)
+        .border_width(1.0)
+        .border_color(palette::CORAL_BLOCK),
+    );
+
+    let s_excl = state.clone();
+    let exclusions_list = ListView::rows(
+        &state.exclusions_model,
+        move |ex_sig: Signal<FirewallExclusion>, _idx| {
+            let s_rm = s_excl.clone();
+            let e_rm = ex_sig.clone();
+            let lang = s_excl.lang.clone();
+            FlexBox::row()
+                .width(Length::Fill)
+                .align_items(AlignItems::Center)
+                .gap(8.0)
+                .child(
+                    Text::new(ex_sig.map(|e| e.kind.as_str().to_uppercase()))
+                        .width(108.0)
+                        .font_size(10.0)
+                        .font_weight(FontWeight::SemiBold)
+                        .color(palette::CYAN_RX),
+                )
+                .flex_child(
+                    Text::new(ex_sig.map(|e| e.pattern.clone()))
+                        .font_size(11.0)
+                        .color(palette::TEXT_PRIMARY)
+                        .overflow(TextOverflow::Elide),
+                    1.0,
+                )
+                .child(When::new(
+                    s_excl.is_managed_restricted.map(|r| !*r),
+                    Button::new(lang.map(|l| tr(*l).btn_remove.to_string()))
+                        .font_size(10.0)
+                        .on_clicked(move || {
+                            let id = e_rm.get().id;
+                            s_rm.emit(UiAction::SendRequest(ClientRequest::RemoveExclusion { id }));
+                        }),
+                ))
+        },
+    )
+    .item_height(26.0);
+
+    let exclusions_card = When::new(
+        state.is_managed_restricted.map(|r| !*r),
+        Decoration::new(
+            FlexBox::column()
+                .width(Length::Fill)
+                .gap(6.0)
+                .child(
+                    Text::new(t(state, |s| s.exclusions_header))
+                        .font_size(11.0)
+                        .font_weight(FontWeight::SemiBold)
+                        .color(palette::CYAN_RX),
+                )
+                .child(
+                    FlexBox::row()
+                        .width(Length::Fill)
+                        .align_items(AlignItems::Center)
+                        .gap(6.0)
+                        .child(
+                            Dropdown::new(
+                                state.new_exclusion_kind.clone(),
+                                vec![
+                                    "app_path".into(),
+                                    "folder_prefix".into(),
+                                    "finding_kind".into(),
+                                    "peer_ip".into(),
+                                ],
+                            )
+                            .width(126.0),
+                        )
+                        .flex_child(
+                            TextEdit::new(&state.new_exclusion_pattern)
+                                .placeholder(t(state, |s| s.exclusion_placeholder)),
+                            1.0,
+                        )
+                        .child(
+                            Button::new(t(state, |s| s.btn_add_exclusion))
+                                .font_size(11.0)
+                                .on_clicked({
+                                    let s = state.clone();
+                                    move || s.submit_exclusion()
+                                }),
+                        ),
+                )
+                .child(
+                    Decoration::new(
+                        FlexBox::column()
+                            .width(Length::Fill)
+                            .height(64.0)
+                            .flex_child(exclusions_list, 1.0),
+                    )
+                    .background(palette::BG_WINDOW),
+                ),
+        )
+        .padding(8.0)
+        .background(palette::BG_SURFACE)
+        .border_radius(8.0)
+        .border_width(1.0)
+        .border_color(palette::BORDER_SUBTLE),
+    );
+
     FlexBox::column()
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1542,7 +2123,9 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
         .child(shields_card)
         .child(threat_intel_card)
         .child(log_header)
+        .child(detail_card)
         .flex_child(findings_list, 1.0)
+        .child(exclusions_card)
 }
 
 fn trust_color(level: TrustLevel) -> Color {
@@ -1859,7 +2442,15 @@ fn build_processes_tab(state: &UiState) -> impl IntoNode {
                             .font_weight(FontWeight::SemiBold)
                             .on_clicked(move || {
                                 let p = row_end.get().clone();
-                                s_end.terminate_process(&p);
+                                if *s_end.is_managed_restricted.get() {
+                                    s_end.notify_admin_required();
+                                } else {
+                                    s_end.request_confirm(PendingConfirm::EndProcess {
+                                        pid: p.pid,
+                                        create_time: p.create_time,
+                                        name: p.name,
+                                    });
+                                }
                             }),
                     ),
             )

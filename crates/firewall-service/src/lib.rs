@@ -8,6 +8,7 @@ pub mod filescan;
 pub mod forensics;
 pub mod intrusion;
 pub mod ipc_server;
+pub mod logging;
 pub mod managed;
 pub mod monitor;
 pub mod service_scm;

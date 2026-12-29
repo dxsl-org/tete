@@ -2,10 +2,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use firewall_ipc::{
-    format_rate, AlertPrompt, AppTrafficRow, AppUsageSummary, AutorunEntry, BandwidthRing,
-    ClientRequest, ClientRole, ConnectionSnapshot, FirewallRule, HistoryWindow, HourlyBucketPoint,
-    ProcessRow, RuleAction, RuleDirection, RuleTarget, SecurityFinding, ServerEvent, ServiceMode,
-    StorageMode, SystemResources, TrustLevel,
+    format_rate, AlertPrompt, AppTrafficRow, AppUsageSummary, AutoBlockedIpEntry, AutorunEntry,
+    BandwidthRing, BlockedTrafficEvent, ClientRequest, ClientRole, ConnectionSnapshot,
+    ExclusionKind, FirewallExclusion, FirewallRule, HistoryWindow, HourlyBucketPoint,
+    NetworkProfile, ProcessRow, RuleAction, RuleDirection, RuleTarget, SecurityFinding,
+    ServerEvent, ServiceMode, StorageMode, SystemResources, TrustLevel,
 };
 use lipos::prelude::*;
 use lipos::signal::SubscriptionHandle;
@@ -38,11 +39,27 @@ pub enum AppSortCol {
     Status,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirm {
+    PurgeWfp,
+    DeleteRule {
+        id: i64,
+        label: String,
+    },
+    EndProcess {
+        pid: u32,
+        create_time: u64,
+        name: String,
+    },
+    EnableLockdown,
+}
+
 #[derive(Clone)]
 pub enum UiAction {
     SendRequest(ClientRequest),
     ElevateService,
     UnlockAdminConsole,
+    InstallPersonalProtection,
     InstallManagedProtection,
     /// First-run screen answered: `Install` runs the managed installer, `Temporary` is saved
     /// to prefs and starts the elevated service.
@@ -177,7 +194,27 @@ pub struct UiState {
     pub zero_leak_whitelist: Signal<bool>,
     pub block_doh_bypass: Signal<bool>,
     pub auto_block_threats: Signal<bool>,
+    pub auto_block_heuristics: Signal<bool>,
+    pub network_profile: Signal<NetworkProfile>,
+    pub public_strict_enabled: Signal<bool>,
+    pub learning_mode_until: Signal<Option<i64>>,
+    pub learning_mode_active: Computed<bool>,
     pub managed_mode: Signal<bool>,
+    pub pending_confirm: Signal<Option<PendingConfirm>>,
+    pub has_pending_confirm: Computed<bool>,
+    pub confirm_prompt_text: Computed<String>,
+    pub raw_drops: Rc<RefCell<Vec<BlockedTrafficEvent>>>,
+    pub drops_model: Signal<ModelRc<BlockedTrafficEvent>>,
+    pub quarantined_apps_model: Signal<ModelRc<String>>,
+    pub auto_blocked_ips_model: Signal<ModelRc<AutoBlockedIpEntry>>,
+    pub exclusions_model: Signal<ModelRc<FirewallExclusion>>,
+    pub new_exclusion_kind: Signal<String>,
+    pub new_exclusion_pattern: Signal<String>,
+    pub selected_finding: Signal<Option<SecurityFinding>>,
+    pub has_selected_finding: Computed<bool>,
+    pub selected_finding_header: Computed<String>,
+    pub selected_finding_meta: Computed<String>,
+    pub selected_finding_detail: Computed<String>,
     pub client_role: Signal<ClientRole>,
     pub is_managed_restricted: Signal<bool>,
     pub storage_mode: Signal<StorageMode>,
@@ -231,10 +268,15 @@ pub struct UiState {
     pub connections_model: Signal<ModelRc<ConnectionSnapshot>>,
     pub selected_conn_row: Signal<i32>,
 
+    pub raw_rules: Rc<RefCell<Vec<FirewallRule>>>,
     pub rules_model: Signal<ModelRc<FirewallRule>>,
+    pub rule_search: Signal<String>,
     pub new_rule_target: Signal<String>,
     pub new_rule_kind: Signal<String>,
     pub new_rule_dir: Signal<String>,
+    pub new_rule_port: Signal<String>,
+    pub new_rule_proto: Signal<String>,
+    pub new_rule_duration: Signal<String>,
 
     pub history_window: Signal<HistoryWindow>,
     pub last_history_meta: Rc<RefCell<Option<HistoryMeta>>>,
@@ -280,6 +322,55 @@ impl UiState {
         // `set_setup_context` for the real window.
         let is_installed = Signal::new(true);
         let setup_choice: Signal<Option<SetupChoice>> = Signal::new(None);
+        let pending_confirm: Signal<Option<PendingConfirm>> = Signal::new(None);
+        let has_pending_confirm = pending_confirm.map(|p| p.is_some());
+        let confirm_prompt_text = pending_confirm.zip(&lang).map(|(p, l)| match p {
+            None => String::new(),
+            Some(PendingConfirm::PurgeWfp) => match l {
+                Lang::En => "Confirm: Remove ALL firewall rules & reset WFP filters?".into(),
+                Lang::Vi => "Xác nhận: Xóa TOÀN BỘ luật tường lửa và đặt lại WFP filter?".into(),
+            },
+            Some(PendingConfirm::DeleteRule { label, .. }) => match l {
+                Lang::En => format!("Confirm: Delete rule '{label}'?"),
+                Lang::Vi => format!("Xác nhận: Xóa luật '{label}'?"),
+            },
+            Some(PendingConfirm::EndProcess { pid, name, .. }) => match l {
+                Lang::En => format!("Confirm: Terminate process '{name}' (PID {pid})?"),
+                Lang::Vi => format!("Xác nhận: Kết thúc tiến trình '{name}' (PID {pid})?"),
+            },
+            Some(PendingConfirm::EnableLockdown) => match l {
+                Lang::En => {
+                    "Confirm: Enable Lockdown (blocks ALL non-loopback network traffic)?".into()
+                }
+                Lang::Vi => {
+                    "Xác nhận: Bật Khóa toàn bộ (chặn MỌI kết nối mạng trừ localhost)?".into()
+                }
+            },
+        });
+
+        let selected_finding: Signal<Option<SecurityFinding>> = Signal::new(None);
+        let has_selected_finding = selected_finding.map(|f| f.is_some());
+        let selected_finding_header = selected_finding.zip(&lang).map(|(opt, l)| match opt {
+            None => String::new(),
+            Some(f) => format!(
+                "[{}] {} (PID {}) -> {}",
+                crate::i18n::finding_badge_label(*l, f.kind),
+                f.app_name,
+                f.pid,
+                f.target
+            ),
+        });
+        let selected_finding_meta = selected_finding.map(|opt| match opt {
+            None => String::new(),
+            Some(f) => format!("{} • PID {}", f.app_path, f.pid),
+        });
+        let selected_finding_detail = selected_finding.zip(&lang).map(|(opt, l)| match opt {
+            None => String::new(),
+            Some(f) => crate::i18n::translate_backend_reason(*l, &f.detail),
+        });
+
+        let learning_mode_until: Signal<Option<i64>> = Signal::new(None);
+        let learning_mode_active = learning_mode_until.map(|opt| opt.is_some());
 
         let state = Self {
             lang: lang.clone(),
@@ -312,7 +403,27 @@ impl UiState {
             zero_leak_whitelist: Signal::new(false),
             block_doh_bypass: Signal::new(false),
             auto_block_threats: Signal::new(true),
+            auto_block_heuristics: Signal::new(false),
+            network_profile: Signal::new(NetworkProfile::HomePrivate),
+            public_strict_enabled: Signal::new(false),
+            learning_mode_until,
+            learning_mode_active,
             managed_mode: Signal::new(false),
+            pending_confirm,
+            has_pending_confirm,
+            confirm_prompt_text,
+            raw_drops: Rc::new(RefCell::new(Vec::new())),
+            drops_model: Signal::new(ModelRc::new(VecModel::default())),
+            quarantined_apps_model: Signal::new(ModelRc::new(VecModel::default())),
+            auto_blocked_ips_model: Signal::new(ModelRc::new(VecModel::default())),
+            exclusions_model: Signal::new(ModelRc::new(VecModel::default())),
+            new_exclusion_kind: Signal::new("app_path".into()),
+            new_exclusion_pattern: Signal::new(String::new()),
+            selected_finding,
+            has_selected_finding,
+            selected_finding_header,
+            selected_finding_meta,
+            selected_finding_detail,
             client_role: Signal::new(ClientRole::Admin),
             is_managed_restricted: Signal::new(false),
             storage_mode: Signal::new(StorageMode::PortableExeDir),
@@ -365,10 +476,15 @@ impl UiState {
             connections_model: Signal::new(ModelRc::new(VecModel::default())),
             selected_conn_row: Signal::new(-1),
 
+            raw_rules: Rc::new(RefCell::new(Vec::new())),
             rules_model: Signal::new(ModelRc::new(VecModel::default())),
+            rule_search: Signal::new(String::new()),
             new_rule_target: Signal::new(String::new()),
             new_rule_kind: Signal::new(s.rule_kind_domain.to_string()),
             new_rule_dir: Signal::new(s.rule_dir_both.to_string()),
+            new_rule_port: Signal::new(String::new()),
+            new_rule_proto: Signal::new("Any".into()),
+            new_rule_duration: Signal::new("Permanent".into()),
 
             history_window: Signal::new(HistoryWindow::Today),
             last_history_meta: Rc::new(RefCell::new(None)),
@@ -565,12 +681,19 @@ impl UiState {
                 zero_leak_whitelist,
                 block_doh_bypass,
                 auto_block_threats,
+                auto_block_heuristics,
+                network_profile,
+                learning_mode_until,
                 managed_mode,
                 client_role,
                 storage_mode,
                 storage_dir,
                 threat_intel_count,
                 findings,
+                exclusions,
+                recent_drops,
+                quarantined_apps,
+                auto_blocked_ips,
                 rules,
                 pending_alerts,
                 history_today,
@@ -586,6 +709,11 @@ impl UiState {
                 self.zero_leak_whitelist.set(zero_leak_whitelist);
                 self.block_doh_bypass.set(block_doh_bypass);
                 self.auto_block_threats.set(auto_block_threats);
+                self.auto_block_heuristics.set(auto_block_heuristics);
+                self.network_profile.set(network_profile);
+                self.public_strict_enabled
+                    .set(network_profile == NetworkProfile::PublicStrict);
+                self.learning_mode_until.set(learning_mode_until);
                 self.managed_mode.set(managed_mode);
                 self.client_role.set(client_role);
                 self.storage_mode.set(storage_mode);
@@ -611,7 +739,17 @@ impl UiState {
                     *self.latest_threat_finding.borrow_mut() = Some(first_hi);
                     self.sync_threat_warning_banner();
                 }
-                self.rules_model.set(ModelRc::new(VecModel::from(rules)));
+                self.exclusions_model
+                    .set(ModelRc::new(VecModel::from(exclusions)));
+                *self.raw_drops.borrow_mut() = recent_drops.clone();
+                self.drops_model
+                    .set(ModelRc::new(VecModel::from(recent_drops)));
+                self.quarantined_apps_model
+                    .set(ModelRc::new(VecModel::from(quarantined_apps)));
+                self.auto_blocked_ips_model
+                    .set(ModelRc::new(VecModel::from(auto_blocked_ips)));
+                *self.raw_rules.borrow_mut() = rules;
+                self.rebuild_rules_view();
                 *self.pending_alerts.borrow_mut() = pending_alerts;
                 self.sync_alert_banner();
                 self.update_history(HistoryWindow::Today, history_today, hourly_today);
@@ -633,17 +771,23 @@ impl UiState {
                         .set(format!("↓ {}", format_rate(total_rx_bps)));
                     self.total_tx_text
                         .set(format!("↑ {}", format_rate(total_tx_bps)));
-                    self.apps_dirty.set(false);
-                    self.conns_dirty.set(false);
                     self.refresh_active_summary();
-                    self.rebuild_filtered_views();
+                    if *self.active_tab.get() == 0 {
+                        self.apps_dirty.set(false);
+                        self.conns_dirty.set(false);
+                        self.rebuild_filtered_views();
+                    } else {
+                        self.apps_dirty.set(true);
+                        self.conns_dirty.set(true);
+                    }
                 } else {
                     self.apps_dirty.set(true);
                     self.conns_dirty.set(true);
                 }
             }
             ServerEvent::RulesUpdated { rules } => {
-                self.rules_model.set(ModelRc::new(VecModel::from(rules)));
+                *self.raw_rules.borrow_mut() = rules;
+                self.rebuild_rules_view();
             }
             ServerEvent::AlertRaised { alert } => {
                 {
@@ -667,6 +811,9 @@ impl UiState {
                 zero_leak_whitelist,
                 block_doh_bypass,
                 auto_block_threats,
+                auto_block_heuristics,
+                network_profile,
+                learning_mode_until,
                 managed_mode,
             } => {
                 self.alert_mode.set(alert_mode);
@@ -675,10 +822,64 @@ impl UiState {
                 self.zero_leak_whitelist.set(zero_leak_whitelist);
                 self.block_doh_bypass.set(block_doh_bypass);
                 self.auto_block_threats.set(auto_block_threats);
+                self.auto_block_heuristics.set(auto_block_heuristics);
+                self.network_profile.set(network_profile);
+                self.public_strict_enabled
+                    .set(network_profile == NetworkProfile::PublicStrict);
+                self.learning_mode_until.set(learning_mode_until);
                 self.managed_mode.set(managed_mode);
                 let restricted = managed_mode && !self.client_role.get().is_admin();
                 self.is_managed_restricted.set(restricted);
                 self.emit(UiAction::ManagedLockChanged(restricted));
+            }
+            ServerEvent::ExclusionsUpdated { exclusions } => {
+                self.exclusions_model
+                    .set(ModelRc::new(VecModel::from(exclusions)));
+            }
+            ServerEvent::RulesExported { json } => {
+                let dir = self.storage_dir.get().clone();
+                let target_path = if dir.is_empty() {
+                    std::env::temp_dir().join("rules_export.json")
+                } else {
+                    std::path::PathBuf::from(dir).join("rules_export.json")
+                };
+                if let Some(parent) = target_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let msg = match std::fs::write(&target_path, json) {
+                    Ok(()) => match lang {
+                        Lang::En => format!("Exported rules to {}", target_path.display()),
+                        Lang::Vi => format!("Đã xuất luật ra {}", target_path.display()),
+                    },
+                    Err(e) => match lang {
+                        Lang::En => format!("Failed to write export file: {e}"),
+                        Lang::Vi => format!("Không ghi được tệp xuất luật: {e}"),
+                    },
+                };
+                self.status_banner.set(msg.clone());
+                self.emit(UiAction::ShowToast {
+                    message: msg,
+                    kind: ToastKind::Success,
+                });
+            }
+            ServerEvent::BlockedTrafficRaised { event } => {
+                let mut list = self.raw_drops.borrow_mut();
+                list.insert(0, event);
+                if list.len() > 200 {
+                    list.truncate(200);
+                }
+                let snap = list.clone();
+                drop(list);
+                self.drops_model.set(ModelRc::new(VecModel::from(snap)));
+            }
+            ServerEvent::ActiveBlocksUpdated {
+                quarantined_apps,
+                auto_blocked_ips,
+            } => {
+                self.quarantined_apps_model
+                    .set(ModelRc::new(VecModel::from(quarantined_apps)));
+                self.auto_blocked_ips_model
+                    .set(ModelRc::new(VecModel::from(auto_blocked_ips)));
             }
             ServerEvent::SecurityFindingRaised { finding } => {
                 let toast_kind = if finding.severity == firewall_ipc::TrustLevel::HighRisk {
@@ -918,8 +1119,59 @@ impl UiState {
                 zero_leak_whitelist: *self.zero_leak_whitelist.get(),
                 block_doh_bypass: *self.block_doh_bypass.get(),
                 auto_block_threats: *self.auto_block_threats.get(),
+                auto_block_heuristics: *self.auto_block_heuristics.get(),
             },
         ));
+    }
+
+    pub fn request_confirm(&self, action: PendingConfirm) {
+        self.pending_confirm.set(Some(action));
+    }
+
+    pub fn cancel_confirm(&self) {
+        if matches!(
+            *self.pending_confirm.get(),
+            Some(PendingConfirm::EnableLockdown)
+        ) {
+            self.lockdown_mode.set(false);
+        }
+        self.pending_confirm.set(None);
+    }
+
+    pub fn confirm_pending(&self) {
+        let Some(action) = self.pending_confirm.get().clone() else {
+            return;
+        };
+        self.pending_confirm.set(None);
+        match action {
+            PendingConfirm::PurgeWfp => {
+                self.emit(UiAction::SendRequest(ClientRequest::PurgeAllWfpFilters));
+            }
+            PendingConfirm::DeleteRule { id, .. } => {
+                self.emit(UiAction::SendRequest(ClientRequest::DeleteRule {
+                    rule_id: id,
+                }));
+            }
+            PendingConfirm::EndProcess {
+                pid, create_time, ..
+            } => {
+                self.emit(UiAction::SendRequest(ClientRequest::TerminateProcess {
+                    pid,
+                    create_time,
+                }));
+            }
+            PendingConfirm::EnableLockdown => {
+                self.emit(UiAction::SendRequest(ClientRequest::SetLockdown {
+                    enabled: true,
+                }));
+            }
+        }
+    }
+
+    pub fn clear_blocked_traffic(&self) {
+        self.raw_drops.borrow_mut().clear();
+        self.drops_model.set(ModelRc::new(VecModel::default()));
+        self.emit(UiAction::SendRequest(ClientRequest::ClearBlockedTraffic));
     }
 
     pub fn set_proc_sort(&self, col: ProcSortCol) {
@@ -1118,12 +1370,110 @@ impl UiState {
         self.emit(UiAction::SendRequest(ClientRequest::UpdateRulePack));
     }
 
+    /// Toggle 24-hour Learning Mode (silently allows unseen clean apps, suppresses popups).
+    pub fn toggle_learning_mode(&self) {
+        let hours = if self.learning_mode_until.get().is_some() {
+            None
+        } else {
+            Some(24)
+        };
+        self.emit(UiAction::SendRequest(ClientRequest::SetLearningMode {
+            hours,
+        }));
+    }
+
+    /// Opt-in manual update check against GitHub Releases (never automatic).
+    pub fn check_for_updates(&self) {
+        self.emit(UiAction::ShowToast {
+            message: tr(self.current_lang()).toast_checking_updates.into(),
+            kind: ToastKind::Success,
+        });
+        self.emit(UiAction::SendRequest(ClientRequest::CheckForUpdates));
+    }
+
     pub fn clear_findings(&self) {
         self.raw_findings.borrow_mut().clear();
         *self.latest_threat_finding.borrow_mut() = None;
+        self.selected_finding.set(None);
         self.sync_findings_model();
         self.sync_threat_warning_banner();
         self.emit(UiAction::SendRequest(ClientRequest::ClearSecurityFindings));
+    }
+
+    pub fn rebuild_rules_view(&self) {
+        let q = self.rule_search.get().trim().to_lowercase();
+        let filtered: Vec<FirewallRule> = self
+            .raw_rules
+            .borrow()
+            .iter()
+            .filter(|r| {
+                if q.is_empty() {
+                    true
+                } else {
+                    r.target.value_str().to_lowercase().contains(&q)
+                        || r.note.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                }
+            })
+            .cloned()
+            .collect();
+        self.rules_model.set(ModelRc::new(VecModel::from(filtered)));
+    }
+
+    pub fn submit_exclusion(&self) {
+        let pattern = self.new_exclusion_pattern.get().trim().to_string();
+        if pattern.is_empty() {
+            return;
+        }
+        let kind = ExclusionKind::from_db_str(self.new_exclusion_kind.get().trim())
+            .unwrap_or(ExclusionKind::AppPath);
+        self.emit(UiAction::SendRequest(ClientRequest::AddExclusion {
+            kind,
+            pattern,
+            note: Some("Added from Security tab".into()),
+        }));
+        self.new_exclusion_pattern.set(String::new());
+    }
+
+    pub fn ignore_finding_app(&self, finding: &SecurityFinding) {
+        if !is_valid_app_rule_path(&finding.app_path) {
+            return;
+        }
+        self.emit(UiAction::SendRequest(ClientRequest::AddExclusion {
+            kind: ExclusionKind::AppPath,
+            pattern: finding.app_path.clone(),
+            note: Some(format!(
+                "Ignored from finding: {}",
+                finding.kind.badge_label()
+            )),
+        }));
+    }
+
+    pub fn import_rules_from_export_file(&self) {
+        let lang = self.current_lang();
+        let dir = self.storage_dir.get().clone();
+        let path = if dir.is_empty() {
+            std::env::temp_dir().join("rules_export.json")
+        } else {
+            std::path::PathBuf::from(dir).join("rules_export.json")
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(rules_json) => {
+                self.emit(UiAction::SendRequest(ClientRequest::ImportRules {
+                    rules_json,
+                }));
+            }
+            Err(e) => {
+                let msg = match lang {
+                    Lang::En => format!("Could not read {}: {e}", path.display()),
+                    Lang::Vi => format!("Không đọc được {}: {e}", path.display()),
+                };
+                self.status_banner.set(msg.clone());
+                self.emit(UiAction::ShowToast {
+                    message: msg,
+                    kind: ToastKind::Warning,
+                });
+            }
+        }
     }
 
     pub fn dismiss_threat_warning(&self) {
@@ -1147,6 +1497,9 @@ impl UiState {
                     action: RuleAction::Block,
                     direction: RuleDirection::Both,
                     note: Some(format!("Blocked inbound attacker: {}", finding.detail)),
+                    remote_port: None,
+                    protocol: None,
+                    expires_at: None,
                 }));
             } else {
                 let msg = match self.current_lang() {
@@ -1268,6 +1621,43 @@ impl UiState {
             "Inbound" | "Chiều đến" => RuleDirection::Inbound,
             _ => RuleDirection::Both,
         };
+        let remote_port = {
+            let p = self.new_rule_port.get().trim().to_string();
+            if p.is_empty() {
+                None
+            } else {
+                match p.parse::<u16>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        let msg = match lang {
+                            Lang::En => format!("Invalid port: '{p}'"),
+                            Lang::Vi => format!("Cổng không hợp lệ: '{p}'"),
+                        };
+                        self.emit(UiAction::ShowToast {
+                            message: msg,
+                            kind: ToastKind::Warning,
+                        });
+                        return;
+                    }
+                }
+            }
+        };
+        let protocol = match self.new_rule_proto.get().as_str() {
+            "TCP" => Some(6u8),
+            "UDP" => Some(17u8),
+            _ => None,
+        };
+        let expires_at = {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            match self.new_rule_duration.get().as_str() {
+                "15 min" => Some(now + 900),
+                "1 hour" => Some(now + 3600),
+                _ => None,
+            }
+        };
         match kind.as_str() {
             "IP / CIDR" => {
                 if !firewall_service::wfp::is_valid_ip_or_cidr(&target_raw) {
@@ -1289,6 +1679,9 @@ impl UiState {
                     action,
                     direction: dir,
                     note: None,
+                    remote_port,
+                    protocol,
+                    expires_at,
                 }));
             }
             "App (.exe)" | "Ứng dụng (.exe)" => {
@@ -1335,10 +1728,14 @@ impl UiState {
                     action,
                     direction: dir,
                     note: None,
+                    remote_port,
+                    protocol,
+                    expires_at,
                 }));
             }
         }
         self.new_rule_target.set(String::new());
+        self.new_rule_port.set(String::new());
     }
 
     pub fn block_selected_connection_ip(&self) {
@@ -1364,6 +1761,9 @@ impl UiState {
                 action: RuleAction::Block,
                 direction: RuleDirection::Both,
                 note: conn.remote_hostname.clone(),
+                remote_port: None,
+                protocol: None,
+                expires_at: None,
             }));
         }
     }

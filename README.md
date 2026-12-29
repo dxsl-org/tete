@@ -3,20 +3,12 @@
 Visual firewall and behaviour monitor for Windows, written in Rust. It runs fully in user mode
 (no kernel driver) and fully offline.
 
-- **Firewall**: per-app, domain, IP/CIDR rules on the Windows Filtering Platform (WFP), Alert
-  Mode for new apps, lockdown kill-switch, strict whitelist, DoH/DoT bypass shield. The WFP
-  session is dynamic, so a crash never leaves orphan filters behind.
-- **Live monitor**: per-app traffic graph, sockets, reverse DNS, hourly traffic history (SQLite WAL).
-- **Threat detection**: DNS DGA/tunnelling, C2 beaconing, exfiltration (EWMA + CUSUM), LAN
-  sweeps, ARP spoofing, inbound port scans/brute force, bind shells, homograph phishing domains,
-  suspicious command lines, DLL side-loading, unbacked RWX memory.
-- **Processes & resources**: CPU/RAM/I/O per process, resource-hog and leak detection, process
-  risk scoring, terminate / block network.
-- **Startup & persistence**: Run keys, services, drivers, scheduled tasks, Winlogon, IFEO… with
-  Authenticode checks.
-- **File IOCs**: SHA-256 hash lists (optional MalwareBazaar feed) and a built-in, dependency-light
-  YARA-lite engine scanning only running images and autostart files. The signature-base rule pack
-  is optional and downloaded on request from [dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules).
+- **Firewall**: per-app, domain, IP/CIDR, and composite/timed rules (optional remote port, TCP/UDP protocol, expiry) on the Windows Filtering Platform (WFP), Alert Mode (`Allow Once` / `Allow` / `Block`), **24h Learning Mode**, **Public Wi-Fi Strict** profile (blocks unsolicited inbound), lockdown kill-switch, strict Zero-Leak whitelist, DoH/DoT bypass shield, rule search, JSON export/import, and a live blocked-traffic log with 1-click un-quarantine / IP unblock. The WFP session is dynamic, so a crash never leaves orphan filters behind.
+- **Live monitor**: per-app traffic graph, sockets, reverse DNS, hourly traffic history (SQLite WAL), rolling diagnostic logs (`<data dir>\logs\`).
+- **Threat detection**: DNS DGA/tunnelling, C2 beaconing, exfiltration (EWMA + CUSUM), LAN sweeps, ARP spoofing, inbound port scans/brute force, bind shells, homograph phishing domains, suspicious command lines, DLL side-loading, unbacked RWX/RX memory, and **Credential Vault Guard** (local Kernel-File ETW detection for unauthorized access to browser vaults, crypto wallets, and SSH/cloud keys). Includes false-positive **Exclusions** and a finding detail inspector.
+- **Processes & resources**: CPU/RAM/I/O per process, resource-hog and leak detection, process risk scoring, terminate / block network.
+- **Startup & persistence**: Run keys, services, demand-start drivers (with offline LOLDrivers hash check), scheduled tasks, Winlogon, IFEO, COM hijacks, WMI subscriptions, PowerShell profiles, and browser extensions — with Authenticode checks (including cached offline CRL/Disallowed CTL checks).
+- **File IOCs & opt-in updates**: SHA-256 hash lists (optional MalwareBazaar feed) and a built-in, dependency-light YARA-lite engine scanning only running images and autostart files. The signature-base rule pack is optional and downloaded on request from [dxsl-org/tete-rules](https://github.com/dxsl-org/tete-rules) (SHA-256 sidecar verified when published, with an optional pinned ECDSA P-256 slot). A manual **Check for Updates** button checks GitHub Releases only when clicked.
 
 Tete Security is a firewall with behaviour detection, not an antivirus: it does not scan drives,
 on-access file writes or process memory.
@@ -35,7 +27,7 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | `crates/firewall-ui` | `tete.exe`: native UI ([Lipos](https://github.com/dxsl-org/lipos)) + tray; falls back to an unprivileged monitor when the service is not running |
 | `crates/firewall-ipc` | Named-pipe protocol shared by both (`\\.\pipe\TeteV1`, NDJSON) |
 | `crates/firewall-service/data` | `seed_hashes.bin` (embedded hash seed) and its source list; a local `yara_pack.bin` for development (git-ignored) |
-| `tools/` | `package_release.py`, `build_seed_hashes.py` |
+| `tools/` | `package_release.py`, `build_seed_hashes.py`, `installer/tete-security.iss` (Inno Setup template), `winget/dxsl-org.TeteSecurity.yaml` (winget manifest template) |
 
 ## Build
 
@@ -107,20 +99,27 @@ for approval, checks the signatures, then packages the signed files.
    - **Install (recommended)**: one UAC prompt, then Tete Security is copied to `C:\Program Files\Tete`
      (standard users can only read it), keeps its data in `C:\ProgramData\Tete` and runs as
      the auto-start `TeteService`. Protection survives closing the window, signing out and
-     restarting. The extracted folder can be deleted afterwards.
+     restarting. Existing portable/`%LOCALAPPDATA%` rules, history, and threat feeds are migrated
+     automatically, and upgrades swap binaries atomically.
+     - Use **`--install-personal`** for your own PC (24/7 service without locking you into Managed
+       Block-Only mode; also used by `tools/installer/tete-security.iss`).
+     - Use **`--install-managed`** to lock Standard Users into Managed Block-Only mode.
    - **Run temporarily**: Tete Security runs from the extracted folder until you close it, sign out or
      restart; a banner says so and offers *Install* later.
-3. To update, extract the new zip and run `tete-service.exe --install-managed` (or *Install*
-   in the UI); rules and history in `C:\ProgramData\Tete` are kept.
-4. To remove: *Settings › Apps › Tete Security (Managed) › Uninstall* (asks for an administrator). It
+3. To update, extract the new zip and run `tete-service.exe --install-personal` (or
+   `--install-managed` for locked deployments); rules and history in `C:\ProgramData\Tete` are kept.
+4. To remove: *Settings › Apps › Tete Security › Uninstall* (asks for an administrator). It
    stops the service, removes every Tete Security WFP filter and deletes `C:\Program Files\Tete`;
    delete `C:\ProgramData\Tete` too if you do not want to keep the rules.
+
+Packaging templates: [`tools/installer/tete-security.iss`](tools/installer/tete-security.iss) (Inno Setup 6) and [`tools/winget/dxsl-org.TeteSecurity.yaml`](tools/winget/dxsl-org.TeteSecurity.yaml) (winget manifest template).
 
 ## Command line
 
 ```sh
 tete.exe                                  # UI; first run offers Install / Run temporarily
-tete-service.exe --install-managed        # install to C:\Program Files\Tete + auto-start service
+tete-service.exe --install-personal       # install 24/7 personal service (no Managed User lock)
+tete-service.exe --install-managed        # install to C:\Program Files\Tete + Managed User lock
 tete-service.exe --uninstall-managed      # full removal (also in Settings › Apps)
 tete-service.exe --daemon                 # service in the foreground (Administrator), portable
 tete-service.exe --install-service        # register the service in place (Program Files only)

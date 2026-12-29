@@ -45,6 +45,9 @@ mod tests {
             zero_leak_whitelist: false,
             block_doh_bypass: true,
             auto_block_threats: true,
+            auto_block_heuristics: false,
+            network_profile: firewall_ipc::NetworkProfile::HomePrivate,
+            learning_mode_until: None,
             managed_mode: false,
             client_role: ClientRole::Admin,
             storage_mode: StorageMode::PortableExeDir,
@@ -62,6 +65,10 @@ mod tests {
                 detail: "RITA C2 beacon score=0.91".into(),
                 auto_blocked: true,
             }],
+            exclusions: vec![],
+            recent_drops: vec![],
+            quarantined_apps: vec![],
+            auto_blocked_ips: vec![],
             rules: vec![],
             pending_alerts: vec![AlertPrompt {
                 alert_id: 7,
@@ -227,6 +234,18 @@ mod tests {
         state.emit(UiAction::SendRequest(ClientRequest::QueryHistory {
             window: HistoryWindow::Days7,
         }));
+
+        // Phase 4: Learning Mode toggle & manual opt-in update check.
+        state.toggle_learning_mode();
+        assert!(dispatched.borrow().iter().any(|a| matches!(
+            a,
+            UiAction::SendRequest(ClientRequest::SetLearningMode { hours: Some(24) })
+        )));
+        state.check_for_updates();
+        assert!(dispatched
+            .borrow()
+            .iter()
+            .any(|a| matches!(a, UiAction::SendRequest(ClientRequest::CheckForUpdates))));
     }
 
     #[test]
@@ -416,12 +435,19 @@ mod tests {
             zero_leak_whitelist: false,
             block_doh_bypass: true,
             auto_block_threats: true,
+            auto_block_heuristics: false,
+            network_profile: firewall_ipc::NetworkProfile::HomePrivate,
+            learning_mode_until: None,
             managed_mode: true,
             client_role: ClientRole::StandardUser,
             storage_mode: StorageMode::LocalAppDataFallback,
             storage_dir: r"C:\Users\User\AppData\Local\Tete".into(),
             threat_intel_count: 10,
             findings: vec![],
+            exclusions: vec![],
+            recent_drops: vec![],
+            quarantined_apps: vec![],
+            auto_blocked_ips: vec![],
             rules: vec![FirewallRule {
                 id: 1,
                 target: RuleTarget::Domain {
@@ -433,6 +459,10 @@ mod tests {
                 created_at: 1_750_000_000,
                 note: None,
                 locked_by_admin: true,
+                hit_count: 0,
+                remote_port: None,
+                protocol: None,
+                expires_at: None,
             }],
             pending_alerts: vec![],
             history_today: vec![],
@@ -688,12 +718,19 @@ mod tests {
             zero_leak_whitelist: false,
             block_doh_bypass: false,
             auto_block_threats: true,
+            auto_block_heuristics: false,
+            network_profile: firewall_ipc::NetworkProfile::HomePrivate,
+            learning_mode_until: None,
             managed_mode: true,
             client_role: ClientRole::Admin,
             storage_mode: StorageMode::ManagedProgramData,
             storage_dir: r"C:\ProgramData\Tete".into(),
             threat_intel_count: 0,
             findings: vec![],
+            exclusions: vec![],
+            recent_drops: vec![],
+            quarantined_apps: vec![],
+            auto_blocked_ips: vec![],
             rules: vec![],
             pending_alerts: vec![],
             history_today: vec![],

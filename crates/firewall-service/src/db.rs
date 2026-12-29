@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use firewall_ipc::{
-    AppUsageSummary, FirewallRule, HistoryWindow, HourlyBucketPoint, RuleAction, RuleDirection,
-    RuleTarget, StorageMode,
+    AppUsageSummary, ExclusionKind, FirewallExclusion, FirewallRule, HistoryWindow,
+    HourlyBucketPoint, NetworkProfile, RuleAction, RuleDirection, RuleTarget, SecurityFinding,
+    SecurityFindingKind, StorageMode, TrustLevel,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
@@ -19,7 +20,10 @@ pub struct ServiceSettings {
     pub zero_leak_whitelist: bool,
     pub block_doh_bypass: bool,
     pub auto_block_threats: bool,
+    pub auto_block_heuristics: bool,
     pub managed_mode: bool,
+    pub network_profile: NetworkProfile,
+    pub learning_mode_until: Option<i64>,
 }
 
 impl Default for ServiceSettings {
@@ -31,7 +35,10 @@ impl Default for ServiceSettings {
             zero_leak_whitelist: false,
             block_doh_bypass: false,
             auto_block_threats: true,
+            auto_block_heuristics: false,
             managed_mode: false,
+            network_profile: NetworkProfile::HomePrivate,
+            learning_mode_until: None,
         }
     }
 }
@@ -175,9 +182,34 @@ impl FirewallDb {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS security_findings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_unix INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                app_path TEXT NOT NULL,
+                app_name TEXT NOT NULL,
+                pid INTEGER NOT NULL,
+                target TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                auto_blocked INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_security_findings_ts
+                ON security_findings(timestamp_unix);
+
+            CREATE TABLE IF NOT EXISTS exclusions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                note TEXT,
+                created_at INTEGER NOT NULL,
+                UNIQUE(kind, pattern)
+            );
             ",
         )?;
-        // Idempotent column migrations for Binary Mutation Guard & Managed Admin Rule Locks.
+        // Idempotent column migrations for Binary Mutation Guard, Managed Admin Rule Locks & Composite Rules.
         let _ = self
             .conn
             .execute("ALTER TABLE known_apps ADD COLUMN sha256 TEXT", []);
@@ -187,6 +219,17 @@ impl FirewallDb {
         );
         let _ = self.conn.execute(
             "ALTER TABLE firewall_rules ADD COLUMN locked_by_admin INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE firewall_rules ADD COLUMN remote_port INTEGER",
+            [],
+        );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE firewall_rules ADD COLUMN protocol INTEGER", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE firewall_rules ADD COLUMN expires_at INTEGER",
             [],
         );
         // Deduplicate any legacy case-colliding rule / known_app rows so case-insensitive
@@ -224,15 +267,178 @@ impl FirewallDb {
         Ok(())
     }
 
-    /// Delete hourly usage rows older than 90 days and trigger a passive WAL checkpoint
-    /// so `firewall.db` and `firewall.db-wal` remain bounded over months of uptime.
+    /// Delete hourly usage rows older than 90 days, findings older than 30 days (cap 2,000),
+    /// stale pending `known_apps` older than 30 days, and run a passive WAL checkpoint so
+    /// `firewall.db` and `firewall.db-wal` remain bounded over months of uptime.
     pub fn prune_old_history(&self, now_unix: i64) {
         let cutoff = now_unix.saturating_sub(90 * 86_400);
+        let findings_cutoff = now_unix.saturating_sub(30 * 86_400);
         let _ = self.conn.execute(
             "DELETE FROM traffic_hourly WHERE bucket_hour_utc < ?1",
             params![cutoff],
         );
+        let _ = self.conn.execute(
+            "DELETE FROM security_findings WHERE timestamp_unix < ?1",
+            params![findings_cutoff],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM security_findings WHERE id NOT IN (
+                SELECT id FROM security_findings ORDER BY timestamp_unix DESC, id DESC LIMIT 2000
+            )",
+            [],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM known_apps WHERE decision = 'pending' AND last_seen < ?1",
+            params![findings_cutoff],
+        );
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+
+    pub fn insert_finding(&self, finding: &SecurityFinding) -> rusqlite::Result<i64> {
+        let kind_json =
+            serde_json::to_string(&finding.kind).unwrap_or_else(|_| "\"SuspiciousProcess\"".into());
+        let sev_json =
+            serde_json::to_string(&finding.severity).unwrap_or_else(|_| "\"Suspicious\"".into());
+        self.conn.execute(
+            "
+            INSERT INTO security_findings (timestamp_unix, kind, severity, app_path, app_name, pid, target, detail, auto_blocked)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ",
+            params![
+                finding.timestamp_unix,
+                kind_json,
+                sev_json,
+                finding.app_path,
+                finding.app_name,
+                finding.pid as i64,
+                finding.target,
+                finding.detail,
+                if finding.auto_blocked { 1i64 } else { 0i64 },
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn load_recent_findings(&self, limit: usize) -> rusqlite::Result<Vec<SecurityFinding>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT id, timestamp_unix, kind, severity, app_path, app_name, pid, target, detail, auto_blocked
+            FROM security_findings
+            ORDER BY timestamp_unix DESC, id DESC
+            LIMIT ?1
+            ",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let id: i64 = row.get(0)?;
+            let timestamp_unix: i64 = row.get(1)?;
+            let kind_s: String = row.get(2)?;
+            let sev_s: String = row.get(3)?;
+            let app_path: String = row.get(4)?;
+            let app_name: String = row.get(5)?;
+            let pid: i64 = row.get(6)?;
+            let target: String = row.get(7)?;
+            let detail: String = row.get(8)?;
+            let auto_blocked_i: i64 = row.get(9)?;
+            let kind: SecurityFindingKind =
+                serde_json::from_str(&kind_s).unwrap_or(SecurityFindingKind::SuspiciousProcess);
+            let severity: TrustLevel =
+                serde_json::from_str(&sev_s).unwrap_or(TrustLevel::Suspicious);
+            Ok(SecurityFinding {
+                id: id.max(0) as u64,
+                timestamp_unix,
+                kind,
+                severity,
+                app_path,
+                app_name,
+                pid: pid.max(0) as u32,
+                target,
+                detail,
+                auto_blocked: auto_blocked_i != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_findings(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM security_findings", [])?;
+        Ok(())
+    }
+
+    pub fn prune_expired_rules(&self, now_unix: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM firewall_rules WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            params![now_unix],
+        )
+    }
+
+    pub fn list_exclusions(&self) -> rusqlite::Result<Vec<FirewallExclusion>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, kind, pattern, note, created_at FROM exclusions ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let kind_s: String = row.get(1)?;
+            let pattern: String = row.get(2)?;
+            let note: Option<String> = row.get(3)?;
+            let created_at: i64 = row.get(4)?;
+            let kind = ExclusionKind::from_db_str(&kind_s).unwrap_or(ExclusionKind::AppPath);
+            Ok(FirewallExclusion {
+                id,
+                kind,
+                pattern,
+                note,
+                created_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_exclusion(
+        &self,
+        kind: ExclusionKind,
+        pattern: &str,
+        note: Option<String>,
+    ) -> rusqlite::Result<FirewallExclusion> {
+        let clean = match kind {
+            ExclusionKind::AppPath | ExclusionKind::FolderPrefix => normalize_rule_path(pattern),
+            _ => pattern.trim().to_string(),
+        };
+        let now = now_unix();
+        self.conn.execute(
+            "
+            INSERT INTO exclusions (kind, pattern, note, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(kind, pattern) DO UPDATE SET note = COALESCE(excluded.note, exclusions.note)
+            ",
+            params![kind.as_str(), clean, note, now],
+        )?;
+        self.conn.query_row(
+            "SELECT id, kind, pattern, note, created_at FROM exclusions WHERE kind = ?1 AND pattern = ?2",
+            params![kind.as_str(), clean],
+            |row| {
+                Ok(FirewallExclusion {
+                    id: row.get(0)?,
+                    kind,
+                    pattern: row.get(2)?,
+                    note: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            },
+        )
+    }
+
+    pub fn remove_exclusion(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM exclusions WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     pub fn journal_mode(&self) -> rusqlite::Result<String> {
@@ -303,9 +509,42 @@ impl FirewallDb {
         note: Option<String>,
         locked_by_admin: bool,
     ) -> rusqlite::Result<FirewallRule> {
+        self.add_rule_with_details(
+            target,
+            action,
+            direction,
+            note,
+            locked_by_admin,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rule_with_details(
+        &self,
+        target: &RuleTarget,
+        action: RuleAction,
+        direction: RuleDirection,
+        note: Option<String>,
+        locked_by_admin: bool,
+        remote_port: Option<u16>,
+        protocol: Option<u8>,
+        expires_at: Option<i64>,
+    ) -> rusqlite::Result<FirewallRule> {
         let tx = self.conn.unchecked_transaction()?;
-        let rule =
-            add_rule_with_lock_in_conn(&tx, target, action, direction, note, locked_by_admin)?;
+        let rule = add_rule_with_details_in_conn(
+            &tx,
+            target,
+            action,
+            direction,
+            note,
+            locked_by_admin,
+            remote_port,
+            protocol,
+            expires_at,
+        )?;
         tx.commit()?;
         Ok(rule)
     }
@@ -338,7 +577,7 @@ impl FirewallDb {
     pub fn list_rules(&self) -> rusqlite::Result<Vec<FirewallRule>> {
         let mut stmt = self.conn.prepare_cached(
             "
-            SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin
+            SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin, remote_port, protocol, expires_at
             FROM firewall_rules
             ORDER BY id DESC
             ",
@@ -489,7 +728,12 @@ impl FirewallDb {
                 "zero_leak_whitelist" => settings.zero_leak_whitelist = b,
                 "block_doh_bypass" => settings.block_doh_bypass = b,
                 "auto_block_threats" => settings.auto_block_threats = b,
+                "auto_block_heuristics" => settings.auto_block_heuristics = b,
                 "managed_mode" => settings.managed_mode = b,
+                "network_profile" => settings.network_profile = NetworkProfile::from_db_str(&v),
+                "learning_mode_until" => {
+                    settings.learning_mode_until = v.parse::<i64>().ok().filter(|&ts| ts > 0);
+                }
                 _ => {}
             }
         }
@@ -504,6 +748,7 @@ impl FirewallDb {
             ("zero_leak_whitelist", settings.zero_leak_whitelist),
             ("block_doh_bypass", settings.block_doh_bypass),
             ("auto_block_threats", settings.auto_block_threats),
+            ("auto_block_heuristics", settings.auto_block_heuristics),
             ("managed_mode", settings.managed_mode),
         ];
         let tx = self.conn.unchecked_transaction()?;
@@ -517,6 +762,16 @@ impl FirewallDb {
             for (k, v) in pairs {
                 stmt.execute(params![k, if v { "1" } else { "0" }])?;
             }
+            stmt.execute(params![
+                "network_profile",
+                settings.network_profile.as_str()
+            ])?;
+            let learning_val = settings
+                .learning_mode_until
+                .filter(|&ts| ts > 0)
+                .map(|ts| ts.to_string())
+                .unwrap_or_else(|| "0".into());
+            stmt.execute(params!["learning_mode_until", learning_val])?;
         }
         tx.commit()?;
         Ok(())
@@ -694,8 +949,35 @@ fn add_rule_with_lock_in_conn(
     note: Option<String>,
     locked_by_admin: bool,
 ) -> rusqlite::Result<FirewallRule> {
+    add_rule_with_details_in_conn(
+        conn,
+        target,
+        action,
+        direction,
+        note,
+        locked_by_admin,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_rule_with_details_in_conn(
+    conn: &Connection,
+    target: &RuleTarget,
+    action: RuleAction,
+    direction: RuleDirection,
+    note: Option<String>,
+    locked_by_admin: bool,
+    remote_port: Option<u16>,
+    protocol: Option<u8>,
+    expires_at: Option<i64>,
+) -> rusqlite::Result<FirewallRule> {
     let now = now_unix();
     let locked_i: i64 = if locked_by_admin { 1 } else { 0 };
+    let port_i: Option<i64> = remote_port.map(i64::from);
+    let proto_i: Option<i64> = protocol.map(i64::from);
     let (kind, value) = normalize_target(target);
 
     let existing: Option<(i64, i64)> = conn
@@ -721,8 +1003,11 @@ fn add_rule_with_lock_in_conn(
                 direction = ?3,
                 enabled = 1,
                 note = COALESCE(?4, note),
-                locked_by_admin = CASE WHEN ?5 = 1 THEN 1 ELSE locked_by_admin END
-            WHERE id = ?6
+                locked_by_admin = CASE WHEN ?5 = 1 THEN 1 ELSE locked_by_admin END,
+                remote_port = ?6,
+                protocol = ?7,
+                expires_at = ?8
+            WHERE id = ?9
             ",
             params![
                 value,
@@ -730,6 +1015,9 @@ fn add_rule_with_lock_in_conn(
                 direction.as_str(),
                 note,
                 locked_i,
+                port_i,
+                proto_i,
+                expires_at,
                 id
             ],
         )?;
@@ -737,17 +1025,28 @@ fn add_rule_with_lock_in_conn(
     } else {
         conn.execute(
             "
-            INSERT INTO firewall_rules (target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin)
-            VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+            INSERT INTO firewall_rules (target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin, remote_port, protocol, expires_at)
+            VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10)
             ",
-            params![kind, value, action.as_str(), direction.as_str(), now, note, locked_i],
+            params![
+                kind,
+                value,
+                action.as_str(),
+                direction.as_str(),
+                now,
+                note,
+                locked_i,
+                port_i,
+                proto_i,
+                expires_at
+            ],
         )?;
         conn.last_insert_rowid()
     };
 
     conn.query_row(
         "
-        SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin
+        SELECT id, target_kind, target_value, action, direction, enabled, created_at, note, locked_by_admin, remote_port, protocol, expires_at
         FROM firewall_rules
         WHERE id = ?1
         ",
@@ -813,6 +1112,15 @@ fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<FirewallRule> {
     let created_at: i64 = row.get(6)?;
     let note: Option<String> = row.get(7)?;
     let locked_i: i64 = row.get(8).unwrap_or(0);
+    let remote_port: Option<u16> = row
+        .get::<_, Option<i64>>(9)
+        .unwrap_or(None)
+        .and_then(|v| u16::try_from(v).ok());
+    let protocol: Option<u8> = row
+        .get::<_, Option<i64>>(10)
+        .unwrap_or(None)
+        .and_then(|v| u8::try_from(v).ok());
+    let expires_at: Option<i64> = row.get::<_, Option<i64>>(11).unwrap_or(None);
 
     let target = match kind.as_str() {
         "app" => RuleTarget::App { app_path: value },
@@ -831,6 +1139,10 @@ fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<FirewallRule> {
         created_at,
         note,
         locked_by_admin: locked_i != 0,
+        hit_count: 0,
+        remote_port,
+        protocol,
+        expires_at,
     })
 }
 
@@ -1253,6 +1565,81 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining_ancient, 0);
+
+        // 3. Settings auto_block_heuristics defaults to false and roundtrips
+        let mut settings = db.get_settings().unwrap();
+        assert!(!settings.auto_block_heuristics);
+        assert!(settings.auto_block_threats);
+        settings.auto_block_heuristics = true;
+        db.set_settings(settings).unwrap();
+        assert!(db.get_settings().unwrap().auto_block_heuristics);
+
+        // 4. Persisted security_findings insert / load / prune / clear
+        let f_recent = SecurityFinding {
+            id: 0,
+            timestamp_unix: now,
+            kind: SecurityFindingKind::DnsDga,
+            severity: TrustLevel::Suspicious,
+            app_path: r"C:\Apps\Demo.exe".into(),
+            app_name: "Demo.exe".into(),
+            pid: 1234,
+            target: "xkqz12345.biz".into(),
+            detail: "High entropy".into(),
+            auto_blocked: false,
+        };
+        let f_old = SecurityFinding {
+            timestamp_unix: now - 40 * 86_400,
+            ..f_recent.clone()
+        };
+        db.insert_finding(&f_old).unwrap();
+        let inserted_id = db.insert_finding(&f_recent).unwrap();
+        assert!(inserted_id > 0);
+        db.prune_old_history(now);
+        let loaded = db.load_recent_findings(50).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].kind, SecurityFindingKind::DnsDga);
+        assert_eq!(loaded[0].target, "xkqz12345.biz");
+        db.clear_findings().unwrap();
+        assert!(db.load_recent_findings(50).unwrap().is_empty());
+
+        // 5. Phase 3: composite rules, expiry pruning, network profile, and exclusions CRUD
+        let timed = db
+            .add_rule_with_details(
+                &RuleTarget::Ip {
+                    ip: "203.0.113.55".into(),
+                },
+                RuleAction::Block,
+                RuleDirection::Outbound,
+                Some("Temp port block".into()),
+                false,
+                Some(443),
+                Some(6),
+                Some(now - 5),
+            )
+            .unwrap();
+        assert_eq!(timed.remote_port, Some(443));
+        assert_eq!(timed.protocol, Some(6));
+        assert_eq!(db.prune_expired_rules(now).unwrap(), 1);
+
+        let mut st = db.get_settings().unwrap();
+        assert_eq!(st.network_profile, NetworkProfile::HomePrivate);
+        st.network_profile = NetworkProfile::PublicStrict;
+        db.set_settings(st).unwrap();
+        assert_eq!(
+            db.get_settings().unwrap().network_profile,
+            NetworkProfile::PublicStrict
+        );
+
+        let ex = db
+            .add_exclusion(
+                ExclusionKind::FolderPrefix,
+                r"D:\Projects\target",
+                Some("dev".into()),
+            )
+            .unwrap();
+        assert_eq!(db.list_exclusions().unwrap().len(), 1);
+        db.remove_exclusion(ex.id).unwrap();
+        assert!(db.list_exclusions().unwrap().is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

@@ -62,6 +62,7 @@ const WEIGHT_QUARANTINE_BLOCK: u8 = 13;
 const WEIGHT_EXPLICIT_BLOCK: u8 = 12;
 const WEIGHT_EXPLICIT_ALLOW: u8 = 10;
 const WEIGHT_DOH_SHIELD: u8 = 9;
+const WEIGHT_PUBLIC_INBOUND_BLOCK: u8 = 5;
 const WEIGHT_WHITELIST_BOOTSTRAP: u8 = 4;
 const WEIGHT_WHITELIST_DEFAULT_BLOCK: u8 = 3;
 
@@ -99,7 +100,15 @@ pub struct WfpProtectionOptions {
     pub lockdown: bool,
     pub zero_leak_whitelist: bool,
     pub block_doh_bypass: bool,
+    pub public_strict: bool,
     pub auto_blocked_ips: Vec<IpAddr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockFilterMeta {
+    pub rule_id: Option<i64>,
+    pub reason: String,
+    pub is_zero_leak: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -109,11 +118,14 @@ pub struct WfpDropEvent {
     pub protocol: Protocol,
     pub remote_addr: IpAddr,
     pub remote_port: u16,
+    pub rule_id: Option<i64>,
+    pub reason: String,
+    pub is_zero_leak: bool,
 }
 
 #[derive(Default)]
 struct NetEventShared {
-    whitelist_filter_ids: HashSet<u64>,
+    block_filters: HashMap<u64, BlockFilterMeta>,
     drops: VecDeque<WfpDropEvent>,
     nt_drive_map: Vec<(String, String)>,
     last_drive_refresh: Option<Instant>,
@@ -195,9 +207,9 @@ unsafe extern "system" fn net_event_callback4(
         let Ok(mut shared) = net_event_shared().lock() else {
             return;
         };
-        if !shared.whitelist_filter_ids.contains(&filter_id) {
+        let Some(meta) = shared.block_filters.get(&filter_id).cloned() else {
             return;
-        }
+        };
 
         // Decode UTF-16 appId blob (NT device path) without assuming 2-byte pointer alignment.
         let app_blob = ev.header.appId;
@@ -258,15 +270,17 @@ unsafe extern "system" fn net_event_callback4(
             0
         };
 
-        // Deduplicate pending drops per app_path so one noisy app cannot evict other apps.
-        if shared
-            .drops
-            .iter()
-            .any(|d| d.app_path.eq_ignore_ascii_case(&app_path))
-        {
+        // Deduplicate pending drops per (app_path, remote_addr, remote_port, is_zero_leak)
+        // so one noisy app cannot evict other drops.
+        if shared.drops.iter().any(|d| {
+            d.app_path.eq_ignore_ascii_case(&app_path)
+                && d.remote_addr == remote_addr
+                && d.remote_port == remote_port
+                && d.is_zero_leak == meta.is_zero_leak
+        }) {
             return;
         }
-        if shared.drops.len() >= 256 {
+        if shared.drops.len() >= 512 {
             shared.drops.pop_front();
         }
         shared.drops.push_back(WfpDropEvent {
@@ -275,6 +289,9 @@ unsafe extern "system" fn net_event_callback4(
             protocol,
             remote_addr,
             remote_port,
+            rule_id: meta.rule_id,
+            reason: meta.reason,
+            is_zero_leak: meta.is_zero_leak,
         });
     }));
 }
@@ -396,6 +413,7 @@ pub struct WfpEngine {
     active_filter_ids: Vec<u64>,
     quarantine_filter_ids: HashMap<String, Vec<u64>>,
     auto_ip_filter_ids: HashMap<IpAddr, Vec<u64>>,
+    session_allow_filter_ids: HashMap<String, Vec<u64>>,
     persistent: bool,
 }
 
@@ -672,6 +690,7 @@ impl WfpEngine {
                 active_filter_ids,
                 quarantine_filter_ids: HashMap::new(),
                 auto_ip_filter_ids: HashMap::new(),
+                session_allow_filter_ids: HashMap::new(),
                 persistent,
             })
         }
@@ -687,11 +706,13 @@ impl WfpEngine {
     }
 
     /// Atomically replace all active WFP filters inside a single transaction to match
-    /// SQLite rules, Alert Mode quarantined apps, Zero-Leak Whitelist, DoH Shield, and Lockdown.
+    /// SQLite rules, Alert Mode quarantined apps, session-only Allow apps, Zero-Leak Whitelist,
+    /// DoH Shield, and Lockdown.
     pub fn sync_rules(
         &mut self,
         rules: &[FirewallRule],
         quarantine_apps: &HashSet<String>,
+        session_allow_apps: &HashSet<String>,
         options: &WfpProtectionOptions,
         resolved_domains: &HashMap<String, Vec<IpAddr>>,
     ) -> Result<usize, WfpError> {
@@ -701,9 +722,10 @@ impl WfpEngine {
                 FwpmTransactionBegin0(self.handle, 0),
             )?;
 
-            let mut whitelist_ids = HashSet::new();
+            let mut new_block_filters: HashMap<u64, BlockFilterMeta> = HashMap::new();
             let mut new_quarantine_ids: HashMap<String, Vec<u64>> = HashMap::new();
             let mut new_auto_ip_ids: HashMap<IpAddr, Vec<u64>> = HashMap::new();
+            let mut new_session_allow_ids: HashMap<String, Vec<u64>> = HashMap::new();
             let outcome = (|| -> Result<Vec<u64>, WfpError> {
                 // 1. Delete previously installed filters.
                 for id in &self.active_filter_ids {
@@ -722,6 +744,7 @@ impl WfpEngine {
                 // strictly overriding Allow rules (10), DoH Shield (9), and Whitelist bootstrap (4).
                 if options.lockdown {
                     for layer in layers_for_direction(RuleDirection::Both) {
+                        let start = new_ids.len();
                         self.add_unconditional_filter(
                             layer,
                             RuleAction::Block,
@@ -729,13 +752,21 @@ impl WfpEngine {
                             "Tete Lockdown Block All",
                             &mut new_ids,
                         )?;
+                        for &id in &new_ids[start..] {
+                            new_block_filters.insert(
+                                id,
+                                BlockFilterMeta {
+                                    rule_id: None,
+                                    reason: "Lockdown (Block All)".into(),
+                                    is_zero_leak: false,
+                                },
+                            );
+                        }
                     }
                 }
 
                 // 4. Zero-Leak Strict Whitelist: blocks unknown traffic on the VERY FIRST packet (weight 3).
                 if options.zero_leak_whitelist {
-                    // Scope bootstrap DNS/DHCP strictly to svchost.exe + UDP at weight 4 (strictly below
-                    // Lockdown/Quarantine/Block so blocked malware can never abuse ports 53/67/68).
                     self.add_whitelist_bootstrap_filters(&mut new_ids)?;
 
                     for layer in [
@@ -749,7 +780,14 @@ impl WfpEngine {
                             "Tete Zero-Leak Whitelist Default Outbound Block",
                             &mut [],
                         )?;
-                        whitelist_ids.insert(id);
+                        new_block_filters.insert(
+                            id,
+                            BlockFilterMeta {
+                                rule_id: None,
+                                reason: "Zero-Leak Whitelist (outbound)".into(),
+                                is_zero_leak: true,
+                            },
+                        );
                         new_ids.push(id);
                     }
                     for layer in [
@@ -763,6 +801,14 @@ impl WfpEngine {
                             "Tete Zero-Leak Whitelist Default Inbound Block",
                             &mut [],
                         )?;
+                        new_block_filters.insert(
+                            id,
+                            BlockFilterMeta {
+                                rule_id: None,
+                                reason: "Zero-Leak Whitelist (inbound)".into(),
+                                is_zero_leak: true,
+                            },
+                        );
                         new_ids.push(id);
                     }
                 }
@@ -772,6 +818,7 @@ impl WfpEngine {
                 if options.block_doh_bypass {
                     for &resolver_ip in PUBLIC_DOH_RESOLVER_IPS {
                         for port in [443u16, 853] {
+                            let start = new_ids.len();
                             self.add_ip_and_port_block(
                                 resolver_ip,
                                 port,
@@ -779,7 +826,43 @@ impl WfpEngine {
                                 &format!("Tete DoH Shield: {resolver_ip}:{port}"),
                                 &mut new_ids,
                             )?;
+                            for &id in &new_ids[start..] {
+                                new_block_filters.insert(
+                                    id,
+                                    BlockFilterMeta {
+                                        rule_id: None,
+                                        reason: format!("DoH Shield ({resolver_ip}:{port})"),
+                                        is_zero_leak: false,
+                                    },
+                                );
+                            }
                         }
+                    }
+                }
+
+                // 5b. Public Wi-Fi Strict profile: default-block unsolicited inbound connections
+                // at weight 5 (below Explicit Allow 10, above Whitelist Bootstrap 4).
+                if options.public_strict && !options.zero_leak_whitelist {
+                    for layer in [
+                        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                    ] {
+                        let id = self.add_filter_raw(
+                            layer,
+                            RuleAction::Block,
+                            WEIGHT_PUBLIC_INBOUND_BLOCK,
+                            "Tete Public Wi-Fi Strict Inbound Block",
+                            &mut [],
+                        )?;
+                        new_block_filters.insert(
+                            id,
+                            BlockFilterMeta {
+                                rule_id: None,
+                                reason: "Public Wi-Fi Strict (inbound block)".into(),
+                                is_zero_leak: false,
+                            },
+                        );
+                        new_ids.push(id);
                     }
                 }
 
@@ -795,6 +878,16 @@ impl WfpEngine {
                     ) {
                         tracing::warn!(%ip, error = %e, "Skipping WFP auto-blocked IP filter");
                     } else if new_ids.len() > start {
+                        for &id in &new_ids[start..] {
+                            new_block_filters.insert(
+                                id,
+                                BlockFilterMeta {
+                                    rule_id: None,
+                                    reason: format!("Auto-blocked IP ({ip})"),
+                                    is_zero_leak: false,
+                                },
+                            );
+                        }
                         new_auto_ip_ids.insert(*ip, new_ids[start..].to_vec());
                     }
                 }
@@ -811,7 +904,33 @@ impl WfpEngine {
                     ) {
                         tracing::warn!(%app_path, error = %e, "Skipping WFP quarantine filter for path");
                     } else if new_ids.len() > start {
+                        for &id in &new_ids[start..] {
+                            new_block_filters.insert(
+                                id,
+                                BlockFilterMeta {
+                                    rule_id: None,
+                                    reason: "Quarantined app".into(),
+                                    is_zero_leak: false,
+                                },
+                            );
+                        }
                         new_quarantine_ids.insert(app_path.clone(), new_ids[start..].to_vec());
+                    }
+                }
+
+                // 7b. Session-only "Allow Once" permits (weight 10, not persisted in SQLite).
+                for app_path in session_allow_apps {
+                    let start = new_ids.len();
+                    if let Err(e) = self.add_app_rule_filters(
+                        app_path,
+                        RuleAction::Allow,
+                        RuleDirection::Both,
+                        WEIGHT_EXPLICIT_ALLOW,
+                        &mut new_ids,
+                    ) {
+                        tracing::warn!(%app_path, error = %e, "Skipping WFP session-allow filter");
+                    } else if new_ids.len() > start {
+                        new_session_allow_ids.insert(app_path.clone(), new_ids[start..].to_vec());
                     }
                 }
 
@@ -821,43 +940,65 @@ impl WfpEngine {
                         RuleAction::Allow => WEIGHT_EXPLICIT_ALLOW,
                         RuleAction::Block => WEIGHT_EXPLICIT_BLOCK,
                     };
-                    match &rule.target {
+                    let start = new_ids.len();
+                    let label = match &rule.target {
                         RuleTarget::App { app_path } => {
-                            if let Err(e) = self.add_app_rule_filters(
+                            if let Err(e) = self.add_app_rule_filters_scoped(
                                 app_path,
                                 rule.action,
                                 rule.direction,
                                 weight,
+                                rule.remote_port,
+                                rule.protocol,
                                 &mut new_ids,
                             ) {
                                 tracing::warn!(%app_path, error = %e, "Skipping WFP app filter");
                             }
+                            format!("Rule #{} (App {:?})", rule.id, rule.action)
                         }
                         RuleTarget::Ip { ip } => {
-                            if let Err(e) = self.add_ip_string_filters(
+                            if let Err(e) = self.add_ip_string_filters_scoped(
                                 ip,
                                 rule.action,
                                 rule.direction,
                                 weight,
+                                rule.remote_port,
+                                rule.protocol,
                                 &mut new_ids,
                             ) {
                                 tracing::warn!(%ip, error = %e, "Skipping WFP IP/CIDR filter");
                             }
+                            format!("Rule #{} (IP {ip})", rule.id)
                         }
                         RuleTarget::Domain { domain } => {
                             if let Some(ips) = resolved_domains.get(&domain.to_lowercase()) {
                                 for addr in ips {
-                                    if let Err(e) = self.add_ip_string_filters(
+                                    if let Err(e) = self.add_ip_string_filters_scoped(
                                         &addr.to_string(),
                                         rule.action,
                                         rule.direction,
                                         weight,
+                                        rule.remote_port,
+                                        rule.protocol,
                                         &mut new_ids,
                                     ) {
                                         tracing::warn!(%domain, %addr, error = %e, "Skipping WFP domain IP filter");
                                     }
                                 }
                             }
+                            format!("Rule #{} (Domain {domain})", rule.id)
+                        }
+                    };
+                    if rule.action == RuleAction::Block {
+                        for &id in &new_ids[start..] {
+                            new_block_filters.insert(
+                                id,
+                                BlockFilterMeta {
+                                    rule_id: Some(rule.id),
+                                    reason: label.clone(),
+                                    is_zero_leak: false,
+                                },
+                            );
                         }
                     }
                 }
@@ -874,8 +1015,9 @@ impl WfpEngine {
                     self.active_filter_ids = new_ids;
                     self.quarantine_filter_ids = new_quarantine_ids;
                     self.auto_ip_filter_ids = new_auto_ip_ids;
+                    self.session_allow_filter_ids = new_session_allow_ids;
                     if let Ok(mut shared) = net_event_shared().lock() {
-                        shared.whitelist_filter_ids = whitelist_ids;
+                        shared.block_filters = new_block_filters;
                     }
                     Ok(self.active_filter_ids.len())
                 }
@@ -1002,6 +1144,35 @@ impl WfpEngine {
                     for ip in removed_ips {
                         self.auto_ip_filter_ids.remove(&ip);
                     }
+                    if let Ok(mut shared) = net_event_shared().lock() {
+                        for id in &deleted_ids {
+                            shared.block_filters.remove(id);
+                        }
+                        for (_, ids) in &added_app_entries {
+                            for &id in ids {
+                                shared.block_filters.insert(
+                                    id,
+                                    BlockFilterMeta {
+                                        rule_id: None,
+                                        reason: "Quarantined app".into(),
+                                        is_zero_leak: false,
+                                    },
+                                );
+                            }
+                        }
+                        for (ip, ids) in &added_ip_entries {
+                            for &id in ids {
+                                shared.block_filters.insert(
+                                    id,
+                                    BlockFilterMeta {
+                                        rule_id: None,
+                                        reason: format!("Auto-blocked IP ({ip})"),
+                                        is_zero_leak: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
                     for (app, ids) in added_app_entries {
                         self.active_filter_ids.extend_from_slice(&ids);
                         self.quarantine_filter_ids.insert(app, ids);
@@ -1033,6 +1204,11 @@ impl WfpEngine {
             }
             self.quarantine_filter_ids.clear();
             self.auto_ip_filter_ids.clear();
+            self.session_allow_filter_ids.clear();
+            if let Ok(mut shared) = net_event_shared().lock() {
+                shared.block_filters.clear();
+                shared.drops.clear();
+            }
             check_fwp(
                 "FwpmTransactionCommit0",
                 FwpmTransactionCommit0(self.handle),
@@ -1049,27 +1225,60 @@ impl WfpEngine {
         weight: u8,
         out_ids: &mut Vec<u64>,
     ) -> Result<(), WfpError> {
+        self.add_app_rule_filters_scoped(app_path, action, direction, weight, None, None, out_ids)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn add_app_rule_filters_scoped(
+        &self,
+        app_path: &str,
+        action: RuleAction,
+        direction: RuleDirection,
+        weight: u8,
+        remote_port: Option<u16>,
+        protocol: Option<u8>,
+        out_ids: &mut Vec<u64>,
+    ) -> Result<(), WfpError> {
         let wide_path = to_wide(app_path);
         let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
         let rc = FwpmGetAppIdFromFileName0(PCWSTR(wide_path.as_ptr()), &mut app_id);
         check_fwp("FwpmGetAppIdFromFileName0", rc)?;
 
         let result = (|| -> Result<(), WfpError> {
-            let mut condition = FWPM_FILTER_CONDITION0 {
+            let mut conds = Vec::with_capacity(3);
+            conds.push(FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_APP_ID,
                 matchType: FWP_MATCH_EQUAL,
                 conditionValue: FWP_CONDITION_VALUE0 {
                     r#type: FWP_BYTE_BLOB_TYPE,
                     Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
                 },
-            };
+            });
+            if let Some(proto) = protocol {
+                conds.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT8,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint8: proto },
+                    },
+                });
+            }
+            if let Some(port) = remote_port {
+                conds.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+                    },
+                });
+            }
 
             for layer in layers_for_direction(direction) {
                 let label = format!("Tete App {:?}: {app_path}", action);
-                let id = self.add_filter_raw(layer, action, weight, &label, &mut [condition])?;
+                let id = self.add_filter_raw(layer, action, weight, &label, &mut conds)?;
                 out_ids.push(id);
-                // Re-initialize copy for next loop iteration (Copy trait).
-                let _ = &mut condition;
             }
             Ok(())
         })();
@@ -1088,6 +1297,22 @@ impl WfpEngine {
         weight: u8,
         out_ids: &mut Vec<u64>,
     ) -> Result<(), WfpError> {
+        self.add_ip_string_filters_scoped(
+            ip_or_cidr, action, direction, weight, None, None, out_ids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn add_ip_string_filters_scoped(
+        &self,
+        ip_or_cidr: &str,
+        action: RuleAction,
+        direction: RuleDirection,
+        weight: u8,
+        remote_port: Option<u16>,
+        protocol: Option<u8>,
+        out_ids: &mut Vec<u64>,
+    ) -> Result<(), WfpError> {
         if let Some((addr, mask)) = parse_ipv4_cidr(ip_or_cidr) {
             let layers = match direction {
                 RuleDirection::Outbound => vec![FWPM_LAYER_ALE_AUTH_CONNECT_V4],
@@ -1098,15 +1323,46 @@ impl WfpEngine {
                 ],
             };
             for layer in layers {
-                self.add_ipv4_filter(
+                let mut v4 = FWP_V4_ADDR_AND_MASK { addr, mask };
+                let mut conds = Vec::with_capacity(3);
+                conds.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V4_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: &mut v4,
+                        },
+                    },
+                });
+                if let Some(proto) = protocol {
+                    conds.push(FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_UINT8,
+                            Anonymous: FWP_CONDITION_VALUE0_0 { uint8: proto },
+                        },
+                    });
+                }
+                if let Some(port) = remote_port {
+                    conds.push(FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_UINT16,
+                            Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+                        },
+                    });
+                }
+                let id = self.add_filter_raw(
                     layer,
-                    addr,
-                    mask,
                     action,
                     weight,
                     &format!("Tete IPv4 {:?}: {ip_or_cidr}", action),
-                    out_ids,
+                    &mut conds,
                 )?;
+                out_ids.push(id);
             }
         } else if let Some((addr, prefix)) = parse_ipv6_cidr(ip_or_cidr) {
             let layers = match direction {
@@ -1118,77 +1374,51 @@ impl WfpEngine {
                 ],
             };
             for layer in layers {
-                self.add_ipv6_filter(
-                    layer,
+                let mut v6 = FWP_V6_ADDR_AND_MASK {
                     addr,
-                    prefix,
+                    prefixLength: prefix,
+                };
+                let mut conds = Vec::with_capacity(3);
+                conds.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V6_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut v6,
+                        },
+                    },
+                });
+                if let Some(proto) = protocol {
+                    conds.push(FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_UINT8,
+                            Anonymous: FWP_CONDITION_VALUE0_0 { uint8: proto },
+                        },
+                    });
+                }
+                if let Some(port) = remote_port {
+                    conds.push(FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_UINT16,
+                            Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+                        },
+                    });
+                }
+                let id = self.add_filter_raw(
+                    layer,
                     action,
                     weight,
                     &format!("Tete IPv6 {:?}: {ip_or_cidr}", action),
-                    out_ids,
+                    &mut conds,
                 )?;
+                out_ids.push(id);
             }
         }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn add_ipv4_filter(
-        &self,
-        layer: GUID,
-        addr_host_order: u32,
-        mask_host_order: u32,
-        action: RuleAction,
-        weight: u8,
-        label: &str,
-        out_ids: &mut Vec<u64>,
-    ) -> Result<(), WfpError> {
-        let mut v4 = FWP_V4_ADDR_AND_MASK {
-            addr: addr_host_order,
-            mask: mask_host_order,
-        };
-        let mut cond = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_V4_ADDR_MASK,
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    v4AddrMask: &mut v4,
-                },
-            },
-        }];
-        let id = self.add_filter_raw(layer, action, weight, label, &mut cond)?;
-        out_ids.push(id);
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn add_ipv6_filter(
-        &self,
-        layer: GUID,
-        addr: [u8; 16],
-        prefix_length: u8,
-        action: RuleAction,
-        weight: u8,
-        label: &str,
-        out_ids: &mut Vec<u64>,
-    ) -> Result<(), WfpError> {
-        let mut v6 = FWP_V6_ADDR_AND_MASK {
-            addr,
-            prefixLength: prefix_length,
-        };
-        let mut cond = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_V6_ADDR_MASK,
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    v6AddrMask: &mut v6,
-                },
-            },
-        }];
-        let id = self.add_filter_raw(layer, action, weight, label, &mut cond)?;
-        out_ids.push(id);
         Ok(())
     }
 
@@ -1218,9 +1448,11 @@ impl WfpEngine {
         Ok(())
     }
 
-    /// Scoped DNS/DHCP/NDP bootstrap rules for Zero-Leak Whitelist Mode (weight 4):
-    /// restricted to `svchost.exe` + UDP (never TCP, never weight 15) so blocked malware
-    /// cannot exfiltrate over port 53/67/68.
+    /// Scoped DNS/DHCP/NTP/ICMP bootstrap rules for Zero-Leak Whitelist Mode (weight 4):
+    /// - DNS (UDP/TCP 53), DHCPv4/v6 (both outbound + inbound), NTP (UDP 123) strictly scoped
+    ///   to `svchost.exe` (never wildcarded if `svchost.exe` app ID lookup fails).
+    /// - ICMPv4 (PMTUD) and ICMPv6 (NDP) permitted for connectivity stability.
+    /// - `tete-service.exe` itself permitted outbound for opt-in feed/rule updates.
     unsafe fn add_whitelist_bootstrap_filters(
         &self,
         out_ids: &mut Vec<u64>,
@@ -1235,27 +1467,30 @@ impl WfpEngine {
                 && !svchost_app_id.is_null();
 
         let outcome = (|| -> Result<(), WfpError> {
-            let add_udp_port =
-                |layer: GUID, port: u16, ids: &mut Vec<u64>| -> Result<(), WfpError> {
-                    let mut conds = Vec::with_capacity(3);
-                    conds.push(FWPM_FILTER_CONDITION0 {
-                        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
-                        matchType: FWP_MATCH_EQUAL,
-                        conditionValue: FWP_CONDITION_VALUE0 {
-                            r#type: FWP_UINT8,
-                            Anonymous: FWP_CONDITION_VALUE0_0 { uint8: 17 }, // IPPROTO_UDP
+            if have_svchost {
+                let add_svchost_proto_port = |layer: GUID,
+                                              ip_proto: u8,
+                                              port: u16,
+                                              ids: &mut Vec<u64>|
+                 -> Result<(), WfpError> {
+                    let mut conds = [
+                        FWPM_FILTER_CONDITION0 {
+                            fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                            matchType: FWP_MATCH_EQUAL,
+                            conditionValue: FWP_CONDITION_VALUE0 {
+                                r#type: FWP_UINT8,
+                                Anonymous: FWP_CONDITION_VALUE0_0 { uint8: ip_proto },
+                            },
                         },
-                    });
-                    conds.push(FWPM_FILTER_CONDITION0 {
-                        fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
-                        matchType: FWP_MATCH_EQUAL,
-                        conditionValue: FWP_CONDITION_VALUE0 {
-                            r#type: FWP_UINT16,
-                            Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+                        FWPM_FILTER_CONDITION0 {
+                            fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                            matchType: FWP_MATCH_EQUAL,
+                            conditionValue: FWP_CONDITION_VALUE0 {
+                                r#type: FWP_UINT16,
+                                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+                            },
                         },
-                    });
-                    if have_svchost {
-                        conds.push(FWPM_FILTER_CONDITION0 {
+                        FWPM_FILTER_CONDITION0 {
                             fieldKey: FWPM_CONDITION_ALE_APP_ID,
                             matchType: FWP_MATCH_EQUAL,
                             conditionValue: FWP_CONDITION_VALUE0 {
@@ -1264,26 +1499,76 @@ impl WfpEngine {
                                     byteBlob: svchost_app_id,
                                 },
                             },
-                        });
-                    }
+                        },
+                    ];
+                    let proto_name = if ip_proto == 6 { "TCP" } else { "UDP" };
                     let id = self.add_filter_raw(
                         layer,
                         RuleAction::Allow,
                         WEIGHT_WHITELIST_BOOTSTRAP,
-                        &format!("Tete Whitelist Bootstrap UDP {port}"),
+                        &format!("Tete Whitelist Bootstrap {proto_name} {port}"),
                         &mut conds,
                     )?;
                     ids.push(id);
                     Ok(())
                 };
 
-            for port in [53u16, 67, 68] {
-                add_udp_port(FWPM_LAYER_ALE_AUTH_CONNECT_V4, port, out_ids)?;
+                // DNS (UDP + TCP 53) & NTP (UDP 123)
+                for layer in [
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                ] {
+                    add_svchost_proto_port(layer, 17, 53, out_ids)?;
+                    add_svchost_proto_port(layer, 6, 53, out_ids)?;
+                    add_svchost_proto_port(layer, 17, 123, out_ids)?;
+                }
+                // DHCPv4 (connect + recv_accept for broadcast offers)
+                for layer in [
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                ] {
+                    for port in [67u16, 68] {
+                        add_svchost_proto_port(layer, 17, port, out_ids)?;
+                    }
+                }
+                // DHCPv6 (connect + recv_accept for replies)
+                for layer in [
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                ] {
+                    for port in [546u16, 547] {
+                        add_svchost_proto_port(layer, 17, port, out_ids)?;
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    path = %svchost_path,
+                    "FwpmGetAppIdFromFileName0 failed for svchost.exe; skipping svchost-scoped bootstrap rules"
+                );
             }
-            for port in [53u16, 546, 547] {
-                add_udp_port(FWPM_LAYER_ALE_AUTH_CONNECT_V6, port, out_ids)?;
+
+            // Permit ICMPv4 (protocol 1) for PMTUD & ICMPv6 (protocol 58) for NDP.
+            for layer in [
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            ] {
+                let mut cond = [FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT8,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint8: 1 }, // IPPROTO_ICMP
+                    },
+                }];
+                let id = self.add_filter_raw(
+                    layer,
+                    RuleAction::Allow,
+                    WEIGHT_WHITELIST_BOOTSTRAP,
+                    "Tete Whitelist Bootstrap ICMPv4 PMTUD",
+                    &mut cond,
+                )?;
+                out_ids.push(id);
             }
-            // Permit ICMPv6 (protocol 58) for Neighbor Discovery (NDP) in Whitelist Mode.
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
@@ -1304,6 +1589,17 @@ impl WfpEngine {
                     &mut cond,
                 )?;
                 out_ids.push(id);
+            }
+
+            // Permit tete-service.exe itself outbound so opt-in feed/rule downloads work in Zero-Leak mode.
+            if let Ok(self_exe) = std::env::current_exe() {
+                let _ = self.add_app_rule_filters(
+                    &self_exe.to_string_lossy(),
+                    RuleAction::Allow,
+                    RuleDirection::Outbound,
+                    WEIGHT_WHITELIST_BOOTSTRAP,
+                    out_ids,
+                );
             }
             Ok(())
         })();
@@ -1475,6 +1771,10 @@ impl Drop for WfpEngine {
                     let _ = FwpmSubLayerDeleteByKey0(self.handle, &SUBLAYER_KEY);
                     let _ = FwpmProviderDeleteByKey0(self.handle, &PROVIDER_KEY);
                     let _ = FwpmTransactionCommit0(self.handle);
+                }
+                if let Ok(mut shared) = net_event_shared().lock() {
+                    shared.block_filters.clear();
+                    shared.drops.clear();
                 }
                 let _ = FwpmEngineClose0(self.handle);
             }

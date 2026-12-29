@@ -27,6 +27,11 @@ const KERNEL_PROCESS_PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_
 /// `WINEVENT_KEYWORD_PROCESS`: process start/stop only (no thread / image-load noise).
 const KERNEL_PROCESS_KEYWORD: u64 = 0x10;
 
+/// `Microsoft-Windows-Kernel-File` provider (FileCreate/Open = event 12).
+const KERNEL_FILE_PROVIDER: GUID = GUID::from_u128(0xedd08927_98cc_4e16_8d19_5e268a1e3e6f);
+/// `KERNEL_FILE_KEYWORD_CREATE` (low-volume file create/open events for Vault Guard).
+const KERNEL_FILE_KEYWORD_CREATE: u64 = 0x80;
+
 /// Dedicated user-mode real-time ETW trace session name.
 const SESSION_NAME: &str = "TeteNetTrace";
 
@@ -44,12 +49,28 @@ pub struct DnsQueryEvent {
     pub resolved_ips: Vec<IpAddr>,
 }
 
+#[derive(Debug, Clone)]
+pub struct StartedProcessEvent {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub image_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SensitiveFileEvent {
+    pub pid: u32,
+    pub file_path: String,
+    pub category: &'static str,
+}
+
 #[derive(Default)]
 struct SharedCounters {
     by_pid: Mutex<HashMap<u32, PidByteCounters>>,
     dns_events: Mutex<VecDeque<DnsQueryEvent>>,
-    /// PIDs of processes started since the last drain (bounded).
-    started_pids: Mutex<VecDeque<u32>>,
+    /// Processes started since the last drain (bounded).
+    started_processes: Mutex<VecDeque<StartedProcessEvent>>,
+    /// Sensitive credential/wallet/key file accesses since the last drain (bounded).
+    sensitive_files: Mutex<VecDeque<SensitiveFileEvent>>,
 }
 
 static ACTIVE_COUNTERS: OnceLock<Arc<SharedCounters>> = OnceLock::new();
@@ -81,6 +102,115 @@ fn build_properties(name_wide: &[u16]) -> Vec<u8> {
         );
     }
     buf
+}
+
+/// Classify a lowercase file path against high-value infostealer targets (browser vaults,
+/// crypto wallets, SSH/cloud credentials). Returns `None` for all other files.
+pub fn classify_sensitive_file_path(path_lower: &str) -> Option<&'static str> {
+    let is_browser_dir = path_lower.contains(r"\google\chrome\user data\")
+        || path_lower.contains(r"\microsoft\edge\user data\")
+        || path_lower.contains(r"\bravesoftware\brave-browser\user data\")
+        || path_lower.contains(r"\opera software\")
+        || path_lower.contains(r"\vivaldi\user data\")
+        || path_lower.contains(r"\mozilla\firefox\profiles\");
+    if is_browser_dir
+        && (path_lower.ends_with(r"\login data")
+            || path_lower.ends_with(r"\cookies")
+            || path_lower.ends_with(r"\local state")
+            || path_lower.ends_with(r"\logins.json")
+            || path_lower.ends_with(r"\key4.db")
+            || path_lower.ends_with(r"\cookies.sqlite")
+            || path_lower.ends_with(r"\web data"))
+    {
+        return Some("Browser Credentials/Cookies");
+    }
+
+    if path_lower.contains(r"\exodus\exodus.wallet\")
+        || path_lower.contains(r"\electrum\wallets\")
+        || path_lower.contains(r"\atomic\local storage\")
+        || path_lower.contains(r"\ethereum\keystore\")
+        || path_lower.contains(r"\metamask")
+    {
+        return Some("Crypto Wallet");
+    }
+
+    if path_lower.ends_with(r"\.ssh\id_rsa")
+        || path_lower.ends_with(r"\.ssh\id_ed25519")
+        || path_lower.ends_with(r"\.aws\credentials")
+        || path_lower.ends_with(r"\.kube\config")
+    {
+        return Some("SSH/Cloud Credentials");
+    }
+
+    None
+}
+
+/// Extract a trailing null-terminated UTF-16 path (containing `\`) from an ETW payload.
+fn extract_trailing_utf16_path(data: &[u8]) -> Option<String> {
+    // Kernel-File Event 12 (Create) ends with OpenPath (UTF-16LE, NUL-terminated).
+    let mut end = data.len();
+    if end < 8 {
+        return None;
+    }
+    if end % 2 == 1 {
+        end -= 1;
+    }
+    // Strip trailing NUL code units.
+    while end >= 2 && data[end - 2] == 0 && data[end - 1] == 0 {
+        end -= 2;
+    }
+    if end < 8 {
+        return None;
+    }
+    let mut start = end;
+    let mut scanned = 0usize;
+    while start >= 2 && scanned < 520 {
+        let unit = u16::from_le_bytes([data[start - 2], data[start - 1]]);
+        if unit == 0 {
+            break;
+        }
+        start -= 2;
+        scanned += 1;
+    }
+    if end - start < 10 {
+        return None;
+    }
+    let units: Vec<u16> = data[start..end]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let s = String::from_utf16(&units).ok()?;
+    (s.contains('\\') && s.len() >= 5).then_some(s)
+}
+
+/// Best-effort extract image path from Kernel-Process Event 1 payload (UTF-16LE or ASCII).
+fn extract_process_start_image(data: &[u8]) -> Option<String> {
+    if data.len() <= 24 {
+        return None;
+    }
+    if let Some(p) = extract_trailing_utf16_path(&data[24..]) {
+        if p.to_lowercase().ends_with(".exe") {
+            return Some(p);
+        }
+    }
+    let mut end = data.len();
+    while end > 24 && data[end - 1] == 0 {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 24 && data[start - 1] != 0 && end - start < 520 {
+        start -= 1;
+    }
+    if end > start {
+        if let Ok(s) = std::str::from_utf8(&data[start..end]) {
+            if s.to_lowercase().ends_with(".exe") && s.contains('\\') {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
@@ -120,14 +250,44 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
         }
 
         if provider == KERNEL_PROCESS_PROVIDER {
-            // ProcessStart: the new PID is the first payload field in every event version.
+            // ProcessStart: PID is at offset 0; creator process ID is EventHeader.ProcessId;
+            // best-effort capture ImageName so <250ms short-lived processes are never missed.
             if event_id == 1 {
                 let pid = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
-                if let Ok(mut q) = global_counters().started_pids.lock() {
+                let parent_pid = rec.EventHeader.ProcessId;
+                let image_path = extract_process_start_image(data);
+                if let Ok(mut q) = global_counters().started_processes.lock() {
                     if q.len() >= 4096 {
                         q.pop_front();
                     }
-                    q.push_back(pid);
+                    q.push_back(StartedProcessEvent {
+                        pid,
+                        parent_pid,
+                        image_path,
+                    });
+                }
+            }
+            return;
+        }
+
+        if provider == KERNEL_FILE_PROVIDER {
+            // FileCreate/Open (Event ID 12): Credential Vault Guard.
+            if event_id == 12 {
+                if let Some(raw_path) = extract_trailing_utf16_path(data) {
+                    let lower = raw_path.to_lowercase();
+                    if let Some(category) = classify_sensitive_file_path(&lower) {
+                        let accessor_pid = rec.EventHeader.ProcessId;
+                        if let Ok(mut q) = global_counters().sensitive_files.lock() {
+                            if q.len() >= 256 {
+                                q.pop_front();
+                            }
+                            q.push_back(SensitiveFileEvent {
+                                pid: accessor_pid,
+                                file_path: raw_path,
+                                category,
+                            });
+                        }
+                    }
                 }
             }
             return;
@@ -370,6 +530,23 @@ impl EtwNetworkCollector {
             tracing::debug!(code = proc_rc.0, "Kernel-Process ETW provider not enabled");
         }
 
+        // Best-effort Credential Vault Guard (FileCreate/Open keyword only — low volume).
+        let file_rc = unsafe {
+            EnableTraceEx2(
+                session_handle,
+                &KERNEL_FILE_PROVIDER,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+                4,
+                KERNEL_FILE_KEYWORD_CREATE,
+                0,
+                0,
+                None,
+            )
+        };
+        if file_rc != ERROR_SUCCESS {
+            tracing::debug!(code = file_rc.0, "Kernel-File ETW provider not enabled");
+        }
+
         let mut logger_name = to_wide(SESSION_NAME);
         let mut logfile = EVENT_TRACE_LOGFILEW {
             LoggerName: PWSTR(logger_name.as_mut_ptr()),
@@ -403,7 +580,10 @@ impl EtwNetworkCollector {
         if let Ok(mut q) = global_counters().dns_events.lock() {
             q.clear();
         }
-        if let Ok(mut q) = global_counters().started_pids.lock() {
+        if let Ok(mut q) = global_counters().started_processes.lock() {
+            q.clear();
+        }
+        if let Ok(mut q) = global_counters().sensitive_files.lock() {
             q.clear();
         }
 
@@ -471,10 +651,19 @@ impl EtwNetworkCollector {
         }
     }
 
-    /// Drain PIDs of processes started since the last call (Kernel-Process ProcessStart).
-    pub fn drain_started_pids(&self) -> Vec<u32> {
+    /// Drain processes started since the last call (Kernel-Process ProcessStart).
+    pub fn drain_started_processes(&self) -> Vec<StartedProcessEvent> {
         global_counters()
-            .started_pids
+            .started_processes
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// Drain sensitive credential/wallet/SSH-key file accesses since the last call.
+    pub fn drain_sensitive_files(&self) -> Vec<SensitiveFileEvent> {
+        global_counters()
+            .sensitive_files
             .lock()
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default()
@@ -545,5 +734,35 @@ mod tests {
             bad.extend_from_slice(&u.to_le_bytes());
         }
         assert!(parse_dns_etw_payload(&bad).is_none());
+    }
+
+    #[test]
+    fn classifies_infostealer_sensitive_paths() {
+        assert_eq!(
+            classify_sensitive_file_path(
+                r"c:\users\alice\appdata\local\google\chrome\user data\default\login data"
+            ),
+            Some("Browser Credentials/Cookies")
+        );
+        assert_eq!(
+            classify_sensitive_file_path(
+                r"c:\users\alice\appdata\roaming\mozilla\firefox\profiles\abc.default\key4.db"
+            ),
+            Some("Browser Credentials/Cookies")
+        );
+        assert_eq!(
+            classify_sensitive_file_path(
+                r"c:\users\alice\appdata\roaming\exodus\exodus.wallet\seed.seco"
+            ),
+            Some("Crypto Wallet")
+        );
+        assert_eq!(
+            classify_sensitive_file_path(r"c:\users\alice\.ssh\id_ed25519"),
+            Some("SSH/Cloud Credentials")
+        );
+        assert_eq!(
+            classify_sensitive_file_path(r"c:\projects\app\src\main.rs"),
+            None
+        );
     }
 }
