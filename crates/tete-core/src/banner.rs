@@ -37,8 +37,17 @@ pub fn render_logo_4e(use_color: bool) -> String {
     .join("\n")
 }
 
-/// Render the 4E shield paired with product name, version, and tagline for CLI output.
+/// Render the 4E shield paired with product name, version, and default Windows tagline.
 pub fn render_cli_banner(version: &str, use_color: bool) -> String {
+    render_cli_banner_with_subtitle(
+        version,
+        "User-Mode WFP Firewall & Behavior Monitor",
+        use_color,
+    )
+}
+
+/// Render the 4E shield paired with product name, version, and an OS-specific subtitle.
+pub fn render_cli_banner_with_subtitle(version: &str, subtitle: &str, use_color: bool) -> String {
     let logo = render_logo_4e(use_color);
     let mut lines: Vec<String> = logo.lines().map(ToOwned::to_owned).collect();
     let title = if use_color {
@@ -48,7 +57,7 @@ pub fn render_cli_banner(version: &str, use_color: bool) -> String {
     };
     if lines.len() >= 4 {
         lines[1].push_str(&format!("   {title}"));
-        lines[2].push_str("   User-Mode WFP Firewall & Behavior Monitor");
+        lines[2].push_str(&format!("   {subtitle}"));
         lines[3].push_str("   100% Offline · Zero Kernel Driver");
     }
     lines.join("\n")
@@ -88,6 +97,15 @@ mod tests {
 
         let colored = render_cli_banner("0.1.2", true);
         assert_eq!(colored.lines().count(), 8);
+        assert!(colored.contains("Tete Security v0.1.2"));
+
+        let linux = render_cli_banner_with_subtitle(
+            "0.1.3",
+            "Linux nftables Firewall & Behavior Monitor",
+            false,
+        );
+        assert!(linux.contains("Tete Security v0.1.3"));
+        assert!(linux.contains("Linux nftables Firewall & Behavior Monitor"));
         assert!(colored.contains("Tete Security v0.1.2"));
         assert!(colored.contains(ANSI_BOLD));
         assert!(colored.contains(ANSI_CYAN));

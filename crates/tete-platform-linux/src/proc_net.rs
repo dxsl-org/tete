@@ -219,6 +219,57 @@ pub fn parse_proc_stat_starttime(stat_line: &str) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
+/// Parse the unified cgroup v2 hierarchy line (`0::<path>`) from `/proc/<pid>/cgroup`.
+pub fn parse_proc_cgroup_v2(content: &str) -> Option<String> {
+    for line in content.lines() {
+        if let Some(rest) = line.trim().strip_prefix("0::") {
+            let path = rest.trim();
+            if path.starts_with('/') {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Return true only for app- or service-scoped cgroups so nftables never blocks a whole
+/// desktop session, init scope, or shared user slice.
+pub fn is_app_scoped_cgroup(cgroup_path: &str) -> bool {
+    let norm = cgroup_path.trim().trim_end_matches('/');
+    if norm.is_empty() || norm == "/" || norm == "/non-systemd" {
+        return false;
+    }
+    let last = norm.rsplit('/').next().unwrap_or(norm);
+    if last == "init.scope" || last.starts_with("session-") || last.starts_with("user@") {
+        return false;
+    }
+    norm.contains("/app-")
+        || norm.contains("/snap.")
+        || norm.contains("/app.flatpak.")
+        || last.ends_with(".service")
+}
+
+/// Convert an app-scoped cgroup v2 path into `(level, relative_path)` for nftables
+/// `socket cgroupv2 level <N> "<relative_path>"`, rejecting unsafe characters.
+pub fn cgroup_v2_level_and_path(cgroup_path: &str) -> Option<(usize, String)> {
+    if !is_app_scoped_cgroup(cgroup_path) {
+        return None;
+    }
+    let rel = cgroup_path.trim().trim_matches('/');
+    if rel.is_empty()
+        || rel
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\'' || c == '\\')
+    {
+        return None;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || *p == "..") {
+        return None;
+    }
+    Some((parts.len(), rel.to_string()))
+}
+
 #[cfg(target_os = "linux")]
 pub mod live {
     use std::collections::HashMap;
@@ -356,6 +407,36 @@ pub mod live {
             .map(|s| parse_proc_net_dev(&s))
             .unwrap_or((0, 0))
     }
+
+    pub fn read_process_cgroup_v2(pid: u32) -> Option<String> {
+        let raw = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        super::parse_proc_cgroup_v2(&raw)
+    }
+
+    /// Map normalized lowercase executable paths to app-scoped cgroup v2 `(level, rel_path)`.
+    pub fn resolve_app_cgroups(
+        app_paths: &std::collections::HashSet<String>,
+    ) -> HashMap<String, (usize, String)> {
+        let mut map = HashMap::new();
+        if app_paths.is_empty() {
+            return map;
+        }
+        for pid in list_running_pids() {
+            let Some(exe) = read_process_exe(pid) else {
+                continue;
+            };
+            let key = exe.to_lowercase();
+            if !app_paths.contains(&key) || map.contains_key(&key) {
+                continue;
+            }
+            if let Some(cg) = read_process_cgroup_v2(pid) {
+                if let Some(spec) = super::cgroup_v2_level_and_path(&cg) {
+                    map.insert(key, spec);
+                }
+            }
+        }
+        map
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +532,44 @@ Inter-|   Receive                                                |  Transmit
     fn parses_proc_stat_starttime_with_spaces_and_parens() {
         let line = "42 (my (weird) proc) S 1 42 42 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 4096 10 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
         assert_eq!(parse_proc_stat_starttime(line), Some(987654));
+    }
+
+    #[test]
+    fn parses_and_validates_app_scoped_cgroup_v2() {
+        let app_cg =
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox-1234.scope\n";
+        let parsed = parse_proc_cgroup_v2(app_cg).expect("cgroup parsed");
+        assert!(is_app_scoped_cgroup(&parsed));
+        assert_eq!(
+            cgroup_v2_level_and_path(&parsed),
+            Some((
+                5,
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox-1234.scope"
+                    .into()
+            ))
+        );
+
+        let svc_cg = "0::/system.slice/nginx.service\n";
+        assert_eq!(
+            cgroup_v2_level_and_path(&parse_proc_cgroup_v2(svc_cg).unwrap()),
+            Some((2, "system.slice/nginx.service".into()))
+        );
+
+        // Shared/root cgroups must never match.
+        assert_eq!(cgroup_v2_level_and_path("/"), None);
+        assert_eq!(cgroup_v2_level_and_path("/non-systemd"), None);
+        assert_eq!(
+            cgroup_v2_level_and_path("/user.slice/user-1000.slice/session-2.scope"),
+            None
+        );
+        assert_eq!(
+            cgroup_v2_level_and_path("/user.slice/user-1000.slice/user@1000.service"),
+            None
+        );
+        assert_eq!(
+            cgroup_v2_level_and_path("/system.slice/bad\"name.service"),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]

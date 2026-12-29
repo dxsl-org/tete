@@ -46,13 +46,47 @@ fn proto_port_clause(protocol: Option<u8>, remote_port: Option<u16>, outbound: b
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_ip_rule(
+    input_rules: &mut Vec<String>,
+    output_rules: &mut Vec<String>,
+    count: &mut usize,
+    target: &str,
+    action: &str,
+    dir: RuleDirection,
+    proto: Option<u8>,
+    port: Option<u16>,
+) {
+    if matches!(dir, RuleDirection::Outbound | RuleDirection::Both) {
+        if let Some(m) = ip_family_match(target, true) {
+            output_rules.push(format!(
+                "{m}{} {action}",
+                proto_port_clause(proto, port, true)
+            ));
+            *count += 1;
+        }
+    }
+    if matches!(dir, RuleDirection::Inbound | RuleDirection::Both) {
+        if let Some(m) = ip_family_match(target, false) {
+            input_rules.push(format!(
+                "{m}{} {action}",
+                proto_port_clause(proto, port, false)
+            ));
+            *count += 1;
+        }
+    }
+}
+
 /// Render an atomic `nftables` ruleset for `table inet tete`.
 /// Returns `(nft_script, rule_count)`.
 pub fn render_nft_ruleset(
     rules: &[FirewallRule],
+    quarantine_apps: &HashSet<String>,
+    session_allow_apps: &HashSet<String>,
     options: &WfpProtectionOptions,
     resolved_domains: &HashMap<String, Vec<IpAddr>>,
     auto_blocked_ips: &HashMap<IpAddr, i64>,
+    app_cgroups: &HashMap<String, (usize, String)>,
 ) -> (String, usize) {
     let mut input_rules: Vec<String> = vec![
         "iifname \"lo\" accept".into(),
@@ -64,40 +98,39 @@ pub fn render_nft_ruleset(
     ];
     let mut count = 0usize;
 
-    let mut add_ip_rule =
-        |target: &str, action: &str, dir: RuleDirection, proto: Option<u8>, port: Option<u16>| {
-            if matches!(dir, RuleDirection::Outbound | RuleDirection::Both) {
-                if let Some(m) = ip_family_match(target, true) {
-                    output_rules.push(format!(
-                        "{m}{} {action}",
-                        proto_port_clause(proto, port, true)
-                    ));
-                    count += 1;
-                }
-            }
-            if matches!(dir, RuleDirection::Inbound | RuleDirection::Both) {
-                if let Some(m) = ip_family_match(target, false) {
-                    input_rules.push(format!(
-                        "{m}{} {action}",
-                        proto_port_clause(proto, port, false)
-                    ));
-                    count += 1;
-                }
-            }
-        };
-
     if options.lockdown {
         input_rules.push("drop comment \"tete-lockdown\"".into());
         output_rules.push("drop comment \"tete-lockdown\"".into());
         count += 2;
     } else {
+        // 0. Quarantined app-scoped cgroups (highest priority after loopback/established/lockdown).
+        let mut q_sorted: Vec<&String> = quarantine_apps.iter().collect();
+        q_sorted.sort();
+        for app in q_sorted {
+            if let Some((level, rel_path)) = app_cgroups.get(&app.to_lowercase()) {
+                output_rules.push(format!(
+                    "socket cgroupv2 level {level} \"{rel_path}\" drop comment \"tete-quarantine\""
+                ));
+                count += 1;
+            }
+        }
+
         // 1. Auto-blocked attacker/C2 IPs (from both options and dynamic map)
         let mut blocked_set: Vec<IpAddr> = options.auto_blocked_ips.clone();
         blocked_set.extend(auto_blocked_ips.keys().copied());
         blocked_set.sort();
         blocked_set.dedup();
         for ip in blocked_set {
-            add_ip_rule(&ip.to_string(), "drop", RuleDirection::Both, None, None);
+            push_ip_rule(
+                &mut input_rules,
+                &mut output_rules,
+                &mut count,
+                &ip.to_string(),
+                "drop",
+                RuleDirection::Both,
+                None,
+                None,
+            );
         }
 
         // 2. Explicit Block rules (override Allow rules)
@@ -107,13 +140,25 @@ pub fn render_nft_ruleset(
         {
             match &r.target {
                 RuleTarget::Ip { ip } => {
-                    add_ip_rule(ip, "drop", r.direction, r.protocol, r.remote_port);
+                    push_ip_rule(
+                        &mut input_rules,
+                        &mut output_rules,
+                        &mut count,
+                        ip,
+                        "drop",
+                        r.direction,
+                        r.protocol,
+                        r.remote_port,
+                    );
                 }
                 RuleTarget::Domain { domain } => {
                     let key = domain.trim().trim_start_matches("*.").to_lowercase();
                     if let Some(ips) = resolved_domains.get(&key) {
                         for ip in ips {
-                            add_ip_rule(
+                            push_ip_rule(
+                                &mut input_rules,
+                                &mut output_rules,
+                                &mut count,
                                 &ip.to_string(),
                                 "drop",
                                 r.direction,
@@ -123,27 +168,46 @@ pub fn render_nft_ruleset(
                         }
                     }
                 }
-                RuleTarget::App { .. } => {
-                    // Per-app enforcement on Linux requires eBPF cgroup/sock_addr or NFQUEUE
-                    // (scheduled for Linux Milestone 2).
+                RuleTarget::App { app_path } => {
+                    if matches!(r.direction, RuleDirection::Outbound | RuleDirection::Both) {
+                        if let Some((level, rel_path)) = app_cgroups.get(&app_path.to_lowercase()) {
+                            output_rules.push(format!(
+                                "socket cgroupv2 level {level} \"{rel_path}\"{} drop",
+                                proto_port_clause(r.protocol, r.remote_port, true)
+                            ));
+                            count += 1;
+                        }
+                    }
                 }
             }
         }
 
-        // 3. Explicit Allow rules
+        // 3. Explicit Allow rules + session-scoped Allow Once apps
         for r in rules
             .iter()
             .filter(|r| r.enabled && r.action == RuleAction::Allow)
         {
             match &r.target {
                 RuleTarget::Ip { ip } => {
-                    add_ip_rule(ip, "accept", r.direction, r.protocol, r.remote_port);
+                    push_ip_rule(
+                        &mut input_rules,
+                        &mut output_rules,
+                        &mut count,
+                        ip,
+                        "accept",
+                        r.direction,
+                        r.protocol,
+                        r.remote_port,
+                    );
                 }
                 RuleTarget::Domain { domain } => {
                     let key = domain.trim().trim_start_matches("*.").to_lowercase();
                     if let Some(ips) = resolved_domains.get(&key) {
                         for ip in ips {
-                            add_ip_rule(
+                            push_ip_rule(
+                                &mut input_rules,
+                                &mut output_rules,
+                                &mut count,
                                 &ip.to_string(),
                                 "accept",
                                 r.direction,
@@ -153,7 +217,28 @@ pub fn render_nft_ruleset(
                         }
                     }
                 }
-                RuleTarget::App { .. } => {}
+                RuleTarget::App { app_path } => {
+                    if matches!(r.direction, RuleDirection::Outbound | RuleDirection::Both) {
+                        if let Some((level, rel_path)) = app_cgroups.get(&app_path.to_lowercase()) {
+                            output_rules.push(format!(
+                                "socket cgroupv2 level {level} \"{rel_path}\"{} accept",
+                                proto_port_clause(r.protocol, r.remote_port, true)
+                            ));
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut allow_once_sorted: Vec<&String> = session_allow_apps.iter().collect();
+        allow_once_sorted.sort();
+        for app in allow_once_sorted {
+            if let Some((level, rel_path)) = app_cgroups.get(&app.to_lowercase()) {
+                output_rules.push(format!(
+                    "socket cgroupv2 level {level} \"{rel_path}\" accept comment \"tete-allow-once\""
+                ));
+                count += 1;
             }
         }
 
@@ -214,9 +299,41 @@ pub fn render_nft_ruleset(
 #[derive(Default)]
 struct CachedNftState {
     rules: Vec<FirewallRule>,
+    quarantine_apps: HashSet<String>,
+    session_allow_apps: HashSet<String>,
     options: WfpProtectionOptions,
     resolved_domains: HashMap<String, Vec<IpAddr>>,
     auto_blocked_ips: HashMap<IpAddr, i64>,
+}
+
+fn collect_app_paths(state: &CachedNftState) -> HashSet<String> {
+    let mut apps = HashSet::new();
+    for p in &state.quarantine_apps {
+        apps.insert(p.to_lowercase());
+    }
+    for p in &state.session_allow_apps {
+        apps.insert(p.to_lowercase());
+    }
+    for r in &state.rules {
+        if r.enabled {
+            if let RuleTarget::App { app_path } = &r.target {
+                apps.insert(app_path.to_lowercase());
+            }
+        }
+    }
+    apps
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_cgroups_for_state(state: &CachedNftState) -> HashMap<String, (usize, String)> {
+    let apps = collect_app_paths(state);
+    crate::proc_net::live::resolve_app_cgroups(&apps)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_cgroups_for_state(state: &CachedNftState) -> HashMap<String, (usize, String)> {
+    let _ = collect_app_paths(state);
+    HashMap::new()
 }
 
 pub struct LinuxFirewallBackend {
@@ -315,19 +432,25 @@ impl FirewallBackend for LinuxFirewallBackend {
     fn sync_rules(
         &mut self,
         rules: &[FirewallRule],
-        _quarantine_apps: &HashSet<String>,
-        _session_allow_apps: &HashSet<String>,
+        quarantine_apps: &HashSet<String>,
+        session_allow_apps: &HashSet<String>,
         options: &WfpProtectionOptions,
         resolved_domains: &HashMap<String, Vec<IpAddr>>,
     ) -> Result<usize, String> {
         self.state.rules = rules.to_vec();
+        self.state.quarantine_apps = quarantine_apps.clone();
+        self.state.session_allow_apps = session_allow_apps.clone();
         self.state.options = options.clone();
         self.state.resolved_domains = resolved_domains.clone();
+        let app_cgroups = resolve_cgroups_for_state(&self.state);
         let (script, count) = render_nft_ruleset(
             &self.state.rules,
+            &self.state.quarantine_apps,
+            &self.state.session_allow_apps,
             &self.state.options,
             &self.state.resolved_domains,
             &self.state.auto_blocked_ips,
+            &app_cgroups,
         );
         Self::apply_script(&script)?;
         Ok(count)
@@ -335,15 +458,20 @@ impl FirewallBackend for LinuxFirewallBackend {
 
     fn sync_dynamic_blocks(
         &mut self,
-        _quarantine_apps: &HashSet<String>,
+        quarantine_apps: &HashSet<String>,
         auto_blocked_ips: &HashMap<IpAddr, i64>,
     ) -> Result<usize, String> {
+        self.state.quarantine_apps = quarantine_apps.clone();
         self.state.auto_blocked_ips = auto_blocked_ips.clone();
+        let app_cgroups = resolve_cgroups_for_state(&self.state);
         let (script, count) = render_nft_ruleset(
             &self.state.rules,
+            &self.state.quarantine_apps,
+            &self.state.session_allow_apps,
             &self.state.options,
             &self.state.resolved_domains,
             &self.state.auto_blocked_ips,
+            &app_cgroups,
         );
         Self::apply_script(&script)?;
         Ok(count)
@@ -436,7 +564,15 @@ mod tests {
             auto_blocked_ips: vec![],
         };
 
-        let (script, count) = render_nft_ruleset(&rules, &opts, &domains, &auto_blocks);
+        let (script, count) = render_nft_ruleset(
+            &rules,
+            &HashSet::new(),
+            &HashSet::new(),
+            &opts,
+            &domains,
+            &auto_blocks,
+            &HashMap::new(),
+        );
         assert!(count > 10);
         assert!(script.contains("add table inet tete"));
         assert!(script.contains("flush table inet tete"));
@@ -453,12 +589,88 @@ mod tests {
     }
 
     #[test]
+    fn renders_cgroupv2_quarantine_app_rules_and_allow_once() {
+        let mut quarantine = HashSet::new();
+        quarantine.insert("/tmp/bad.bin".into());
+        let mut allow_once = HashSet::new();
+        allow_once.insert("/usr/bin/curl".into());
+        let rules = vec![
+            sample_rule(
+                10,
+                RuleTarget::App {
+                    app_path: "/usr/sbin/nginx".into(),
+                },
+                RuleAction::Block,
+                RuleDirection::Outbound,
+                Some(6),
+                Some(443),
+            ),
+            sample_rule(
+                11,
+                RuleTarget::App {
+                    app_path: "/usr/bin/firefox".into(),
+                },
+                RuleAction::Allow,
+                RuleDirection::Both,
+                None,
+                None,
+            ),
+        ];
+        let mut cgroups = HashMap::new();
+        cgroups.insert(
+            "/tmp/bad.bin".into(),
+            (2usize, "system.slice/bad.service".into()),
+        );
+        cgroups.insert(
+            "/usr/sbin/nginx".into(),
+            (2usize, "system.slice/nginx.service".into()),
+        );
+        cgroups.insert(
+            "/usr/bin/firefox".into(),
+            (3usize, "user.slice/app.slice/app-firefox.scope".into()),
+        );
+        cgroups.insert(
+            "/usr/bin/curl".into(),
+            (2usize, "system.slice/curl.service".into()),
+        );
+
+        let (script, count) = render_nft_ruleset(
+            &rules,
+            &quarantine,
+            &allow_once,
+            &WfpProtectionOptions::default(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &cgroups,
+        );
+        assert_eq!(count, 4);
+        assert!(script.contains(
+            "socket cgroupv2 level 2 \"system.slice/bad.service\" drop comment \"tete-quarantine\""
+        ));
+        assert!(script
+            .contains("socket cgroupv2 level 2 \"system.slice/nginx.service\" tcp dport 443 drop"));
+        assert!(script
+            .contains("socket cgroupv2 level 3 \"user.slice/app.slice/app-firefox.scope\" accept"));
+        assert!(script.contains(
+            "socket cgroupv2 level 2 \"system.slice/curl.service\" accept comment \"tete-allow-once\""
+        ));
+    }
+
+    #[test]
     fn renders_lockdown_preserving_loopback() {
         let opts = WfpProtectionOptions {
             lockdown: true,
             ..Default::default()
         };
-        let (script, count) = render_nft_ruleset(&[], &opts, &HashMap::new(), &HashMap::new());
+        let (script, count) = render_nft_ruleset(
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            &opts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(count, 2);
         assert!(script.contains("iifname \"lo\" accept"));
         assert!(script.contains("oifname \"lo\" accept"));

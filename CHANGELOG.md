@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Extracted zero-Win32 **`crates/tete-core`** containing `behavior`, `db`, `engine/`, `filescan`, `intrusion`, `logging`, `threat_intel`, `trust_types`, `types`, `banner`, and `yara/`.
   - Introduced 5 Platform Traits (`FirewallBackend`, `TelemetrySource`, `TrustVerifier`, `PersistenceScanner`, `HostPlatform`) plus Windows adapters and 12 admin-free `MockPlatform` integration tests.
   - Isolated Win32 desktop integration (`Shell_NotifyIconW`, `ShellExecuteW`, Named Pipe client, single-instance mutex, OS locale, Explorer reveal) inside `crates/firewall-ui/src/platform/` with non-Windows stubs.
-- **Initial Linux Backend Crate (`crates/tete-platform-linux`, Milestone 1):**
-  - Pure cross-platform `/proc/net/*` & `/proc/<pid>/stat` parsers, atomic `nftables` (`table inet tete`) ruleset builder, Linux package-ownership trust verifier (`dpkg`/`rpm`/`pacman`), persistence scanners (`systemd`, XDG autostart, `cron`, `/etc/ld.so.preload`), Linux sensitive vault path classifier, Unix Domain Socket IPC server (`SO_PEERCRED`), and `tete-service-linux` daemon binary.
+- **Linux Backend Crate (`crates/tete-platform-linux`, Milestones 1 & 2):**
+  - Pure cross-platform `/proc/net/*` & `/proc/<pid>/stat` parsers, atomic `nftables` (`table inet tete`) ruleset builder with **`socket cgroupv2` per-app quarantine / Block / Allow / Allow Once** rules, Linux package-ownership trust verifier (`dpkg`/`rpm`/`pacman`), persistence scanners (`systemd`, XDG autostart, `cron`, `/etc/ld.so.preload`), **real-time `fanotify` Credential Vault Guard**, **live `/proc` Process & Resource Monitor** (`sysres.rs`), new-PID priority scan tracking, OS-aware CLI banner (`Linux nftables Firewall & Behavior Monitor`), Unix Domain Socket IPC server (`SO_PEERCRED`), `tools/systemd/tete-service-linux.service` template, and live Linux E2E engine test over Unix socket.
 
 ### Fixed
 - Resolved `clippy::needless_bool` warning in `crates/firewall-service/src/managed.rs`.

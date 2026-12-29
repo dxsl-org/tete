@@ -35,7 +35,7 @@ Architecture details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Path | Contents |
 |---|---|
 | `crates/tete-core` | Zero-Win32 core engine (`engine`, `behavior`, `intrusion`, `threat_intel`, `filescan`, `yara`, `db`, `logging`, `banner`), 5 Platform Traits, and `MockPlatform` integration tests |
-| `crates/tete-platform-linux` | Linux backend preview (`tete-service-linux`): `/proc` telemetry, atomic `nftables` (`table inet tete`), package-ownership trust (`dpkg`/`rpm`/`pacman`), `systemd`/XDG/cron/`ld.so.preload` persistence, and Unix Domain Socket IPC (`SO_PEERCRED`) |
+| `crates/tete-platform-linux` | Linux backend (`tete-service-linux`): `/proc` telemetry & resource monitor, `fanotify` Vault Guard, atomic `nftables` (`table inet tete` + `cgroupv2` per-app rules), package-ownership trust (`dpkg`/`rpm`/`pacman`), `systemd`/XDG/cron/`ld.so.preload` persistence, and Unix Domain Socket IPC (`SO_PEERCRED`) |
 | `crates/firewall-service` | `tete-service.exe`: Windows backend adapter (WFP, ETW, Authenticode, SCM, autoruns, Named Pipe) built on `tete-core` |
 | `crates/firewall-ui` | `tete.exe`: native UI ([Lipos](https://github.com/dxsl-org/lipos)) with isolated `src/platform/` desktop/tray/IPC layer; falls back to an unprivileged monitor when the service is not running |
 | `crates/firewall-ipc` | Named-pipe protocol shared by both (`\\.\pipe\TeteV1`, NDJSON) |

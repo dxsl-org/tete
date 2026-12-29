@@ -2,7 +2,9 @@
 
 use std::io::IsTerminal;
 
-use tete_core::banner::render_cli_banner;
+use tete_core::banner::render_cli_banner_with_subtitle;
+
+const LINUX_SUBTITLE: &str = "Linux nftables Firewall & Behavior Monitor";
 
 fn should_color_stdout() -> bool {
     std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
@@ -12,7 +14,7 @@ fn print_help() {
     let use_color = should_color_stdout();
     println!(
         "{}",
-        render_cli_banner(env!("CARGO_PKG_VERSION"), use_color)
+        render_cli_banner_with_subtitle(env!("CARGO_PKG_VERSION"), LINUX_SUBTITLE, use_color)
     );
     println!(
         "Usage: tete-service-linux [OPTIONS]\n\
@@ -82,7 +84,7 @@ async fn main() {
     let use_color = should_color_stdout();
     eprintln!(
         "{}",
-        render_cli_banner(env!("CARGO_PKG_VERSION"), use_color)
+        render_cli_banner_with_subtitle(env!("CARGO_PKG_VERSION"), LINUX_SUBTITLE, use_color)
     );
 
     let socket_path =
@@ -101,7 +103,12 @@ async fn main() {
 
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
     let (event_tx, _) = broadcast::channel(256);
-    let (_process_tx, process_rx) = mpsc::unbounded_channel();
+    let (process_rx, proc_stop_tx) =
+        tete_platform_linux::spawn_linux_process_sampler(tete_core::filescan::FileScanner::load(
+            db_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        ));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let sock_for_task = socket_path.clone();
@@ -123,6 +130,7 @@ async fn main() {
     let shutdown_tx_sig = shutdown_tx.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = proc_stop_tx.send(true);
             let _ = shutdown_tx_sig.send(true);
         }
     });

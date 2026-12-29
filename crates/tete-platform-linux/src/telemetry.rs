@@ -1,6 +1,7 @@
-//! Linux `/proc`-based `TelemetrySource` implementation (fanotify Vault Guard scheduled for M2).
+//! Linux `/proc` + `fanotify` `TelemetrySource` implementation.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use firewall_ipc::RuleAction;
@@ -8,12 +9,16 @@ use tete_core::path_util::file_name_any_sep;
 use tete_core::platform::TelemetrySource;
 use tete_core::types::{DnsQueryEvent, MonitorTickOutput, SensitiveFileEvent, StartedProcessEvent};
 
+use crate::fanotify::FanotifyVaultGuard;
 use crate::trust::LinuxTrustVerifier;
 
 pub struct LinuxTelemetrySource {
     trust: LinuxTrustVerifier,
+    fanotify: Option<FanotifyVaultGuard>,
     last_nic: Option<(u64, u64, Instant)>,
     seen_pids: HashSet<u32>,
+    baseline_done: bool,
+    started_queue: Mutex<Vec<StartedProcessEvent>>,
     pid_cache: HashMap<u32, (String, String)>,
 }
 
@@ -25,10 +30,23 @@ impl Default for LinuxTelemetrySource {
 
 impl LinuxTelemetrySource {
     pub fn new() -> Self {
+        let fanotify = match FanotifyVaultGuard::start() {
+            Ok(g) => {
+                tracing::info!("Linux fanotify Credential Vault Guard started");
+                Some(g)
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "fanotify Vault Guard unavailable; continuing with /proc polling");
+                None
+            }
+        };
         Self {
             trust: LinuxTrustVerifier::new(),
+            fanotify,
             last_nic: None,
             seen_pids: HashSet::new(),
+            baseline_done: false,
+            started_queue: Mutex::new(Vec::new()),
             pid_cache: HashMap::new(),
         }
     }
@@ -36,24 +54,34 @@ impl LinuxTelemetrySource {
 
 impl TelemetrySource for LinuxTelemetrySource {
     fn has_realtime_events(&self) -> bool {
-        // Real-time eBPF / fanotify events are planned for Linux Milestone 2.
-        false
+        self.fanotify.is_some()
     }
 
     fn is_realtime_healthy(&self) -> bool {
-        true
+        self.fanotify.as_ref().is_none_or(|f| f.is_running())
     }
 
     fn restart_realtime(&mut self) -> Result<(), String> {
+        if let Some(mut old) = self.fanotify.take() {
+            old.stop();
+        }
+        let started = FanotifyVaultGuard::start()?;
+        self.fanotify = Some(started);
         Ok(())
     }
 
     fn drain_started_processes(&self) -> Vec<StartedProcessEvent> {
-        Vec::new()
+        self.started_queue
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
     }
 
     fn drain_sensitive_files(&self) -> Vec<SensitiveFileEvent> {
-        Vec::new()
+        self.fanotify
+            .as_ref()
+            .map(|f| f.drain_events())
+            .unwrap_or_default()
     }
 
     fn drain_dns_events(&self) -> Vec<DnsQueryEvent> {
@@ -95,6 +123,7 @@ impl TelemetrySource for LinuxTelemetrySource {
             let mut connections = Vec::with_capacity(raw_sockets.len());
             type AppBucket = (String, Vec<u32>, Vec<(IpAddr, u16)>, u32);
             let mut by_app: HashMap<String, AppBucket> = HashMap::new();
+            let mut newly_started = Vec::new();
 
             for sock in &raw_sockets {
                 let (app_path, app_name) = if sock.pid > 0 {
@@ -102,8 +131,12 @@ impl TelemetrySource for LinuxTelemetrySource {
                 } else {
                     ("unknown".into(), "unknown".into())
                 };
-                if sock.pid > 0 {
-                    self.seen_pids.insert(sock.pid);
+                if sock.pid > 0 && self.seen_pids.insert(sock.pid) && self.baseline_done {
+                    newly_started.push(StartedProcessEvent {
+                        pid: sock.pid,
+                        parent_pid: 0,
+                        image_path: (app_path != "unknown").then(|| app_path.clone()),
+                    });
                 }
                 let entry = by_app
                     .entry(app_path.clone())
@@ -131,6 +164,16 @@ impl TelemetrySource for LinuxTelemetrySource {
                     rx_bytes_per_sec: 0,
                     tx_bytes_per_sec: 0,
                 });
+            }
+            self.baseline_done = true;
+            if !newly_started.is_empty() {
+                if let Ok(mut q) = self.started_queue.lock() {
+                    q.extend(newly_started);
+                    if q.len() > 512 {
+                        let excess = q.len() - 512;
+                        q.drain(..excess);
+                    }
+                }
             }
 
             let mut active_apps = Vec::with_capacity(by_app.len());
@@ -237,6 +280,7 @@ impl TelemetrySource for LinuxTelemetrySource {
                 &self.trust,
                 &self.last_nic,
                 &self.seen_pids,
+                self.baseline_done,
             );
             MonitorTickOutput {
                 total_rx_bps: 0,
@@ -295,11 +339,16 @@ impl TelemetrySource for LinuxTelemetrySource {
     fn prune(&mut self) {
         if self.seen_pids.len() > 4096 {
             self.seen_pids.clear();
+            self.baseline_done = false;
         }
         if self.pid_cache.len() > 2048 {
             self.pid_cache.clear();
         }
     }
 
-    fn stop_realtime(&mut self) {}
+    fn stop_realtime(&mut self) {
+        if let Some(mut f) = self.fanotify.take() {
+            f.stop();
+        }
+    }
 }

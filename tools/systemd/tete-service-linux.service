@@ -1,0 +1,27 @@
+[Unit]
+Description=Tete Security Linux Firewall & Behavior Monitor
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tete-service-linux --daemon --db /var/lib/tete/firewall.db --socket /run/tete/tete.sock
+ExecStopPost=-/usr/local/bin/tete-service-linux --teardown
+Restart=always
+RestartSec=1
+RuntimeDirectory=tete
+RuntimeDirectoryMode=0750
+StateDirectory=tete
+StateDirectoryMode=0700
+
+# Least-privilege hardening while retaining nftables, fanotify, /proc, and kill capabilities.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_KILL
+AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_KILL
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/tete /run/tete
+
+[Install]
+WantedBy=multi-user.target
