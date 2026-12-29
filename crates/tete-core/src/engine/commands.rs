@@ -530,9 +530,35 @@ impl EngineState {
                 );
             }
             ClientRequest::SetSecurityProfile { profile } => {
+                let was_managed = settings.managed_mode;
                 settings.apply_profile(profile);
+                let mut managed_note = "";
+                if settings.managed_mode && config.storage_mode != StorageMode::ManagedProgramData {
+                    // Prevent portable / un-installed self-lockout; keep all Enterprise shields active.
+                    settings.managed_mode = false;
+                    managed_note = "; Managed User Lock requires Managed installation";
+                }
                 file_scanner.set_monitor_signed_apps(settings.monitor_signed_apps);
                 let _ = db.set_settings(*settings);
+                if settings.managed_mode && !was_managed {
+                    let _ = db.lock_all_existing_rules_as_admin();
+                    *rules = db.list_rules().unwrap_or_default();
+                    let _ = event_tx.send(ServerEvent::RulesUpdated {
+                        rules: rules_with_hits(rules, rule_hit_counts),
+                    });
+                }
+                if wfp.is_some() && was_managed != settings.managed_mode {
+                    drop(wfp.take());
+                    if was_managed && !settings.managed_mode {
+                        let _ = host.purge_all_firewall_artifacts();
+                    }
+                    *wfp = host.open_firewall(settings.managed_mode).ok();
+                    *service_mode = match (wfp.is_some(), telemetry.has_realtime_events()) {
+                        (true, true) => ServiceMode::ElevatedWfpEtw,
+                        (true, false) => ServiceMode::ElevatedWfpIpHelper,
+                        (false, _) => ServiceMode::UnprivilegedFallback,
+                    };
+                }
                 let opts = make_wfp_opts(*settings, auto_blocked_ips);
                 let snap = domain_ip_cache.snapshot_active(now_unix());
                 let status = sync_wfp_status(
@@ -548,7 +574,7 @@ impl EngineState {
                     incoming.reply_tx,
                     true,
                     format!(
-                        "Security profile switched to {} ({status})",
+                        "Security profile switched to {} ({status}{managed_note})",
                         profile.as_str()
                     ),
                 );

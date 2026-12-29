@@ -77,9 +77,20 @@ const PROTECTED_SYSTEM_EXES: &[&str] = &[
     "sihost.exe",
     "taskhostw.exe",
     "fontdrvhost.exe",
+    "securityhealthservice.exe",
+    "securityhealthsystray.exe",
+    "tiworker.exe",
+    "trustedinstaller.exe",
+    "dns.exe",
 ];
 
-const PROTECTED_DEFENDER_EXES: &[&str] = &["msmpeng.exe", "nissrv.exe"];
+const PROTECTED_DEFENDER_EXES: &[&str] = &[
+    "msmpeng.exe",
+    "nissrv.exe",
+    "mssense.exe",
+    "senseir.exe",
+    "sensecncproxy.exe",
+];
 
 static WATCHDOG_TRACKED: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
 
@@ -286,7 +297,16 @@ pub fn is_protected_critical_binary(path_str: &str) -> bool {
     }
 
     let defender_root = format!(r"{prog_data}\microsoft\windows defender\");
-    lower.starts_with(&defender_root) && PROTECTED_DEFENDER_EXES.contains(&fname.as_str())
+    let prog_files = normalize_rule_path(
+        &std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
+    )
+    .to_lowercase();
+    let defender_atp = format!(r"{prog_files}\windows defender advanced threat protection\");
+    let defender_pf = format!(r"{prog_files}\windows defender\");
+    (lower.starts_with(&defender_root)
+        || lower.starts_with(&defender_atp)
+        || lower.starts_with(&defender_pf))
+        && PROTECTED_DEFENDER_EXES.contains(&fname.as_str())
 }
 
 fn is_broad_or_reserved_standard_user_ip(ip_or_cidr: &str) -> Result<(), String> {

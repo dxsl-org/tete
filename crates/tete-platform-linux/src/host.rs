@@ -337,6 +337,7 @@ pub fn build_linux_platform_bundle() -> PlatformBundle {
         telemetry: Box::new(LinuxTelemetrySource::new()),
         trust: Arc::new(LinuxTrustVerifier::new()),
         persistence: Arc::new(LinuxPersistenceScanner::new()),
+        file_scanner: None,
     }
 }
 

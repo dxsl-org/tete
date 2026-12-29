@@ -104,6 +104,10 @@ impl TelemetrySource for WindowsTelemetry {
     }
 
     fn restart_realtime(&mut self) -> Result<(), String> {
+        // Drop and stop the old ETW session BEFORE starting the new one; otherwise
+        // the old collector's `Drop` calls `ControlTraceW(..., "TeteNetTrace", STOP)`
+        // and immediately kills the freshly created session!
+        drop(self.etw.take());
         let restarted = EtwNetworkCollector::start().map_err(|e| e.to_string())?;
         self.etw = Some(restarted);
         Ok(())
@@ -370,6 +374,7 @@ pub fn windows_platform_bundle(start_etw: bool) -> PlatformBundle {
         telemetry: Box::new(WindowsTelemetry::new(start_etw)),
         trust: Arc::new(WindowsTrustVerifier),
         persistence: Arc::new(WindowsPersistenceScanner),
+        file_scanner: None,
     }
 }
 

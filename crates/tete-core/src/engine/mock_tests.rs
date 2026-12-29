@@ -390,6 +390,7 @@ impl TestHarness {
             }),
             trust: Arc::new(MockTrust { sigs }),
             persistence: Arc::new(MockPersistence),
+            file_scanner: None,
         };
         let (engine, events) = EngineState::new_for_test(
             db_path.clone(),
@@ -1013,7 +1014,8 @@ async fn mock_security_profile_presets_and_custom_auto_switch() {
     assert!(!h.engine.settings.zero_leak_whitelist);
     assert!(!h.engine.settings.auto_block_heuristics);
 
-    // Enterprise: maximum protection + managed lock.
+    // Enterprise on PortableExeDir: keeps all Enterprise shields active, skips managed_mode
+    // so portable copies cannot self-lockout.
     let syncs_before = h.fw.lock().unwrap().sync_calls;
     let _ = h
         .send_cmd(
@@ -1029,8 +1031,20 @@ async fn mock_security_profile_presets_and_custom_auto_switch() {
     );
     assert!(h.engine.settings.zero_leak_whitelist);
     assert!(h.engine.settings.auto_block_heuristics);
-    assert!(h.engine.settings.managed_mode);
+    assert!(!h.engine.settings.managed_mode);
     assert!(h.fw.lock().unwrap().sync_calls > syncs_before);
+
+    // Enterprise on ManagedProgramData: enables managed_mode & locks rules.
+    h.engine.config.storage_mode = firewall_ipc::StorageMode::ManagedProgramData;
+    let _ = h
+        .send_cmd(
+            ClientRole::Admin,
+            ClientRequest::SetSecurityProfile {
+                profile: SecurityProfile::Enterprise,
+            },
+        )
+        .await;
+    assert!(h.engine.settings.managed_mode);
 
     // Toggling an individual switch automatically transitions profile to Custom.
     let _ = h

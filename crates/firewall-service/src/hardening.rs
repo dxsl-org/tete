@@ -16,11 +16,13 @@ use windows::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_WRITE,
+    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
 };
 
 /// Inherit-only Deny Execute ACE for `BUILTIN\Users` (`BU`).
@@ -209,11 +211,160 @@ fn walk_exes(
     }
 }
 
+const PROFILE_LIST_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+
+fn expand_system_drive_var(raw: &str) -> String {
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    raw.replace("%SystemDrive%", &sys_drive)
+        .replace("%SYSTEMDRIVE%", &sys_drive)
+        .replace("%SystemRoot%", &sys_root)
+        .replace("%SYSTEMROOT%", &sys_root)
+}
+
+fn read_hklm_string_value(subkey: &str, value_name: &str) -> Option<String> {
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide(value_name);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut len: u32 = 0;
+        let mut kind = REG_VALUE_TYPE::default();
+        let _ = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut len),
+        );
+        if !(2..=4096).contains(&len) {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok {
+            return None;
+        }
+        let u16s: Vec<u16> = buf[..len as usize]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&ch| ch != 0)
+            .collect();
+        let s = expand_system_drive_var(&String::from_utf16_lossy(&u16s));
+        (!s.trim().is_empty()).then_some(s)
+    }
+}
+
+/// Enumerate real human Windows user profile roots (`S-1-5-21-*`) from HKLM `ProfileList`
+/// so Session-0 `NT AUTHORITY\SYSTEM` services still discover and harden `C:\Users\<user>\*`
+/// instead of resolving `USERPROFILE` to `C:\Windows\System32\config\systemprofile`.
+pub fn enumerate_human_profile_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_profile = |p: PathBuf| {
+        if !p.is_dir()
+            || !is_safe_hardening_target(&p)
+            || crate::managed::verify_no_reparse_points(&p).is_err()
+        {
+            return;
+        }
+        let key = p.to_string_lossy().to_lowercase();
+        if seen.insert(key) {
+            out.push(p);
+        }
+    };
+
+    let key_w = to_wide(PROFILE_LIST_KEY);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key_w.as_ptr()),
+            Some(0),
+            KEY_READ | KEY_ENUMERATE_SUB_KEYS,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let mut idx = 0u32;
+            let mut name_buf = [0u16; 256];
+            loop {
+                let mut name_len = name_buf.len() as u32;
+                let rc = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                if rc.is_err() {
+                    break;
+                }
+                idx += 1;
+                let sid = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if sid.starts_with("S-1-5-21-") {
+                    let sub = format!(r"{PROFILE_LIST_KEY}\{sid}");
+                    if let Some(img) = read_hklm_string_value(&sub, "ProfileImagePath") {
+                        push_profile(PathBuf::from(img));
+                    }
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        push_profile(PathBuf::from(profile));
+    }
+    out
+}
+
 fn candidate_user_app_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for profile in enumerate_human_profile_dirs() {
+        for rel in [r"AppData\Local", r"AppData\Roaming"] {
+            let p = profile.join(rel);
+            if p.is_dir() && seen.insert(p.to_string_lossy().to_lowercase()) {
+                roots.push(p);
+            }
+        }
+    }
     for var in ["LOCALAPPDATA", "APPDATA"] {
         if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            roots.push(PathBuf::from(val));
+            let p = PathBuf::from(val);
+            if p.is_dir()
+                && is_safe_hardening_target(&p)
+                && seen.insert(p.to_string_lossy().to_lowercase())
+            {
+                roots.push(p);
+            }
         }
     }
     roots
@@ -223,7 +374,10 @@ fn candidate_lock_dirs(level: HardeningLevel) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
     let mut push_unique = |p: PathBuf| {
-        if !p.is_dir() || !is_safe_hardening_target(&p) {
+        if !p.is_dir()
+            || !is_safe_hardening_target(&p)
+            || crate::managed::verify_no_reparse_points(&p).is_err()
+        {
             return;
         }
         let key = p.to_string_lossy().to_lowercase();
@@ -233,15 +387,12 @@ fn candidate_lock_dirs(level: HardeningLevel) -> Vec<PathBuf> {
     };
 
     push_unique(PathBuf::from(r"C:\Users\Public"));
-    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        let base = PathBuf::from(profile);
+    for base in enumerate_human_profile_dirs() {
         push_unique(base.join("Downloads"));
         push_unique(base.join("Desktop"));
         push_unique(base.join("Documents"));
-    }
-    if level == HardeningLevel::StrictWorkstation {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            push_unique(PathBuf::from(local).join("Temp"));
+        if level == HardeningLevel::StrictWorkstation {
+            push_unique(base.join(r"AppData\Local\Temp"));
         }
     }
     dirs
@@ -318,10 +469,16 @@ pub fn apply_folder_dacl_sddl(path: &Path, sddl: &str) -> Result<(), String> {
         let got =
             GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted);
         let rc = if got.is_ok() && dacl_present.as_bool() {
+            let header = sddl.split('(').next().unwrap_or("");
+            let sec_flags = if header.contains('P') {
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
             SetNamedSecurityInfoW(
                 PCWSTR(path_w.as_ptr()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                sec_flags,
                 None,
                 None,
                 Some(dacl_ptr),
@@ -503,8 +660,25 @@ pub fn apply_hardening(
         }
     }
 
-    // Back up original SDDL before mutating each target folder.
+    // Back up original SDDL before mutating each target folder, and unlock any folders
+    // no longer in `target_dirs` (e.g. `AppData\Local\Temp` when downgrading Strict -> Safe).
     let target_dirs = candidate_lock_dirs(level);
+    let target_set: HashSet<String> = target_dirs
+        .iter()
+        .map(|d| d.to_string_lossy().to_lowercase())
+        .collect();
+    let mut kept_folders = Vec::with_capacity(folders.len());
+    for f in folders {
+        if target_set.contains(&f.path.to_lowercase()) {
+            kept_folders.push(f);
+        } else {
+            let p = Path::new(&f.path);
+            if p.is_dir() {
+                let _ = apply_folder_dacl_sddl(p, &f.original_sddl);
+            }
+        }
+    }
+    folders = kept_folders;
     for dir in &target_dirs {
         let dir_s = dir.to_string_lossy().into_owned();
         if !folders.iter().any(|f| f.path.eq_ignore_ascii_case(&dir_s)) {
@@ -523,7 +697,7 @@ pub fn apply_hardening(
         disable_wsh,
         install_window_until: None,
         folders: folders.clone(),
-        registry,
+        registry: registry.clone(),
         preflight_apps,
     };
     save_backup(data_dir, &backup)?;
@@ -549,6 +723,16 @@ pub fn apply_hardening(
     let _ = write_hklm_dword(REG_SESSION_MGR, "SafeDllSearchMode", 1);
     if disable_wsh {
         let _ = write_hklm_dword(REG_WSH_SETTINGS, "Enabled", 0);
+    } else if let Some(wsh_bak) = registry
+        .iter()
+        .find(|r| r.subkey == REG_WSH_SETTINGS && r.value_name == "Enabled")
+    {
+        match wsh_bak.original_value {
+            Some(v) => {
+                let _ = write_hklm_dword(REG_WSH_SETTINGS, "Enabled", v);
+            }
+            None => delete_hklm_value(REG_WSH_SETTINGS, "Enabled"),
+        }
     }
 
     let status = backup_to_status(&backup, data_dir);

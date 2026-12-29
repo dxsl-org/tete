@@ -347,6 +347,30 @@ fn math_module_byte_distribution() {
 }
 
 #[test]
+fn nested_for_loop_step_budget_prevents_cpu_freeze() {
+    let set = rules(
+        r#"
+        rule NestedLoopBomb {
+            condition:
+                for any i in (0..500) : (
+                    for any j in (0..500) : (
+                        for any k in (0..500) : (i + j + k == -1)
+                    )
+                )
+        }
+        "#,
+    );
+    let t0 = std::time::Instant::now();
+    let hits = set.scan_bytes(b"hello", None);
+    assert!(hits.is_empty());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "nested loop evaluation exceeded step budget time bound: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
 fn regression_quantifier_overflow_global_deps_and_per_pattern_budget() {
     // 1. Negative / overflowing quantifiers and i64::MIN string offset must never panic or false-match.
     let set = rules(

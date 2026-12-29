@@ -174,14 +174,25 @@ fn extract_trailing_utf16_path(data: &[u8]) -> Option<String> {
     (s.contains('\\') && s.len() >= 5).then_some(s)
 }
 
-/// Best-effort extract image path from Kernel-Process Event 1 payload (UTF-16LE or ASCII).
+fn translate_etw_nt_path(raw: String) -> String {
+    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\device\") {
+        static NT_DRIVE_MAP: OnceLock<Vec<(String, String)>> = OnceLock::new();
+        let map = NT_DRIVE_MAP.get_or_init(crate::wfp::build_nt_drive_map);
+        crate::wfp::nt_device_path_to_dos(&raw, map)
+    } else {
+        raw
+    }
+}
+
+/// Best-effort extract image path from Kernel-Process Event 1 payload (UTF-16LE or ASCII),
+/// translating `\Device\HarddiskVolumeX\...` NT kernel paths into DOS drive paths (`C:\...`).
 fn extract_process_start_image(data: &[u8]) -> Option<String> {
     if data.len() <= 24 {
         return None;
     }
     if let Some(p) = extract_trailing_utf16_path(&data[24..]) {
         if p.to_lowercase().ends_with(".exe") {
-            return Some(p);
+            return Some(translate_etw_nt_path(p));
         }
     }
     let mut end = data.len();
@@ -195,7 +206,7 @@ fn extract_process_start_image(data: &[u8]) -> Option<String> {
     if end > start {
         if let Ok(s) = std::str::from_utf8(&data[start..end]) {
             if s.to_lowercase().ends_with(".exe") && s.contains('\\') {
-                return Some(s.to_string());
+                return Some(translate_etw_nt_path(s.to_string()));
             }
         }
     }

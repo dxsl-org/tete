@@ -35,7 +35,11 @@ pub async fn run_engine(
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let file_scanner = crate::filescan::FileScanner::load(&db_dir);
+    let db_dir_load = db_dir.clone();
+    let file_scanner =
+        tokio::task::spawn_blocking(move || crate::filescan::FileScanner::load(&db_dir_load))
+            .await
+            .unwrap_or_else(|_| crate::filescan::FileScanner::builtin());
     drop(db);
 
     let wfp = match host.open_firewall(settings.managed_mode) {
@@ -57,6 +61,7 @@ pub async fn run_engine(
         telemetry: Box::new(WindowsTelemetry::new(wfp.is_some())),
         trust: Arc::new(WindowsTrustVerifier),
         persistence: Arc::new(WindowsPersistenceScanner),
+        file_scanner: Some(file_scanner.clone()),
     };
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<IncomingClientCommand>(256);

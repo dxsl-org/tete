@@ -2,15 +2,15 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use firewall_ipc::DEFAULT_PIPE_NAME;
+use firewall_service::ipc_server::open_pipe_client_least_privilege;
 use firewall_service::managed::is_pid_elevated_admin;
 use tete_core::db::FirewallDb;
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::net::windows::named_pipe::NamedPipeClient;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
 };
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
-use windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -98,9 +98,7 @@ pub fn reveal_in_file_manager(path: &Path) {
 /// and verify via `GetNamedPipeServerProcessId` that the server is an elevated Admin / SYSTEM
 /// process before writing any frame.
 pub fn open_verified_service_pipe() -> std::io::Result<ServiceStream> {
-    let pipe = ClientOptions::new()
-        .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(DEFAULT_PIPE_NAME)?;
+    let pipe = open_pipe_client_least_privilege(DEFAULT_PIPE_NAME)?;
     let raw = HANDLE(pipe.as_raw_handle());
     let mut server_pid: u32 = 0;
     let verified = unsafe { GetNamedPipeServerProcessId(raw, &mut server_pid).is_ok() }

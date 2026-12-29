@@ -18,7 +18,7 @@ use crate::intrusion::{
     ArpSpoofDetector, C2EvasionAndMinerAnalyzer, HomographAnalyzer, InboundAttackDetector,
     ListenerExposureAnalyzer, SignedRmmTunnelDetector,
 };
-use crate::path_util::normalize_rule_path;
+use crate::path_util::path_match_key;
 use crate::platform::{
     FirewallBackend, HostPlatform, PersistenceScanner, PlatformBundle, TelemetrySource,
     TrustVerifier,
@@ -95,6 +95,7 @@ impl EngineState {
             telemetry,
             trust,
             persistence,
+            file_scanner: preloaded_scanner,
         } = bundle;
 
         let db = FirewallDb::open(&config.db_path)
@@ -116,11 +117,13 @@ impl EngineState {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
         let threat_intel = ThreatIntelStore::load_default(&db_dir);
-        let file_scanner = FileScanner::with_database_and_verifier(
-            crate::filescan::IocDatabase::load(&db_dir),
-            Some(db_dir.clone()),
-            Arc::clone(&trust),
-        );
+        let file_scanner = preloaded_scanner.unwrap_or_else(|| {
+            FileScanner::with_database_and_verifier(
+                crate::filescan::IocDatabase::load(&db_dir),
+                Some(db_dir.clone()),
+                Arc::clone(&trust),
+            )
+        });
         file_scanner.set_monitor_signed_apps(settings.monitor_signed_apps);
 
         let service_mode = match (wfp.is_some(), telemetry.has_realtime_events()) {
@@ -368,11 +371,26 @@ impl EngineState {
             pending_alerts.drain(..excess);
         }
         if quarantine_apps.len() > 1024 {
-            let keep: HashSet<String> = pending_alerts
+            // Preserve all pending-alert paths AND keep up to 1024 active malware/vault
+            // quarantines (only trimming the overflow above 1024 instead of wiping threats).
+            let mut next: HashSet<String> = pending_alerts
                 .iter()
-                .map(|a| normalize_rule_path(&a.app_path).to_lowercase())
+                .map(|a| path_match_key(&a.app_path))
+                .filter(|k| quarantine_apps.contains(k))
                 .collect();
-            quarantine_apps.retain(|p| keep.contains(p));
+            let mut others: Vec<String> = quarantine_apps
+                .iter()
+                .filter(|k| !next.contains(*k))
+                .cloned()
+                .collect();
+            others.sort();
+            for p in others
+                .into_iter()
+                .take(1024usize.saturating_sub(next.len()))
+            {
+                next.insert(p);
+            }
+            *quarantine_apps = next;
             if let Some(ref mut engine) = wfp {
                 let _ = engine.sync_dynamic_blocks(quarantine_apps, auto_blocked_ips);
             }
@@ -654,6 +672,7 @@ impl EngineState {
             telemetry,
             trust,
             persistence,
+            file_scanner: _,
         } = bundle;
         let db = FirewallDb::open(&db_path).expect("open test db");
         let mut settings: ServiceSettings = db.get_settings().unwrap_or_default();

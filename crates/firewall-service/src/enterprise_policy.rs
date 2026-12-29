@@ -392,6 +392,16 @@ fn ps_quote(path: &Path) -> String {
     path.to_string_lossy().replace('\'', "''")
 }
 
+/// Select the AppLocker XML to restore when disabling Tete's policy:
+/// preserves any pre-existing enterprise backup if present; otherwise applies `NotConfigured`.
+pub fn select_applocker_restore_xml(backup_xml: Option<&str>) -> String {
+    if let Some(existing) = backup_xml.map(str::trim).filter(|s| !s.is_empty()) {
+        existing.to_string()
+    } else {
+        render_applocker_policy_xml(EnterprisePolicyMode::Off, &[])
+    }
+}
+
 pub fn apply_applocker_policy(
     data_dir: &Path,
     mode: EnterprisePolicyMode,
@@ -409,6 +419,38 @@ pub fn apply_applocker_policy(
 
     std::fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
     let backup_file = data_dir.join(APPLOCKER_BACKUP_FILE);
+    let policy_file = data_dir.join(APPLOCKER_POLICY_FILE);
+
+    if mode == EnterprisePolicyMode::Off {
+        let existing_backup = std::fs::read_to_string(&backup_file).ok();
+        let had_backup = existing_backup
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let restore_xml = select_applocker_restore_xml(existing_backup.as_deref());
+        std::fs::write(&policy_file, &restore_xml)
+            .map_err(|e| format!("write AppLocker restore XML: {e}"))?;
+        let cmd = format!(
+            "Set-AppLockerPolicy -XmlPolicy '{}'",
+            ps_quote(&policy_file)
+        );
+        run_ps(&cmd)?;
+        if had_backup {
+            let _ = std::fs::remove_file(&backup_file);
+        }
+        let mut st = load_state(data_dir);
+        st.applocker_mode = EnterprisePolicyMode::Off;
+        save_state(data_dir, &st)?;
+        let status = crate::hardening::current_status(data_dir);
+        return Ok((
+            status,
+            if had_backup {
+                "Restored pre-existing AppLocker policy from backup.".into()
+            } else {
+                "AppLocker policy set to off (NotConfigured).".into()
+            },
+        ));
+    }
+
     if !backup_file.exists() {
         if let Ok(existing_xml) = run_ps("Get-AppLockerPolicy -Local -Xml") {
             if !existing_xml.is_empty() {
@@ -418,16 +460,13 @@ pub fn apply_applocker_policy(
     }
 
     let xml = render_applocker_policy_xml(mode, &[]);
-    let policy_file = data_dir.join(APPLOCKER_POLICY_FILE);
     std::fs::write(&policy_file, &xml).map_err(|e| format!("write AppLocker XML: {e}"))?;
 
-    if mode != EnterprisePolicyMode::Off {
-        if let Ok(sc_exe) = crate::managed::system32_exe("sc.exe") {
-            let _ = Command::new(&sc_exe)
-                .args(["config", "AppIDSvc", "start=", "auto"])
-                .output();
-            let _ = Command::new(&sc_exe).args(["start", "AppIDSvc"]).output();
-        }
+    if let Ok(sc_exe) = crate::managed::system32_exe("sc.exe") {
+        let _ = Command::new(&sc_exe)
+            .args(["config", "AppIDSvc", "start=", "auto"])
+            .output();
+        let _ = Command::new(&sc_exe).args(["start", "AppIDSvc"]).output();
     }
 
     let cmd = format!(
@@ -565,6 +604,11 @@ mod tests {
         assert!(enforce.contains("EnforcementMode=\"Enabled\""));
         let off = render_applocker_policy_xml(EnterprisePolicyMode::Off, &[]);
         assert!(off.contains("EnforcementMode=\"NotConfigured\""));
+        assert_eq!(
+            select_applocker_restore_xml(Some("<AppLockerPolicy Version=\"1\" />")),
+            "<AppLockerPolicy Version=\"1\" />"
+        );
+        assert!(select_applocker_restore_xml(None).contains("EnforcementMode=\"NotConfigured\""));
     }
 
     #[test]

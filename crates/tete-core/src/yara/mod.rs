@@ -775,6 +775,8 @@ impl RuleScan<'_> {
             base: 0,
             vars: Vec::new(),
             anon: Vec::new(),
+            steps: 0,
+            max_steps: 250_000,
         };
         // Evaluate every rule in declaration (topological) order so a `global rule`
         // referencing an earlier `private rule` sees its computed result, then gate
@@ -850,6 +852,8 @@ struct Ev<'a> {
     base: usize,
     vars: Vec<i64>,
     anon: Vec<usize>,
+    steps: u32,
+    max_steps: u32,
 }
 
 const NO_HITS: &Hits = &Hits {
@@ -915,6 +919,7 @@ impl Ev<'_> {
         self.base = r.base;
         self.vars = vec![0; r.vars];
         self.anon.clear();
+        self.steps = 0;
         self.eval(&r.cond).truth() == Some(true)
     }
 
@@ -1021,6 +1026,10 @@ impl Ev<'_> {
     }
 
     fn eval(&mut self, e: &Expr) -> V {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > self.max_steps {
+            return V::U;
+        }
         match e {
             Expr::Bool(b) => V::B(*b),
             Expr::Int(n) => V::I(*n),
@@ -1126,6 +1135,9 @@ impl Ev<'_> {
                 };
                 let mut truths = Vec::with_capacity(items.len());
                 for v in items {
+                    if self.steps > self.max_steps {
+                        return V::U;
+                    }
                     self.vars[*var] = v;
                     truths.push(self.eval(body).truth());
                 }

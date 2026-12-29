@@ -161,6 +161,10 @@ fn main() {
                 std::process::exit(5);
             }
             firewall_service::etw::EtwNetworkCollector::stop_orphaned_session();
+            let managed_dir = std::path::Path::new(firewall_service::managed::MANAGED_DATA_DIR);
+            if managed_dir.is_dir() {
+                let _ = firewall_service::hardening::rollback_hardening(managed_dir);
+            }
             let (data_dir, _) = firewall_service::db::resolve_portable_data_dir("firewall.db");
             let _ = firewall_service::hardening::rollback_hardening(&data_dir);
             match WfpEngine::purge_all_tagged_artifacts() {

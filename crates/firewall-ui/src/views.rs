@@ -1996,8 +1996,14 @@ fn build_security_tab(state: &UiState) -> impl IntoNode {
         .is_managed_restricted
         .zip(&state.security_profile)
         .zip(&state.show_custom_shields)
-        .map(|((restricted, profile), shown)| {
-            !*restricted && (*profile != firewall_ipc::SecurityProfile::Dev || *shown)
+        .zip(&state.hardening_status)
+        .map(|(((restricted, profile), shown), st)| {
+            let active = st.level != firewall_ipc::HardeningLevel::Off
+                || st.has_backup
+                || st.applocker_mode != firewall_ipc::EnterprisePolicyMode::Off
+                || st.wdac_mode != firewall_ipc::EnterprisePolicyMode::Off
+                || st.linux_exec_guard_mode != firewall_ipc::EnterprisePolicyMode::Off;
+            !*restricted && (*profile != firewall_ipc::SecurityProfile::Dev || *shown || active)
         });
 
     let hardening_card = When::new(

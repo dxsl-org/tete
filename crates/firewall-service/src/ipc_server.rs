@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use firewall_ipc::{
     decode_frame, encode_frame, ClientRequest, ClientRole, ServerEvent, MAX_IPC_FRAME_BYTES,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
@@ -18,23 +19,36 @@ use windows::Win32::Security::{
     RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
 };
 use windows::Win32::System::Pipes::{
     CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
-/// Maximum concurrent local desktop IPC clients served simultaneously.
-const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
+/// Maximum concurrent local desktop IPC clients served simultaneously (reserving >= 16 slots for Admin).
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 40;
+/// Cap on simultaneous `StandardUser` clients so unprivileged users can never exhaust Admin UI slots.
+const MAX_STANDARD_USER_CLIENTS: usize = 24;
+/// Bounded `CreateNamedPipeW` instance ceiling (instead of `PIPE_UNLIMITED_INSTANCES`).
+const MAX_PIPE_INSTANCES: u32 = 64;
 
-/// SDDL with Mandatory Integrity Label (`Medium` floor) blocking Low-Integrity/sandboxed clients.
-const PIPE_SDDL_WITH_ML: PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)");
+/// Protected DACL + Mandatory Integrity Label (`Medium` floor) blocking Low-Integrity/sandboxed clients.
+/// Grants `IU` explicit `0x0012019B` (read/write/attrs/sync) WITHOUT `0x0004` (`FILE_CREATE_PIPE_INSTANCE`),
+/// preventing unprivileged users from spawning rogue server instances on `\\.\pipe\TeteV1`.
+const PIPE_SDDL_WITH_ML: PCWSTR =
+    w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)S:(ML;;NW;;;ME)");
 
-/// Fallback DACL-only SDDL if the current token lacks privilege to stamp a SACL/ML label
-/// (e.g., unprivileged unit-test processes).
-const PIPE_SDDL_DACL_ONLY: PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+/// Fallback Protected DACL-only SDDL if the current token lacks privilege to stamp a SACL/ML label.
+const PIPE_SDDL_DACL_ONLY: PCWSTR = w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)");
+
+/// Unprivileged fallback SDDL used ONLY when `tete-service` runs un-elevated (e.g. unit tests),
+/// where the server process itself holds an `IU` token and needs `FILE_CREATE_PIPE_INSTANCE`
+/// to allocate subsequent pipe instances after `connect()`.
+const PIPE_SDDL_UNPRIVILEGED_SERVER: PCWSTR =
+    w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)");
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -95,6 +109,38 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(raw.len())
 }
 
+/// Open a local Named Pipe client requesting ONLY `0x0012019B` (read/write/attrs/sync —
+/// deliberately omitting bit `0x0004` `FILE_CREATE_PIPE_INSTANCE` which `GENERIC_WRITE`
+/// implicitly requests) and enforcing `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` so the
+/// server can identify the client token without ever being able to impersonate it for EoP.
+pub fn open_pipe_client_least_privilege(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
+    const CLIENT_ACCESS_NO_CREATE_INSTANCE: u32 = 0x0012_019B;
+    const SECURITY_SQOS_PRESENT_BIT: u32 = 0x0010_0000;
+    let wide = to_wide(pipe_name);
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            CLIENT_ACCESS_NO_CREATE_INSTANCE,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED
+                | FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT_BIT)
+                | SECURITY_IDENTIFICATION,
+            None,
+        )
+        .map_err(|e| {
+            let hr = e.code().0 as u32;
+            if (hr & 0xFFFF_0000) == 0x8007_0000 {
+                std::io::Error::from_raw_os_error((hr & 0xFFFF) as i32)
+            } else {
+                std::io::Error::other(e.to_string())
+            }
+        })?;
+        NamedPipeClient::from_raw_handle(handle.0)
+    }
+}
+
 /// Create a hardened async Windows Named Pipe server instance with explicit DACL.
 /// The first instance uses `FILE_FLAG_FIRST_PIPE_INSTANCE` so Windows guarantees we own
 /// the pipe's security descriptor and cannot attach to a squatted pipe.
@@ -126,19 +172,25 @@ fn create_hardened_pipe_instance_with_sddl(
             PCWSTR(wide_name.as_ptr()),
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            MAX_PIPE_INSTANCES,
             64 * 1024,
             64 * 1024,
             0,
             Some(&sa),
         );
 
+        let last_err = if handle == INVALID_HANDLE_VALUE {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+
         if !sd.0.is_null() {
             let _ = LocalFree(Some(HLOCAL(sd.0)));
         }
 
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
+        if let Some(err) = last_err {
+            return Err(err);
         }
 
         NamedPipeServer::from_raw_handle(handle.0)
@@ -149,6 +201,13 @@ fn create_hardened_pipe_instance(
     pipe_name: &str,
     first_instance: bool,
 ) -> std::io::Result<NamedPipeServer> {
+    if !crate::managed::is_current_process_elevated_admin() {
+        return create_hardened_pipe_instance_with_sddl(
+            pipe_name,
+            first_instance,
+            PIPE_SDDL_UNPRIVILEGED_SERVER,
+        );
+    }
     match create_hardened_pipe_instance_with_sddl(pipe_name, first_instance, PIPE_SDDL_WITH_ML) {
         Ok(p) => Ok(p),
         Err(e) if matches!(e.raw_os_error(), Some(5) | Some(1314)) => {
@@ -233,6 +292,7 @@ pub async fn run_pipe_server(
 ) -> std::io::Result<()> {
     let pipe_name = Arc::new(pipe_name);
     let client_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+    let std_user_count = Arc::new(AtomicUsize::new(0));
     let mut server = match recreate_pipe_with_backoff(&pipe_name, true, &mut shutdown_rx).await {
         Some(p) => p,
         None => return Ok(()),
@@ -259,9 +319,11 @@ pub async fn run_pipe_server(
                         let cmd_tx = cmd_tx.clone();
                         let event_rx = event_tx.subscribe();
                         let shutdown_child = shutdown_rx.clone();
+                        let std_users = Arc::clone(&std_user_count);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_client(connected, cmd_tx, event_rx, shutdown_child).await;
+                            handle_client(connected, cmd_tx, event_rx, shutdown_child, std_users)
+                                .await;
                         });
                     }
                     Err(e) => {
@@ -287,11 +349,19 @@ pub async fn run_pipe_server(
     Ok(())
 }
 
+struct StdUserSlotGuard(Arc<AtomicUsize>);
+impl Drop for StdUserSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn handle_client(
     pipe: NamedPipeServer,
     cmd_tx: mpsc::Sender<IncomingClientCommand>,
     mut broadcast_rx: broadcast::Receiver<ServerEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
+    std_user_count: Arc<AtomicUsize>,
 ) {
     // Raw handle stays valid for the entire lifetime of `read_half` + `write_half`.
     let raw_handle_bits = pipe.as_raw_handle() as usize;
@@ -300,6 +370,7 @@ async fn handle_client(
     let mut line = String::new();
     let (direct_tx, mut direct_rx) = mpsc::channel::<ServerEvent>(64);
     let mut client_role: Option<ClientRole> = None;
+    let mut _std_slot_guard: Option<StdUserSlotGuard> = None;
     let mut subscribed = false;
 
     let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -314,9 +385,28 @@ async fn handle_client(
                 match read_res {
                     Ok(0) => break, // EOF / client disconnected
                     Ok(_) => {
-                        let role = *client_role.get_or_insert_with(|| {
-                            detect_pipe_client_role_impersonated(HANDLE(raw_handle_bits as *mut c_void))
-                        });
+                        let role = match client_role {
+                            Some(r) => r,
+                            None => {
+                                let detected = detect_pipe_client_role_impersonated(HANDLE(
+                                    raw_handle_bits as *mut c_void,
+                                ));
+                                if !detected.is_admin() {
+                                    let prev = std_user_count.fetch_add(1, Ordering::Relaxed);
+                                    if prev >= MAX_STANDARD_USER_CLIENTS {
+                                        std_user_count.fetch_sub(1, Ordering::Relaxed);
+                                        tracing::warn!(
+                                            "Rejecting StandardUser IPC client: non-admin slot cap reached (reserving slots for Admin)"
+                                        );
+                                        break;
+                                    }
+                                    _std_slot_guard =
+                                        Some(StdUserSlotGuard(Arc::clone(&std_user_count)));
+                                }
+                                client_role = Some(detected);
+                                detected
+                            }
+                        };
                         match decode_frame::<ClientRequest>(&line) {
                             Ok(request) => {
                                 if matches!(request, ClientRequest::Subscribe) {

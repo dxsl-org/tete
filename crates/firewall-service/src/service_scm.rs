@@ -510,6 +510,12 @@ pub fn uninstall_windows_service() -> Result<(), String> {
     }
     stop_and_delete_service_only();
     crate::etw::EtwNetworkCollector::stop_orphaned_session();
+    let managed_dir = Path::new(crate::managed::MANAGED_DATA_DIR);
+    if managed_dir.is_dir() {
+        let _ = crate::hardening::rollback_hardening(managed_dir);
+    }
+    let (portable_dir, _) = crate::db::resolve_portable_data_dir("firewall.db");
+    let _ = crate::hardening::rollback_hardening(&portable_dir);
     match WfpEngine::purge_all_tagged_artifacts() {
         Ok(n) => {
             println!("Uninstalled service and cleanly purged {n} WFP filters.");

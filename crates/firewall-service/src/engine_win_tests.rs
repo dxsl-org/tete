@@ -7,7 +7,6 @@ use firewall_ipc::{
 };
 use tete_core::engine::is_authorized_vault_reader;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::ClientOptions;
 
 #[tokio::test]
 async fn end_to_end_named_pipe_ipc_handshake_and_rules() {
@@ -35,11 +34,22 @@ async fn end_to_end_named_pipe_ipc_handshake_and_rules() {
         .await;
     });
 
-    let client = loop {
-        match ClientOptions::new().open(&pipe) {
-            Ok(c) => break c,
-            Err(_) => tokio::time::sleep(Duration::from_millis(30)).await,
+    let client = {
+        let mut last_err = None;
+        let mut connected = None;
+        for _ in 0..400 {
+            match crate::ipc_server::open_pipe_client_least_privilege(&pipe) {
+                Ok(c) => {
+                    connected = Some(c);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            }
         }
+        connected.unwrap_or_else(|| panic!("failed to connect to test pipe {pipe}: {last_err:?}"))
     };
 
     let (read_half, mut write_half) = tokio::io::split(client);
@@ -155,11 +165,22 @@ async fn managed_mode_rbac_blocks_tampering_and_allows_one_way_block() {
         .await;
     });
 
-    let client = loop {
-        match ClientOptions::new().open(&pipe) {
-            Ok(c) => break c,
-            Err(_) => tokio::time::sleep(Duration::from_millis(30)).await,
+    let client = {
+        let mut last_err = None;
+        let mut connected = None;
+        for _ in 0..400 {
+            match crate::ipc_server::open_pipe_client_least_privilege(&pipe) {
+                Ok(c) => {
+                    connected = Some(c);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            }
         }
+        connected.unwrap_or_else(|| panic!("failed to connect to test pipe {pipe}: {last_err:?}"))
     };
 
     let (read_half, mut write_half) = tokio::io::split(client);

@@ -255,6 +255,9 @@ fn verify_catalog_signature(path: &Path, wide_path: &[u16]) -> SignatureStatus {
                     prev_ctx.as_mut().map(|p| p as *mut isize),
                 );
                 if cat_ctx == 0 {
+                    // `CryptCATAdminEnumCatalogFromHash` already freed `*phPrevCatInfo`
+                    // when returning NULL; clear `prev_ctx` to prevent a double-free below.
+                    prev_ctx = None;
                     break;
                 }
                 // `CryptCATAdminEnumCatalogFromHash` releases the previous context when passing it back.

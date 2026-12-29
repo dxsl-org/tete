@@ -181,7 +181,56 @@ fn synthetic_clean_pe_canary() -> Vec<u8> {
     buf
 }
 
-/// Verify that a compiled YARA [`RuleSet`] does not false-match on a clean synthetic PE,
+/// Synthetic minimal clean 64-bit ELF binary buffer so broad catch-all YARA rules are caught on
+/// Linux/Unix hosts as well as Windows PE hosts.
+fn synthetic_clean_elf_canary() -> Vec<u8> {
+    let mut buf = vec![0u8; 4096];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN (PIE)
+    buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    buf
+}
+
+fn scan_canary_file(set: &RuleSet, path: &Path, label: &str) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    if let Ok(file) = std::fs::File::open(path) {
+        if let Ok(md) = file.metadata() {
+            let size = md.len();
+            if size <= YARA_MAX_BYTES {
+                let src = BorrowedFileSource::new(&file, size);
+                let mut scan = set.begin();
+                let mut buf = vec![0u8; CHUNK];
+                let mut off = 0u64;
+                while off < size {
+                    let Ok(n) = file_read_at(&file, &mut buf, off) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    scan.feed(&buf[..n], &src);
+                    off += n as u64;
+                }
+                let hits = scan.finish(&src, Some(path));
+                if let Some(first) = hits.first() {
+                    return Err(format!(
+                        "Rule pack failed {label} canary check (fired '{}')",
+                        first.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that a compiled YARA [`RuleSet`] does not false-match on a clean synthetic PE/ELF,
 /// Tete's own executable, or `ntdll.dll`. Prevents poisoned catch-all rule packs from
 /// triggering mass auto-quarantine.
 pub fn verify_rule_pack_canary(set: &RuleSet) -> Result<(), String> {
@@ -194,36 +243,28 @@ pub fn verify_rule_pack_canary(set: &RuleSet) -> Result<(), String> {
         ));
     }
 
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let ntdll = PathBuf::from(format!(r"{sys_root}\System32\ntdll.dll"));
-    if ntdll.is_file() {
-        if let Ok(file) = std::fs::File::open(&ntdll) {
-            if let Ok(md) = file.metadata() {
-                let size = md.len();
-                if size <= YARA_MAX_BYTES {
-                    let src = BorrowedFileSource::new(&file, size);
-                    let mut scan = set.begin();
-                    let mut buf = vec![0u8; CHUNK];
-                    let mut off = 0u64;
-                    while off < size {
-                        let Ok(n) = file_read_at(&file, &mut buf, off) else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        scan.feed(&buf[..n], &src);
-                        off += n as u64;
-                    }
-                    let ntdll_hits = scan.finish(&src, Some(&ntdll));
-                    if let Some(first) = ntdll_hits.first() {
-                        return Err(format!(
-                            "Rule pack failed ntdll.dll canary check (fired '{}')",
-                            first.name
-                        ));
-                    }
-                }
-            }
+    let elf_canary = synthetic_clean_elf_canary();
+    let elf_hits = set.scan_bytes(&elf_canary, Some(Path::new("/usr/bin/canary")));
+    if let Some(first) = elf_hits.first() {
+        return Err(format!(
+            "Rule pack failed clean-ELF canary check (fired '{}')",
+            first.name
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let ntdll = PathBuf::from(format!(r"{sys_root}\System32\ntdll.dll"));
+        scan_canary_file(set, &ntdll, "ntdll.dll")?;
+    }
+    #[cfg(unix)]
+    {
+        let sys_elf = [Path::new("/usr/bin/env"), Path::new("/bin/sh")]
+            .into_iter()
+            .find(|p| p.is_file());
+        if let Some(p) = sys_elf {
+            scan_canary_file(set, p, "system-elf")?;
         }
     }
     Ok(())

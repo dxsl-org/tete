@@ -175,4 +175,7 @@ pub struct PlatformBundle {
     pub telemetry: Box<dyn TelemetrySource>,
     pub trust: Arc<dyn TrustVerifier>,
     pub persistence: Arc<dyn PersistenceScanner>,
+    /// Optional pre-loaded `FileScanner` (avoids compiling the YARA rule pack twice when
+    /// the host already created a scanner for its background process sampler).
+    pub file_scanner: Option<FileScanner>,
 }
